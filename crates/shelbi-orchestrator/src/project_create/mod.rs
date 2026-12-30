@@ -1266,27 +1266,11 @@ fn scaffold_workflows(project: &str, written: &[PathBuf], out: &mut dyn Scaffold
 mod tests {
     use super::*;
 
-    // Any test here that sets/removes SHELBI_HOME takes the *crate-wide*
-    // `test_lock::acquire()` and holds it until the env is restored. A
-    // module-local mutex only serialized these tests against each other; it
-    // left them racing the other SHELBI_HOME-mutating tests in the crate
-    // (`poller::tests`, `reload_target_tmux_tests`), which leaked a foreign
-    // home in and produced spurious cross-module failures.
-    fn lock_env() -> std::sync::MutexGuard<'static, ()> {
-        crate::test_lock::acquire()
-    }
-
-    fn fresh_home() -> PathBuf {
-        let p = std::env::temp_dir().join(format!(
-            "shelbi-project-create-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(p.join("projects")).unwrap();
-        p
+    /// A Shelbi home of this test's own, with its `projects` directory.
+    fn fresh_home() -> crate::test_lock::SharedHome {
+        let home = crate::test_lock::shared_home();
+        std::fs::create_dir_all(home.join("projects")).unwrap();
+        home
     }
 
     /// The answers a front end would hand the engine for `name` in `root`
@@ -1404,7 +1388,6 @@ mod tests {
 
     #[test]
     fn a_project_without_git_is_created_in_both_modes_and_leaves_the_folder_alone() {
-        let _g = lock_env();
         for (mode, repository) in [
             (ConfigMode::Global, false),
             (ConfigMode::InRepo, false),
@@ -1412,7 +1395,6 @@ mod tests {
             (ConfigMode::Global, true),
         ] {
             let home = fresh_home();
-            std::env::set_var("SHELBI_HOME", &home);
             let folder = home.join("handbook");
             std::fs::create_dir_all(&folder).unwrap();
             std::fs::write(folder.join("README.md"), "hi\n").unwrap();
@@ -1447,7 +1429,6 @@ mod tests {
                 assert!(!folder.join(".git/hooks").exists(), "no commit guard");
             }
         }
-        std::env::remove_var("SHELBI_HOME");
     }
 
     #[test]
@@ -1477,21 +1458,22 @@ mod tests {
 
     #[test]
     fn validate_add_project_rejects_empty_and_collisions_and_bad_root() {
-        let _g = lock_env();
         let home = fresh_home();
         std::fs::write(home.join("projects/taken.yaml"), "name: taken\n").unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
 
-        // `/tmp` exists (non-git allowed) so only the name path is exercised.
-        let cwd = Path::new("/tmp");
+        // A folder that exists (non-git allowed) so only the name path is
+        // exercised. Not `/tmp`: Windows has none until some test makes it.
+        let folder = home.join("plain");
+        std::fs::create_dir_all(&folder).unwrap();
+        let (cwd, root) = (folder.as_path(), folder.to_str().unwrap());
         assert_eq!(
-            validate_add_project("", "/tmp", cwd).unwrap_err(),
+            validate_add_project("", root, cwd).unwrap_err(),
             "Enter a project name."
         );
-        assert!(validate_add_project("!!!", "/tmp", cwd)
+        assert!(validate_add_project("!!!", root, cwd)
             .unwrap_err()
             .contains("my-app"));
-        assert!(validate_add_project("Taken", "/tmp", cwd)
+        assert!(validate_add_project("Taken", root, cwd)
             .unwrap_err()
             .contains("taken"));
         assert!(validate_add_project("fresh", "   ", cwd)
@@ -1502,20 +1484,16 @@ mod tests {
             .contains("does not exist"));
 
         // A mixed-case name is accepted: slugified id + raw display label.
-        let ok = validate_add_project("My App", "/tmp", cwd).unwrap();
+        let ok = validate_add_project("My App", root, cwd).unwrap();
         assert_eq!(ok.name, "my-app");
         assert_eq!(ok.display_name.as_deref(), Some("My App"));
-        assert_eq!(ok.path, PathBuf::from("/tmp"));
-
-        std::env::remove_var("SHELBI_HOME");
+        assert_eq!(ok.path, folder);
     }
 
     #[test]
     fn add_project_runs_the_forms_mutation_and_reports_bad_input_as_invalid() {
         use shelbi_app::overlay::add_project::Detected;
-        let _g = lock_env();
         let home = fresh_home();
-        std::env::set_var("SHELBI_HOME", &home);
 
         let repo = home.join("web");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
@@ -1543,16 +1521,12 @@ mod tests {
             add_project("web", "web", ConfigMode::Global, &AgentDefaults::default(), &home, Attempt::New, &mut NullReporter),
             Err(AddProjectError::Invalid(msg)) if msg.contains("already")
         ));
-
-        std::env::remove_var("SHELBI_HOME");
     }
 
     #[test]
     fn check_folder_reports_the_folder_its_name_and_clashes() {
         use shelbi_app::add_project_wizard::{Problem, Repo};
-        let _g = lock_env();
         let home = fresh_home();
-        std::env::set_var("SHELBI_HOME", &home);
         let projects = home.join("projects");
 
         // A repo whose path has spaces; its name keeps its case, its id
@@ -1598,15 +1572,11 @@ mod tests {
         // Checking wrote nothing.
         assert!(!repo.join(".shelbi").exists());
         assert!(!projects.join("web-app-2.yaml").exists());
-
-        std::env::remove_var("SHELBI_HOME");
     }
 
     #[test]
     fn the_wizards_request_creates_an_in_repo_project_in_a_worktree() {
-        let _g = lock_env();
         let home = fresh_home();
-        std::env::set_var("SHELBI_HOME", &home);
         let wt = home.join("src/alpha wt");
         std::fs::create_dir_all(&wt).unwrap();
         std::fs::write(wt.join(".git"), "gitdir: /tmp/elsewhere\n").unwrap();
@@ -1616,8 +1586,6 @@ mod tests {
         assert_eq!(add_project(&name, &root, ConfigMode::InRepo, &AgentDefaults::default(), &home, Attempt::New, &mut NullReporter), Ok("alpha-wt".to_string()));
         assert!(wt.join(IN_REPO_CONFIG_REL).is_file());
         assert!(shelbi_state::has_project_registration("alpha-wt").unwrap());
-
-        std::env::remove_var("SHELBI_HOME");
     }
 
     /// Every file a created project has, by path relative to `home` (and
@@ -1654,9 +1622,8 @@ mod tests {
 
     /// Create `acme` in a fresh home with `defaults` (in `mode`): the home,
     /// the repo, and the loaded project.
-    fn create_with(mode: ConfigMode, defaults: &AgentDefaults) -> (PathBuf, PathBuf, shelbi_core::Project) {
+    fn create_with(mode: ConfigMode, defaults: &AgentDefaults) -> (crate::test_lock::SharedHome, PathBuf, shelbi_core::Project) {
         let home = fresh_home();
-        std::env::set_var("SHELBI_HOME", &home);
         let repo = home.join("acme");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         let slug = add_project("acme", "acme", mode, defaults, &home, Attempt::New, &mut NullReporter).unwrap();
@@ -1670,11 +1637,9 @@ mod tests {
 
     #[test]
     fn claude_on_its_default_model_creates_exactly_todays_project() {
-        let _g = lock_env();
         for mode in [ConfigMode::Global, ConfigMode::InRepo] {
             // Today's path: the scaffold `shelbi init` runs, no defaults.
             let home = fresh_home();
-            std::env::set_var("SHELBI_HOME", &home);
             let repo = home.join("acme");
             std::fs::create_dir_all(repo.join(".git")).unwrap();
             let resolved = validate_add_project("acme", "acme", &home).unwrap();
@@ -1698,12 +1663,10 @@ mod tests {
             assert_eq!(project.orchestrator.runner, "claude");
             assert!(project.runners.is_empty());
         }
-        std::env::remove_var("SHELBI_HOME");
     }
 
     #[test]
     fn the_default_runner_becomes_the_orchestrators_runner() {
-        let _g = lock_env();
         for mode in [ConfigMode::Global, ConfigMode::InRepo] {
             let codex = AgentDefaults { runner: RunnerKind::Codex, model: None };
             let (_home, _repo, project) = create_with(mode, &codex);
@@ -1711,12 +1674,10 @@ mod tests {
             assert_eq!(project.default_runner_spec().map(|r| r.command.as_str()), Some("codex"));
             assert!(project.runners.is_empty(), "the runner's default model writes no fleet entry");
         }
-        std::env::remove_var("SHELBI_HOME");
     }
 
     #[test]
     fn a_chosen_model_is_the_fleets_house_model() {
-        let _g = lock_env();
         for mode in [ConfigMode::Global, ConfigMode::InRepo] {
             let chosen = AgentDefaults { runner: RunnerKind::Codex, model: Some("gpt-5-codex".into()) };
             let (home, repo, project) = create_with(mode, &chosen);
@@ -1743,12 +1704,10 @@ mod tests {
             assert_eq!(project.orchestrator.runner, "claude");
             assert_eq!(project.runners.get(&RunnerKind::Claude).and_then(|r| r.model.as_deref()), Some("opus"));
         }
-        std::env::remove_var("SHELBI_HOME");
     }
 
     #[test]
     fn a_non_claude_default_is_every_shipped_agents_recommendation() {
-        let _g = lock_env();
         let codex = AgentDefaults { runner: RunnerKind::Codex, model: None };
         let (home, _repo, project) = create_with(ConfigMode::Global, &codex);
         for agent in shelbi_state::DEFAULT_AGENTS {
@@ -1766,12 +1725,10 @@ mod tests {
         std::fs::write(&path, "name: developer\npreferred_runner: claude\n").unwrap();
         assert_eq!(shelbi_state::recommend_runner_for_new_agents("acme", RunnerKind::Codex).unwrap(), Vec::<String>::new());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "name: developer\npreferred_runner: claude\n");
-        std::env::remove_var("SHELBI_HOME");
     }
 
     #[test]
     fn the_orchestrator_onboarding_starts_on_the_chosen_defaults() {
-        let _g = lock_env();
         let chosen = AgentDefaults { runner: RunnerKind::Codex, model: Some("gpt-5-codex".into()) };
         let (_home, _repo, _project) = create_with(ConfigMode::Global, &chosen);
         let mut onboarding = shelbi_app::onboarding::OnboardingState::new("acme");
@@ -1779,14 +1736,11 @@ mod tests {
         assert_eq!(onboarding.runner(), RunnerKind::Codex);
         assert_eq!(onboarding.model_choice(), Some("gpt-5-codex"));
         assert_eq!(onboarding.model().model_note, None, "the choice is the project's own");
-        std::env::remove_var("SHELBI_HOME");
     }
 
     #[test]
     fn a_generic_default_is_refused_before_anything_is_written() {
-        let _g = lock_env();
         let home = fresh_home();
-        std::env::set_var("SHELBI_HOME", &home);
         std::fs::create_dir_all(home.join("acme/.git")).unwrap();
         let generic = AgentDefaults { runner: RunnerKind::Generic, model: None };
         assert!(matches!(
@@ -1795,7 +1749,6 @@ mod tests {
         ));
         assert!(!home.join("projects/acme.yaml").exists());
         assert!(!home.join("projects/acme").exists());
-        std::env::remove_var("SHELBI_HOME");
     }
 
     /// Byte-identical `shelbi init` output guard: a fresh global project emits
@@ -1804,9 +1757,7 @@ mod tests {
     /// `shelbi init`'s terminal output changed too — update both deliberately.
     #[test]
     fn scaffold_project_emits_the_expected_init_output_for_a_fresh_global_project() {
-        let _g = lock_env();
         let home = fresh_home();
-        std::env::set_var("SHELBI_HOME", &home);
 
         let repo = home.join("acme");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
@@ -1890,15 +1841,11 @@ mod tests {
             shelbi_state::DEFAULT_SHARED_PREAMBLE,
             "a new project ships the hub-safety preamble"
         );
-
-        std::env::remove_var("SHELBI_HOME");
     }
 
     #[test]
     fn scaffold_project_is_idempotent_on_rerun() {
-        let _g = lock_env();
         let home = fresh_home();
-        std::env::set_var("SHELBI_HOME", &home);
 
         let repo = home.join("idem");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
@@ -1920,8 +1867,6 @@ mod tests {
             "re-run should report an existing registration, got: {:?}",
             out.notes
         );
-
-        std::env::remove_var("SHELBI_HOME");
     }
 
     /// The stage events of a run that got all the way through.
@@ -2002,10 +1947,8 @@ mod tests {
 
     #[test]
     fn each_stage_is_reported_in_order_once_its_writes_are_on_disk() {
-        let _g = lock_env();
         for mode in [ConfigMode::Global, ConfigMode::InRepo] {
             let home = fresh_home();
-            std::env::set_var("SHELBI_HOME", &home);
             let repo = home.join("acme");
             std::fs::create_dir_all(repo.join(".git")).unwrap();
             let mut out = DiskChecker { slug: "acme".into(), events: Vec::new() };
@@ -2014,7 +1957,6 @@ mod tests {
             assert_eq!(out.events, all_stages(), "{mode:?}");
             only_registration(&home, "acme");
         }
-        std::env::remove_var("SHELBI_HOME");
     }
 
     /// What blocks a stage: a plain file where it needs a directory.
@@ -2038,11 +1980,9 @@ mod tests {
 
     #[test]
     fn a_failure_at_each_stage_is_reported_and_a_retry_finishes_the_same_project() {
-        let _g = lock_env();
         for mode in [ConfigMode::Global, ConfigMode::InRepo] {
             for (i, stage) in ScaffoldStage::ALL.into_iter().enumerate() {
                 let home = fresh_home();
-                std::env::set_var("SHELBI_HOME", &home);
                 let repo = home.join("acme");
                 std::fs::create_dir_all(repo.join(".git")).unwrap();
                 let blocker = obstruct(&home, &repo, mode, stage);
@@ -2060,7 +2000,6 @@ mod tests {
                     std::fs::remove_file(&blocker).unwrap();
                     let slug = add_project("acme", "acme", mode, &AgentDefaults::default(), &home, Attempt::New, &mut NullReporter);
                     assert_eq!(slug, Ok("acme".into()), "{case}");
-                    std::env::remove_var("SHELBI_HOME");
                     continue;
                 }
                 let mut expected = all_stages()[..i * 2].to_vec();
@@ -2125,14 +2064,11 @@ mod tests {
                 assert!(shelbi_state::statuses_path("acme").unwrap().is_file(), "{case}");
             }
         }
-        std::env::remove_var("SHELBI_HOME");
     }
 
     #[test]
     fn a_retry_never_takes_an_unrelated_registration() {
-        let _g = lock_env();
         let home = fresh_home();
-        std::env::set_var("SHELBI_HOME", &home);
         for dir in ["mine/acme", "theirs/acme"] {
             std::fs::create_dir_all(home.join(dir).join(".git")).unwrap();
         }
@@ -2161,7 +2097,5 @@ mod tests {
             Ok("acme".to_string())
         );
         assert_eq!(std::fs::read_to_string(home.join("projects/acme.yaml")).unwrap(), theirs);
-
-        std::env::remove_var("SHELBI_HOME");
     }
 }

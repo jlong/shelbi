@@ -11,6 +11,41 @@ use shelbi_core::platform::ipc::{until_ready, UnixListener};
 
 use crate::DaemonHello;
 
+thread_local! {
+    static THREAD_HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn thread_home() -> Option<PathBuf> {
+    THREAD_HOME.with_borrow(Clone::clone)
+}
+
+/// A Shelbi home for the current thread, ahead of `SHELBI_HOME`, until dropped.
+///
+/// `SHELBI_HOME` is one value for the whole process, so tests that set it run
+/// one at a time. Tests that mount a home this way can run side by side.
+///
+/// Only this thread sees it. Another thread, or a child process, still goes by
+/// `SHELBI_HOME`, and a thread that resolves the home without one panics.
+pub struct ThreadHome {
+    previous: Option<PathBuf>,
+    /// It has to be dropped on the thread it was mounted on.
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl ThreadHome {
+    #[must_use]
+    pub fn mount(home: impl Into<PathBuf>) -> Self {
+        let previous = THREAD_HOME.replace(Some(home.into()));
+        ThreadHome { previous, _not_send: std::marker::PhantomData }
+    }
+}
+
+impl Drop for ThreadHome {
+    fn drop(&mut self) {
+        THREAD_HOME.set(self.previous.take());
+    }
+}
+
 /// Write `body` to `path` as an executable (0755) stub a test is about to
 /// run, without ever holding the stub open for writing in this process.
 ///
@@ -340,6 +375,29 @@ fn answer_probe(
     stream
         .write_all(hello.to_line().as_bytes())
         .map_err(|e| format!("the client left before its answer: {e}"))
+}
+
+#[cfg(test)]
+mod thread_home_tests {
+    use super::*;
+
+    #[test]
+    fn a_thread_home_is_this_threads_alone_and_ends_with_its_guard() {
+        let dir = std::env::temp_dir().join(format!("shelbi-thread-home-{}", std::process::id()));
+        let (outer, inner) = (dir.join("outer"), dir.join("inner"));
+        let before = thread_home();
+        {
+            let _outer = ThreadHome::mount(&outer);
+            assert_eq!(crate::shelbi_home().unwrap(), outer);
+            {
+                let _inner = ThreadHome::mount(&inner);
+                assert_eq!(crate::shelbi_home().unwrap(), inner);
+                assert_eq!(std::thread::spawn(thread_home).join().unwrap(), None);
+            }
+            assert_eq!(crate::shelbi_home().unwrap(), outer);
+        }
+        assert_eq!(thread_home(), before);
+    }
 }
 
 #[cfg(test)]

@@ -37,7 +37,7 @@ workspaces:
 /// A temp `SHELBI_HOME` holding project `pa`; restores the env on drop.
 struct Home {
     root: PathBuf,
-    _lock: std::sync::MutexGuard<'static, ()>,
+    _lock: crate::test_lock::Alone,
 }
 
 impl Home {

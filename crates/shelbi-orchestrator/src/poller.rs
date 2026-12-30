@@ -12167,17 +12167,8 @@ transitions:
 
     #[test]
     fn review_marker_promotes_in_progress_task_then_clears_itself() {
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-promote-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         let work_dir = home.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
@@ -12258,9 +12249,6 @@ transitions:
             "task already in review must not be pulled back out"
         );
         assert!(!marker.exists(), "stale marker should be cleared");
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -12269,17 +12257,8 @@ transitions:
         // `.claude/` to `.shelbi/` wrote the legacy path. With no new marker
         // present, the poller must still read the legacy one, promote the task,
         // and clear the legacy file (so it can't re-fire every tick).
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-legacy-ready-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         let work_dir = home.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
@@ -12320,9 +12299,6 @@ transitions:
             !legacy.exists(),
             "the legacy marker must be cleared so it can't re-fire"
         );
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// The documented [add-to-workflow] gated topology, end to end: a ready
@@ -12334,17 +12310,8 @@ transitions:
     /// the card the rest of the way to `review`.
     #[test]
     fn ready_marker_routes_through_an_agent_owned_active_gate_then_to_review() {
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-gate-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         let work_dir = home.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
@@ -12476,9 +12443,6 @@ transitions:
             Column::review(),
             "the gate's declared `adversarial-review -> review` edge must advance the card to human review",
         );
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -12487,17 +12451,8 @@ transitions:
         // backend error (network / GitHub 403 / timeout / malformed), the ready
         // marker must NOT be cleared. Clearing it strands a finished task
         // in-progress forever, because the worker wrote the marker exactly once.
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-defer-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         let work_dir = home.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
@@ -12569,9 +12524,6 @@ transitions:
             "task should be promoted once the read succeeds"
         );
         assert!(!marker.exists(), "marker should be consumed after promotion");
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// A throwaway `SHELBI_HOME` with the local fixture project, for the
@@ -12808,17 +12760,8 @@ transitions:
         // shows no such task (Ok(None)) is real proof the task is gone, so the
         // marker is still cleared (with the existing warning) — a stale marker
         // must not linger forever.
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-gone-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         let work_dir = home.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
@@ -12846,9 +12789,6 @@ transitions:
                 && l.contains("reason=marker-skipped:task-gone")),
             "a cleared gone-task marker must emit marker-skipped:task-gone; log: {log:?}",
         );
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -12858,17 +12798,8 @@ transitions:
         // workspace — an out-of-band board move raced the worker's marker write.
         // Clearing is correct (the marker is stale), but it must be EXPLAINED on
         // the event stream so a written handoff marker is never silently dropped.
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-skip-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         let work_dir = home.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
@@ -12903,9 +12834,6 @@ transitions:
                 && l.contains("reason=marker-skipped:not-in-progress")),
             "a stale marker must emit marker-skipped:not-in-progress; log: {log:?}",
         );
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -12920,17 +12848,8 @@ transitions:
         // pins that independence: with a reconcile event already on the stream for
         // the task, the very next handoff tick still promotes and consumes the
         // marker.
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-reconcile-race-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         let work_dir = home.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
@@ -12969,8 +12888,6 @@ transitions:
         );
         assert!(!marker.exists(), "the marker must be consumed on promotion");
 
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     fn git_available() -> bool {
@@ -13004,17 +12921,8 @@ transitions:
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-detach-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         // A real repo at work_dir doubles as the main clone; the workspace's
         // worktree is checked out on the task branch, cut from main.
@@ -13112,9 +13020,6 @@ transitions:
             "line: {}",
             detach_lines[0]
         );
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -13129,17 +13034,8 @@ transitions:
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-pushfail-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         // Main clone + a bare origin it pushes `main` to.
         let work_dir = home.join("repo");
@@ -13328,26 +13224,17 @@ transitions:
             shelbi_state::load_task("demo", "fix-login").unwrap().task.column,
             Column::in_progress(),
         );
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// A hub-like fixture for the handoff-push tests: a main clone at
-    /// `<home>/repo` whose `main` is on a bare `<home>/origin.git`, and the
-    /// project's one workspace worktree checked out on `branch` (cut from main)
-    /// with one task commit.
-    fn push_fixture(
-        home: &std::path::Path,
-        branch: &str,
-    ) -> (Project, std::path::PathBuf, std::path::PathBuf) {
-        let work_dir = home.join("repo");
+    /// `repo`, a clone with one commit on `main`, which is on a bare `origin.git`.
+    fn build_pushed_main(dir: &std::path::Path) {
+        let work_dir = dir.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
         assert!(git_in(&work_dir, &["init", "-q", "-b", "main"]).status.success());
         std::fs::write(work_dir.join("README.md"), "# repo\n").unwrap();
         assert!(git_in(&work_dir, &["add", "README.md"]).status.success());
         assert!(git_in(&work_dir, &["commit", "-q", "-m", "init"]).status.success());
-        let bare = home.join("origin.git");
+        let bare = dir.join("origin.git");
         assert!(std::process::Command::new("git")
             .args(["init", "-q", "--bare", "-b", "main"])
             .arg(&bare)
@@ -13358,6 +13245,19 @@ transitions:
         let bare_str = bare.to_string_lossy().into_owned();
         assert!(git_in(&work_dir, &["remote", "add", "origin", &bare_str]).status.success());
         assert!(git_in(&work_dir, &["push", "-q", "-u", "origin", "main"]).status.success());
+    }
+
+    /// A hub-like fixture for the handoff-push tests: a main clone at
+    /// `<home>/repo` whose `main` is on a bare `<home>/origin.git`, and the
+    /// project's one workspace worktree checked out on `branch` (cut from main)
+    /// with one task commit.
+    fn push_fixture(
+        home: &std::path::Path,
+        branch: &str,
+    ) -> (Project, std::path::PathBuf, std::path::PathBuf) {
+        static REPOS: std::sync::OnceLock<crate::repo_snapshot::Snapshot> = std::sync::OnceLock::new();
+        REPOS.get_or_init(|| crate::repo_snapshot::Snapshot::of(build_pushed_main)).write_into(home);
+        let (work_dir, bare) = (home.join("repo"), home.join("origin.git"));
 
         let project = local_project(&work_dir);
         let wt = crate::workspace::workspace_worktree(&project.machines[0], &project.workspaces[0]);
@@ -13404,11 +13304,10 @@ transitions:
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _g = crate::test_lock::acquire();
-        let home = fresh_test_home("hand-move");
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
         let branch = "shelbi/fix-login";
-        let (project, wt, bare) = push_fixture(&home, branch);
+        let (project, wt, bare) = push_fixture(home, branch);
         let task = assigned_on(branch);
         let publish = || publish_branch_for_hand_move(&project, &default_workflow(), &task);
 
@@ -13438,8 +13337,6 @@ transitions:
         let events = std::fs::read_to_string(shelbi_state::events_log_path().unwrap()).unwrap();
         let column = shelbi_state::load_task("demo", "fix-login").unwrap().task.column;
         let (origin, local) = (rev(&bare, branch), rev(&wt, branch));
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
         assert_eq!(column, Column::review());
         assert_eq!(origin, local);
         assert!(!events.contains("status=skipped"), "{events}");
@@ -13452,18 +13349,17 @@ transitions:
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _g = crate::test_lock::acquire();
-        let home = fresh_test_home("hand-move-refused");
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
         let branch = "shelbi/fix-login";
-        let (project, wt, bare) = push_fixture(&home, branch);
+        let (project, wt, bare) = push_fixture(home, branch);
         let task = assigned_on(branch);
         let publish = |task: &shelbi_core::Issue| publish_branch_for_hand_move(&project, &default_workflow(), task);
 
         // Somebody else's commit is on origin.
         let other = home.join("other");
         let (from, to) = (bare.to_str().unwrap(), other.to_str().unwrap());
-        assert!(git_in(&home, &["clone", "-q", from, to]).status.success());
+        assert!(git_in(home, &["clone", "-q", from, to]).status.success());
         assert!(git_in(&other, &["checkout", "-q", "-b", branch]).status.success());
         std::fs::write(other.join("theirs.txt"), "theirs\n").unwrap();
         assert!(git_in(&other, &["add", "theirs.txt"]).status.success());
@@ -13481,8 +13377,6 @@ transitions:
         let elsewhere = publish(&on_another);
         std::fs::remove_dir_all(&wt).unwrap();
         let no_worktree = publish(&task);
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
 
         assert_eq!(
             blocked.unwrap_err(),
@@ -13629,18 +13523,9 @@ transitions:
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-bounce-push-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
-        let (project, wt, bare) = push_fixture(&home, "shelbi/fix-login");
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
+        let (project, wt, bare) = push_fixture(home, "shelbi/fix-login");
 
         // 1. First handoff: Shelbi pushes the branch and the task reaches review.
         ready_handoff_tick(&project, "fix-login", "shelbi/fix-login");
@@ -13706,9 +13591,6 @@ transitions:
             !log.lines().any(|l| l.contains(" status=blocked ")),
             "nothing may block; log: {log:?}",
         );
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -13735,17 +13617,8 @@ transitions:
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-dirty-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         let work_dir = home.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
@@ -13837,9 +13710,6 @@ transitions:
             1,
             "the worker must not be re-nudged every tick",
         );
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// A plan-shaped workflow: no edge pushes, opens a PR, or merges.
@@ -13887,20 +13757,12 @@ statuses:
 
     /// A fresh home with the push fixture, its worktree reset to `main` (no
     /// commits ahead), `workflow` saved as `plan` and `deploy` in progress on
-    /// it. Returns the project, the worktree and the home to remove.
-    fn result_fixture(tag: &str, workflow: &str) -> (Project, std::path::PathBuf, std::path::PathBuf) {
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-result-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+    /// it. Returns the home, the project and the worktree.
+    fn result_fixture(workflow: &str) -> (crate::test_lock::SharedHome, Project, std::path::PathBuf) {
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
         let branch = "shelbi/deploy";
-        let (project, wt, _bare) = push_fixture(&home, branch);
+        let (project, wt, _bare) = push_fixture(home, branch);
         assert!(git_in(&wt, &["reset", "-q", "--hard", "main"]).status.success());
         shelbi_state::save_project(&project).unwrap();
         write_project_workflow("plan", workflow);
@@ -13908,7 +13770,7 @@ statuses:
         task.workflow = Some("plan".into());
         task.branch = Some(branch.into());
         shelbi_state::save_task("demo", &task, "body").unwrap();
-        (project, wt, home)
+        (shared, project, wt)
     }
 
     fn handoff_tick(project: &Project) {
@@ -13935,8 +13797,7 @@ statuses:
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _g = crate::test_lock::acquire();
-        let (project, wt, home) = result_fixture("refuse", RESULT_WORKFLOW);
+        let (_home, project, wt) = result_fixture(RESULT_WORKFLOW);
         let marker = write_marker(&project, "deploy\n");
 
         // No result: refused, once, however many ticks it waits.
@@ -13972,9 +13833,6 @@ statuses:
         assert_eq!(result_lines("deploy", "status=saved round=1 outcome=succeeded"), 1);
         // A local issue keeps its result on the hub: no comment to post.
         assert!(shelbi_state::results::pending_comments("demo").is_empty());
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// The hub takes a result only from an ordinary file in the worktree.
@@ -13985,10 +13843,9 @@ statuses:
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _g = crate::test_lock::acquire();
-        let (project, wt, home) = result_fixture("not-ordinary", RESULT_WORKFLOW);
+        let (home, project, wt) = result_fixture(RESULT_WORKFLOW);
         let marker = write_marker(&project, "deploy\n");
-        let elsewhere = home.join("elsewhere.md");
+        let elsewhere = home.path().join("elsewhere.md");
         std::fs::write(&elsewhere, "Not the worker's result.\n").unwrap();
         write_worktree_result(&wt, "deploy", "");
         let file = wt.join(".shelbi/result.md");
@@ -14017,9 +13874,6 @@ statuses:
         handoff_tick(&project);
         assert_eq!(column_of("deploy"), Column::review(), "{:?}", task_events("deploy"));
         assert_eq!(shelbi_state::latest_result("demo", "deploy").unwrap().unwrap().result.body, "Deployed v1.8.2.");
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// The same over SSH: an ordinary result and PR description are taken, a
@@ -14097,8 +13951,7 @@ statuses:
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _g = crate::test_lock::acquire();
-        let (project, wt, home) = result_fixture("detached", RESULT_WORKFLOW);
+        let (_home, project, wt) = result_fixture(RESULT_WORKFLOW);
         assert!(git_in(&wt, &["checkout", "-q", "--detach", "main"]).status.success());
         assert!(git_in(&wt, &["branch", "-q", "-D", "shelbi/deploy"]).status.success());
         write_worktree_result(&wt, "deploy", "Deployed v1.8.2.\n");
@@ -14108,9 +13961,6 @@ statuses:
         let events = task_events("deploy");
         assert_eq!(column_of("deploy"), Column::review(), "{events:?}");
         assert!(!events.iter().any(|l| l.contains(" push ") || l.contains(" rebase ")), "{events:?}");
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -14121,8 +13971,7 @@ statuses:
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _g = crate::test_lock::acquire();
-        let (project, wt, home) = result_fixture("detached-commit", RESULT_WORKFLOW);
+        let (_home, project, wt) = result_fixture(RESULT_WORKFLOW);
         assert!(git_in(&wt, &["checkout", "-q", "--detach", "main"]).status.success());
         std::fs::write(wt.join("plan.md"), "a plan\n").unwrap();
         assert!(git_in(&wt, &["add", "plan.md"]).status.success());
@@ -14135,9 +13984,6 @@ statuses:
         assert_eq!(result_lines("deploy", "status=refused reason=unexpected-changes"), 1, "{:?}", task_events("deploy"));
         let messages = std::fs::read_to_string(wt.join(".shelbi/messages/deploy.log")).unwrap();
         assert!(messages.contains("1 commit(s)"), "{messages}");
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// A result workflow with no review status: done is the next stop.
@@ -14157,8 +14003,7 @@ statuses:
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _g = crate::test_lock::acquire();
-        let (project, wt, home) = result_fixture("no-review", RESULT_NO_REVIEW_WORKFLOW);
+        let (_home, project, wt) = result_fixture(RESULT_NO_REVIEW_WORKFLOW);
 
         write_worktree_result(&wt, "deploy", "---\noutcome: failed\n---\nHealth checks failed.\n");
         let marker = write_marker(&project, "deploy\n");
@@ -14180,9 +14025,6 @@ statuses:
         let rounds = shelbi_state::list_results("demo", "deploy").unwrap();
         assert_eq!(rounds.len(), 2);
         assert_eq!(rounds[1].result.outcome, shelbi_core::ResultOutcome::Succeeded);
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -14191,7 +14033,6 @@ statuses:
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _g = crate::test_lock::acquire();
         // The command writes to a relative path, so the file landing in the
         // project folder is what proves the working directory. Comparing
         // `$PWD` instead would need a path translation on Windows (Git Bash
@@ -14201,7 +14042,7 @@ statuses:
             "{RESULT_WORKFLOW}transitions:\n  - from: in-progress\n    to: review\n    run:\n      \
              - \"printf '%s\\\\n' \\\"$SHELBI_RESULT\\\" > run.out\"\n"
         );
-        let (project, wt, home) = result_fixture("run", &workflow);
+        let (_home, project, wt) = result_fixture(&workflow);
         write_worktree_result(&wt, "deploy", "Ready to ship v1.8.2.\n");
         write_marker(&project, "deploy\n");
         handoff_tick(&project);
@@ -14212,9 +14053,6 @@ statuses:
         let saved = shelbi_state::latest_result("demo", "deploy").unwrap().unwrap();
         assert_eq!(ran.lines().next(), Some(saved.path.to_str().unwrap()), "{ran}");
         assert!(!wt.join("run.out").exists(), "it didn't run in the workspace");
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -14232,20 +14070,11 @@ statuses:
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-nobranch-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         let branch = "shelbi/write-plan";
-        let (project, wt, bare) = push_fixture(&home, branch);
+        let (project, wt, bare) = push_fixture(home, branch);
         assert!(git_in(&wt, &["reset", "-q", "--hard", "main"]).status.success());
         shelbi_state::save_project(&project).unwrap();
         write_project_workflow("plan", workflow);
@@ -14309,9 +14138,6 @@ statuses:
         );
         let events = task_events("write-plan");
         assert!(!events.iter().any(|l| l.contains(" merge ")), "{events:?}");
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -14320,20 +14146,11 @@ statuses:
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-nobranch-commit-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         let branch = "shelbi/write-plan";
-        let (project, wt, bare) = push_fixture(&home, branch);
+        let (project, wt, bare) = push_fixture(home, branch);
         write_project_workflow("plan", NO_BRANCH_WORKFLOW);
         let mut task = in_progress_task("write-plan", "alpha");
         task.workflow = Some("plan".into());
@@ -14358,9 +14175,6 @@ statuses:
             rev(&wt, "HEAD"),
             "the worker's commit must reach origin",
         );
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -14371,20 +14185,11 @@ statuses:
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-app-refuses-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         let branch = "shelbi/write-plan";
-        let (project, wt, _bare) = push_fixture(&home, branch);
+        let (project, wt, _bare) = push_fixture(home, branch);
         assert!(git_in(&wt, &["reset", "-q", "--hard", "main"]).status.success());
         write_project_workflow(
             "app",
@@ -14425,9 +14230,6 @@ transitions:
                 && l.contains(" reason=no-commits-ahead")),
             "{events:?}",
         );
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -14440,17 +14242,8 @@ transitions:
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-noahead-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         let work_dir = home.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
@@ -14503,9 +14296,6 @@ transitions:
             !log.lines().any(|l| l.contains(" task=fix-login ") && l.contains(" in_progress -> review ")),
             "no review transition must be logged; log: {log:?}",
         );
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -14517,17 +14307,8 @@ transitions:
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-detachfail-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         let work_dir = home.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
@@ -14572,9 +14353,6 @@ transitions:
                 && l.contains("reason=worktree-detach-failed")),
             "a detach failure must be traceably logged; log: {log:?}"
         );
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -14589,17 +14367,8 @@ transitions:
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-openprfail-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         // Main clone + a bare origin it pushes `main` to, so the pre-handoff
         // push succeeds and only `open_pr` is left to fail.
@@ -14668,24 +14437,10 @@ transitions:
 
         // A `gh` stub that FAILS `pr list`, so `open_pr`'s idempotency lookup
         // errors and the action fails deterministically regardless of whether a
-        // real `gh` is on the machine. `run_in_dir` sources `~/.profile`, so
-        // prepending the stub dir there (with HOME pinned) shadows `gh` while
-        // real `git` still resolves from the system PATH.
-        let bin = home.join("stub-bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        shelbi_state::test_support::write_executable(
-            bin.join("gh"),
+        // real `gh` is on the machine.
+        let _gh = crate::test_lock::stub_gh(
             "#!/bin/sh\ncase \"$*\" in\n  *\"pr list\"*) echo 'no GitHub remote' >&2; exit 1 ;;\n  *) exit 1 ;;\nesac\n",
         );
-        std::fs::write(
-            home.join(".profile"),
-            format!("export PATH=\"{}:$PATH\"\n", crate::test_lock::sh_path(&bin)),
-        )
-        .unwrap();
-        let prev_home = std::env::var_os("HOME");
-        let prev_shell = std::env::var_os("SHELL");
-        std::env::set_var("HOME", &home);
-        std::env::set_var("SHELL", "/bin/sh");
 
         let marker = write_marker(&project, "fix-login\n");
         maybe_apply_ready_handoff(
@@ -14695,15 +14450,6 @@ transitions:
             &Host::Local,
             &SessionTarget::slot("s", "w"),
         );
-
-        match prev_home {
-            Some(v) => std::env::set_var("HOME", v),
-            None => std::env::remove_var("HOME"),
-        }
-        match prev_shell {
-            Some(v) => std::env::set_var("SHELL", v),
-            None => std::env::remove_var("SHELL"),
-        }
 
         // The card stays in-progress and the marker is retained for a retry.
         assert_eq!(
@@ -14738,9 +14484,6 @@ transitions:
             git_in(&bare, &["rev-parse", "shelbi/fix-login"]).status.success(),
             "the pre-handoff push should have published the branch to origin",
         );
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// Materialize a named workflow (reference form) plus the default
@@ -14755,41 +14498,10 @@ transitions:
         std::fs::write(&path, yaml).unwrap();
     }
 
-    /// Install a stub `gh` on the login-shell PATH that reports "no open PR"
-    /// for `pr list` (so `merge` takes the hub-side fetch+merge path) and
-    /// succeeds for anything else. Returns the previous `HOME`/`SHELL` so the
-    /// caller can restore them. `run_in_dir` runs git/gh through a login shell
-    /// that sources `~/.profile`, so pointing `HOME` at a tempdir whose
-    /// `.profile` prepends the stub dir makes `gh` resolve to the stub while
-    /// real `git` still resolves from the system PATH.
-    fn install_gh_stub_no_pr(home: &std::path::Path) -> (Option<std::ffi::OsString>, Option<std::ffi::OsString>) {
-        let bin = home.join("stub-bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        shelbi_state::test_support::write_executable(
-            bin.join("gh"),
-            "#!/bin/sh\ncase \"$*\" in\n  *\"pr list\"*) : ;;\n  *) : ;;\nesac\nexit 0\n",
-        );
-        std::fs::write(
-            home.join(".profile"),
-            format!("export PATH=\"{}:$PATH\"\n", crate::test_lock::sh_path(&bin)),
-        )
-        .unwrap();
-        let prev_home = std::env::var_os("HOME");
-        let prev_shell = std::env::var_os("SHELL");
-        std::env::set_var("HOME", home);
-        std::env::set_var("SHELL", "/bin/sh");
-        (prev_home, prev_shell)
-    }
-
-    fn restore_home_shell(prev: (Option<std::ffi::OsString>, Option<std::ffi::OsString>)) {
-        match prev.0 {
-            Some(v) => std::env::set_var("HOME", v),
-            None => std::env::remove_var("HOME"),
-        }
-        match prev.1 {
-            Some(v) => std::env::set_var("SHELL", v),
-            None => std::env::remove_var("SHELL"),
-        }
+    /// A stub `gh` that reports "no open PR" for `pr list`, so `merge` takes the
+    /// hub-side fetch and merge path, and succeeds for anything else.
+    fn gh_with_no_pr() -> crate::test_lock::StubGh {
+        crate::test_lock::stub_gh("#!/bin/sh\nexit 0\n")
     }
 
     #[test]
@@ -14804,17 +14516,8 @@ transitions:
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-automerge-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         // Main clone + bare origin. Set a repo-local identity so the hub-side
         // merge's throwaway worktree (which shares this repo's config) can
@@ -14889,7 +14592,7 @@ transitions:
         task.branch = Some("subtask/subtask-a".into());
         shelbi_state::save_task("demo", &task, "body").unwrap();
 
-        let prev = install_gh_stub_no_pr(&home);
+        let _gh = gh_with_no_pr();
         let marker = write_marker(&project, "subtask-a\n");
         maybe_apply_ready_handoff(
             &project,
@@ -14898,7 +14601,6 @@ transitions:
             &Host::Local,
             &SessionTarget::slot("s", "w"),
         );
-        restore_home_shell(prev);
 
         assert_eq!(
             shelbi_state::load_task("demo", "subtask-a")
@@ -14950,9 +14652,6 @@ transitions:
                 && l.contains(" reason=workspace:ready-marker ")),
             "log: {log:?}"
         );
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -14967,17 +14666,8 @@ transitions:
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-mergefail-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         let work_dir = home.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
@@ -15046,7 +14736,7 @@ transitions:
         task.branch = Some("subtask/subtask-a".into());
         shelbi_state::save_task("demo", &task, "body").unwrap();
 
-        let prev = install_gh_stub_no_pr(&home);
+        let _gh = gh_with_no_pr();
         let marker = write_marker(&project, "subtask-a\n");
         maybe_apply_ready_handoff(
             &project,
@@ -15055,7 +14745,6 @@ transitions:
             &Host::Local,
             &SessionTarget::slot("s", "w"),
         );
-        restore_home_shell(prev);
 
         assert_eq!(
             shelbi_state::load_task("demo", "subtask-a")
@@ -15082,9 +14771,6 @@ transitions:
                 && l.contains(" in_progress -> done ")),
             "no done transition must be logged when the merge failed; log: {log:?}"
         );
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// A subtask whose parent moved under it: `feature/x` is on origin, the
@@ -15161,6 +14847,7 @@ transitions:
         (project, bare, wt, sibling_tip)
     }
 
+    #[cfg(unix)]
     fn fresh_test_home(tag: &str) -> std::path::PathBuf {
         let home = std::env::temp_dir().join(format!(
             "shelbi-poller-{tag}-{}-{}",
@@ -15194,12 +14881,11 @@ transitions:
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _g = crate::test_lock::acquire();
-        let home = fresh_test_home("rebase-conflict");
-        std::env::set_var("SHELBI_HOME", &home);
-        let (project, bare, wt, sibling_tip) = conflicting_subtask_fixture(&home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
+        let (project, bare, wt, sibling_tip) = conflicting_subtask_fixture(home);
 
-        let prev = install_gh_stub_no_pr(&home);
+        let _gh = gh_with_no_pr();
         // The worker's session is up (idle at its prompt): it gets a prompt.
         crate::workspace::set_test_pane_liveness(Some(Liveness::Alive));
         crate::merge_conflict::test_prompts::capture();
@@ -15268,7 +14954,6 @@ transitions:
         .success());
         let marker = write_marker(&project, "subtask-a\n");
         run_ready_handoff(&project);
-        restore_home_shell(prev);
 
         assert_eq!(
             shelbi_state::load_task("demo", "subtask-a").unwrap().task.column,
@@ -15279,9 +14964,6 @@ transitions:
         let merged = String::from_utf8_lossy(&git_in(&bare, &["show", "feature/x:shared.txt"]).stdout)
             .to_string();
         assert_eq!(merged, "sibling\nsubtask a\n", "the resolution lands on the parent");
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -15292,19 +14974,17 @@ transitions:
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _g = crate::test_lock::acquire();
-        let home = fresh_test_home("rebase-conflict-queued");
-        std::env::set_var("SHELBI_HOME", &home);
-        let (project, _bare, wt, _sibling_tip) = conflicting_subtask_fixture(&home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
+        let (project, _bare, wt, _sibling_tip) = conflicting_subtask_fixture(home);
 
-        let prev = install_gh_stub_no_pr(&home);
+        let _gh = gh_with_no_pr();
         crate::workspace::set_test_pane_liveness(Some(Liveness::Dead));
         crate::merge_conflict::test_prompts::capture();
         let marker = write_marker(&project, "subtask-a\n");
         run_ready_handoff(&project);
         let prompts = crate::merge_conflict::test_prompts::take();
         crate::workspace::set_test_pane_liveness(None);
-        restore_home_shell(prev);
 
         assert!(prompts.is_empty(), "no session to prompt: {prompts:?}");
         assert!(!marker.exists());
@@ -15315,9 +14995,6 @@ transitions:
         assert_eq!(line["kind"], "directive");
         let body = line["body"].as_str().unwrap();
         assert!(body.contains("git rebase origin/feature/x"), "{body}");
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -15325,17 +15002,8 @@ transitions:
         // Neither a handoff status nor a merge-firing edge out of the
         // active status — still a misconfiguration: the task stays put and
         // the marker is consumed so it doesn't re-log every tick.
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-deadend-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         let work_dir = home.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
@@ -15375,24 +15043,12 @@ transitions:
             "task must stay in-progress when no advance target exists"
         );
         assert!(!marker.exists(), "misconfigured marker should be cleared");
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
     fn absent_review_marker_is_a_noop() {
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-noop-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         let work_dir = home.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
@@ -15414,9 +15070,6 @@ transitions:
                 .column,
             Column::in_progress()
         );
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -15482,17 +15135,8 @@ transitions:
     fn zen_heartbeat_cue_only_fires_when_zen_is_on() {
         // Zen off (no state.json) → no cue at all, and any stale Zen cadence
         // counters are cleared so a later off→on re-enable starts fresh.
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-zencue-off-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
         let work_dir = home.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
         let project = local_project(&work_dir);
@@ -15505,24 +15149,12 @@ transitions:
         assert_eq!(zen_heartbeat_cue(&project, &mut hb, Instant::now()), None);
         assert_eq!(hb.zen_heartbeats, 0, "off must reset the summary counter");
         assert_eq!(hb.zen_last_reread, None, "off must reset the reread timer");
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
     fn zen_heartbeat_cue_summary_and_reread_cadences() {
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-zencue-on-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
         let work_dir = home.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
         let project = local_project(&work_dir);
@@ -15566,9 +15198,6 @@ transitions:
             ),
             "reread must not fire twice back-to-back"
         );
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -15576,17 +15205,8 @@ transitions:
         // Zen on but no zenmode.md on disk (e.g. before the next reload
         // materializes it): the summary tick degrades to a bare `zen=on`
         // rather than dropping the heartbeat.
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-zencue-missing-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
         let work_dir = home.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
         let project = local_project(&work_dir);
@@ -15605,9 +15225,6 @@ transitions:
             zen_heartbeat_cue(&project, &mut hb, t0),
             Some(ZenHeartbeatCue::Plain),
         );
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -15615,17 +15232,8 @@ transitions:
         // A workspace transition lands in events.log moments before the
         // heartbeat attempt — the heartbeat must skip this consideration
         // so active boards don't get padded with no-op lines.
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-hb-debounce-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         let work_dir = home.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
@@ -15651,9 +15259,6 @@ transitions:
             hb_lines.is_empty(),
             "debounce must skip emission when events.log was just written; log: {body:?}"
         );
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -15664,17 +15269,8 @@ transitions:
         // standard interval, but it must never silence the emitter. Live, the
         // heartbeat was observed to go quiet right after a zen toggle; this
         // pins the bound so a regression can't reintroduce a permanent stall.
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-hb-zen-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         let work_dir = home.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
@@ -15703,9 +15299,6 @@ transitions:
             body.lines().any(|l| l.contains("heartbeat")),
             "a zen toggle must not silence the heartbeat emitter; log: {body:?}"
         );
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// A temp `SHELBI_HOME` with project `demo` on the awareness system (v2)
@@ -15920,17 +15513,8 @@ transitions:
         // Project sets `heartbeat: off`: the function must clear any
         // outstanding schedule (so flipping it back on later starts a
         // fresh interval) and never append to events.log.
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-hb-off-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         let work_dir = home.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
@@ -15952,9 +15536,6 @@ transitions:
 
         let log = shelbi_state::events_log_path().unwrap();
         assert!(!log.exists() || std::fs::read_to_string(&log).unwrap().is_empty());
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -16023,17 +15604,8 @@ transitions:
         // declared machine's health check just wedged the link). The offline
         // defer must be bounded by `standard`, not the current (max) interval —
         // otherwise one blip suppresses the heartbeat for a whole `max`.
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-hb-blip-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         let work_dir = home.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
@@ -16077,8 +15649,6 @@ transitions:
             "offline windows never emit a heartbeat"
         );
 
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     fn todo_task(id: &str) -> Issue {
@@ -16157,7 +15727,7 @@ transitions:
     #[test]
     fn a_state_change_made_in_linear_reconciles_into_a_transition_with_owner() {
         use shelbi_state::linear_client::{fixture, FakeLinear};
-        let _home = crate::test_lock::isolated_home();
+        let _home = crate::test_lock::shared_home();
         shelbi_state::linear_store::clear_linear_caches_for_test();
         let home = shelbi_state::shelbi_home().unwrap();
         let work_dir = home.join("repo");
@@ -16229,7 +15799,7 @@ transitions:
         // the awareness delivery answers it with a digest, and that digest
         // counts the card in `zen_eligible` so a Zen orchestrator scans it.
         use shelbi_state::linear_client::{fixture, FakeLinear};
-        let _home = crate::test_lock::isolated_home();
+        let _home = crate::test_lock::shared_home();
         shelbi_state::linear_store::clear_linear_caches_for_test();
         let home = shelbi_state::shelbi_home().unwrap();
         let work_dir = home.join("repo");
@@ -17530,17 +17100,8 @@ transitions:
 
     #[test]
     fn maybe_emit_heartbeat_backs_off_exponentially_while_quiescent() {
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-hb-backoff-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         let work_dir = home.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
@@ -17573,24 +17134,12 @@ transitions:
         );
         // Five quiescent emissions, one per forced tick.
         assert_eq!(hb_line_count(), 5, "one heartbeat per quiescent tick");
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
     fn maybe_emit_heartbeat_holds_standard_while_work_in_flight() {
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-hb-inflight-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         let work_dir = home.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
@@ -17615,9 +17164,6 @@ transitions:
                 "cadence must stay at standard while a task is in flight"
             );
         }
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -18007,7 +17553,7 @@ transitions:
     fn gate_task_is_served_is_false_for_an_unassigned_gate() {
         // A gate with no assignment has no worker — the parked case the pass
         // dispatches. Deterministic: no assignment, so no pane is probed.
-        let _g = crate::test_lock::acquire();
+        let _home = crate::test_lock::shared_home();
         let work_dir = std::env::temp_dir();
         let project = local_project(&work_dir);
         assert!(!gate_task_is_served(
@@ -18022,17 +17568,8 @@ transitions:
         // released developer workspace) is treated as parked, not served — the
         // stale value must never suppress the gate dispatch. Deterministic: an
         // unknown workspace resolves to no machine/addr, so no pane is probed.
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-gate-ghost-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
         let work_dir = home.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
         let project = local_project(&work_dir);
@@ -18040,8 +17577,6 @@ transitions:
             &project,
             &adversarial_gate_task("t-gate", Some("ghost-slot"))
         ));
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -18050,17 +17585,8 @@ transitions:
         // the gate is served (its agent is booting/running), so the pass leaves
         // it alone and never re-dispatches it. Deterministic: the confirmation
         // short-circuits before any pane probe.
-        let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!(
-            "shelbi-poller-gate-served-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELBI_HOME", &home);
+        let shared = crate::test_lock::shared_home();
+        let home = shared.path();
 
         let work_dir = home.join("repo");
         std::fs::create_dir_all(&work_dir).unwrap();
@@ -18074,9 +17600,6 @@ transitions:
             &project,
             &adversarial_gate_task("t-gate", Some("alpha"))
         ));
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     // -- handoff-push retry ledger ------------------------------------------

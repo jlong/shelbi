@@ -14,6 +14,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use shelbi_core::child_output::GRACE;
 use shelbi_core::Host;
 use shelbi_ssh::askpass::run_until_fed;
 use shelbi_ssh::{
@@ -21,12 +22,15 @@ use shelbi_ssh::{
 };
 
 /// The holder has a session of its own, as a master does, so killing the
-/// process group of the `ssh` doesn't reach it. It lets go after
-/// 40 seconds. A command with `never-ends` in it doesn't end on its own.
+/// process group of the `ssh` doesn't reach it. It has stdin too, so what fits
+/// in that pipe can be written though nobody reads it. The `ssh` waits for the
+/// holder to have its session before it goes on: ending sooner, it would take
+/// the holder with it, and nothing would hold the pipes. The holder lets go
+/// after 40 seconds. A command with `never-ends` in it doesn't end on its own.
 const FAKE_SSH: &str = r#"#!/bin/sh
-perl -MPOSIX -e 'POSIX::setsid(); sleep 40' &
 echo said
 echo why >&2
+perl -MPOSIX -e 'pipe(R, W); if (fork) { close(W); <R>; exit } POSIX::setsid(); close(W); sleep 40'
 case " $* " in *never-ends*) exec sleep 40 ;; esac
 exit 0
 "#;
@@ -60,6 +64,15 @@ fn soon<T>(what: &str, call: impl FnOnce() -> T) -> T {
     result
 }
 
+/// [`soon`], for a command that ends on its own. It can't have returned before
+/// the grace was over if the holder really had its pipes.
+fn soon_though_held<T>(what: &str, call: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let result = soon(what, call);
+    assert!(start.elapsed() >= GRACE, "nothing held the pipes of {what}: it took {:?}", start.elapsed());
+    result
+}
+
 fn said(out: std::io::Result<std::process::Output>) {
     let out = out.unwrap();
     assert!(out.status.success());
@@ -69,18 +82,19 @@ fn said(out: std::io::Result<std::process::Output>) {
 #[test]
 fn a_command_that_ended_returns_with_its_output() {
     let host = devbox();
-    said(soon("run", || run(&host, ["true"])));
-    said(soon("run_with_deadline", || run_with_deadline(&host, ["true"], Duration::from_secs(60))));
-    said(soon("run_no_multiplex", || run_no_multiplex(&host, ["true"])));
+    said(soon_though_held("run", || run(&host, ["true"])));
+    said(soon_though_held("run_with_deadline", || run_with_deadline(&host, ["true"], Duration::from_secs(60))));
+    said(soon_though_held("run_no_multiplex", || run_no_multiplex(&host, ["true"])));
 }
 
 #[test]
 fn so_does_one_under_a_pollers_scope() {
     let host = devbox();
     let _scope = enter_cancel_scope(Duration::from_secs(60), Arc::new(AtomicBool::new(false)));
-    said(soon("run", || run(&host, ["true"])));
-    said(soon("run_no_multiplex", || run_no_multiplex(&host, ["true"])));
-    assert_eq!(soon("run_with_stdin", || run_with_stdin(&host, ["cat"], b"x")).unwrap(), "said\n");
+    said(soon_though_held("run", || run(&host, ["true"])));
+    said(soon_though_held("run_no_multiplex", || run_no_multiplex(&host, ["true"])));
+    let fed = soon_though_held("run_with_stdin", || run_with_stdin(&host, ["cat"], b"x"));
+    assert_eq!(fed.unwrap(), "said\n");
 }
 
 #[test]
@@ -88,8 +102,9 @@ fn one_that_is_fed_returns_too_though_nobody_reads_all_of_it() {
     let host = devbox();
     // More than a pipe holds. The holder has the reading end too.
     let bytes = vec![b'x'; 1 << 20];
-    assert!(soon("run_with_stdin", || run_with_stdin(&host, ["cat"], &bytes)).is_err());
-    said(soon("run_until_fed", || {
+    let error = soon_though_held("run_with_stdin", || run_with_stdin(&host, ["cat"], &bytes)).unwrap_err();
+    assert!(error.to_string().contains("before it read all its input"), "{error}");
+    said(soon_though_held("run_until_fed", || {
         run_until_fed(&mut build_command(&host, ["cat"]), None, Duration::from_secs(60), Some(&bytes), None)
     }));
 }

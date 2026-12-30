@@ -55,7 +55,7 @@ type CallLog = Arc<Mutex<Vec<String>>>;
 struct Fixture {
     home: PathBuf,
     log: CallLog,
-    _lock: std::sync::MutexGuard<'static, ()>,
+    _lock: crate::test_lock::Alone,
 }
 
 impl Fixture {

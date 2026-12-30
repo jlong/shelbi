@@ -32,14 +32,28 @@ struct Repo(tempfile::TempDir);
 
 impl Repo {
     fn new() -> Repo {
-        let repo = Repo(tempfile::tempdir().unwrap());
-        repo.git(&["init", "-q", "-b", "main"]);
-        repo.git(&["config", "user.email", "test@example.com"]);
-        repo.git(&["config", "user.name", "Test"]);
-        repo.git(&["config", "commit.gpgsign", "false"]);
-        repo.commit("base.txt", "chore: start");
-        repo.git(&["checkout", "-q", "-b", "topic"]);
-        repo
+        static REPO: std::sync::OnceLock<crate::repo_snapshot::Snapshot> = std::sync::OnceLock::new();
+        let built = REPO.get_or_init(|| {
+            crate::repo_snapshot::Snapshot::of(|dir| {
+                let repo = Repo(tempfile::tempdir_in(dir).unwrap());
+                repo.build();
+                // Its files are what the snapshot is of, not its directory.
+                for entry in std::fs::read_dir(repo.path()).unwrap() {
+                    let entry = entry.unwrap();
+                    std::fs::rename(entry.path(), dir.join(entry.file_name())).unwrap();
+                }
+            })
+        });
+        Repo(built.write_out())
+    }
+
+    fn build(&self) {
+        self.git(&["init", "-q", "-b", "main"]);
+        self.git(&["config", "user.email", "test@example.com"]);
+        self.git(&["config", "user.name", "Test"]);
+        self.git(&["config", "commit.gpgsign", "false"]);
+        self.commit("base.txt", "chore: start");
+        self.git(&["checkout", "-q", "-b", "topic"]);
     }
 
     fn path(&self) -> &Path {

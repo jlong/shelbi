@@ -118,7 +118,7 @@ mod tests {
     const PROJECT: &str = "demo";
 
     struct HomeGuard {
-        _lock: std::sync::MutexGuard<'static, ()>,
+        _lock: crate::test_lock::Alone,
         prev_home: Option<std::ffi::OsString>,
         home: std::path::PathBuf,
     }

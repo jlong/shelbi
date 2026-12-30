@@ -559,15 +559,19 @@ mod tests {
     }
 
     fn fixture_repo() -> (tempfile::TempDir, PathBuf) {
-        let tmp = tempfile::tempdir().unwrap();
+        static REPO: std::sync::OnceLock<crate::repo_snapshot::Snapshot> = std::sync::OnceLock::new();
+        let tmp = REPO.get_or_init(|| crate::repo_snapshot::Snapshot::of(build_repo)).write_out();
         let repo = tmp.path().to_path_buf();
-        run_git(&repo, &["init", "-q", "-b", "main", "."]);
-        run_git(&repo, &["config", "user.email", "test@example.com"]);
-        run_git(&repo, &["config", "user.name", "Test"]);
-        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
-        run_git(&repo, &["add", "README.md"]);
-        run_git(&repo, &["commit", "-q", "-m", "init"]);
         (tmp, repo)
+    }
+
+    fn build_repo(repo: &std::path::Path) {
+        run_git(repo, &["init", "-q", "-b", "main", "."]);
+        run_git(repo, &["config", "user.email", "test@example.com"]);
+        run_git(repo, &["config", "user.name", "Test"]);
+        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+        run_git(repo, &["add", "README.md"]);
+        run_git(repo, &["commit", "-q", "-m", "init"]);
     }
 
     /// A hub-repo clone whose `<base>` branch lives ONLY on `origin` — the
@@ -1299,20 +1303,17 @@ mod tests {
 
     // ----- ensure_branch_for_in_progress -------------------------------
 
-    fn write_task(home: &std::path::Path, project: &str, task: &Issue, body: &str) {
-        std::env::set_var("SHELBI_HOME", home);
+    fn write_task(project: &str, task: &Issue, body: &str) {
         shelbi_state::save_task(project, task, body).unwrap();
     }
 
     #[test]
     fn ensure_cuts_and_persists_branch_for_unbranched_task() {
-        let _g = test_lock::acquire();
-        let home = fresh_home("ensure-cut");
+        let _home = crate::test_lock::shared_home();
         let (_tmp, repo) = fixture_repo();
         let p = project_at(&repo, None);
 
         write_task(
-            &home,
             &p.name,
             &task_with("solo", Column::todo(), None, &[]),
             "",
@@ -1326,22 +1327,17 @@ mod tests {
         // in-memory change.
         let reloaded = shelbi_state::load_task(&p.name, "solo").unwrap();
         assert_eq!(reloaded.task.branch.as_deref(), Some("shelbi/solo"));
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
     fn ensure_uses_dep_branch_as_base_for_chained_task() {
-        let _g = test_lock::acquire();
-        let home = fresh_home("ensure-chain");
+        let _home = crate::test_lock::shared_home();
         let (_tmp, repo) = fixture_repo();
         let p = project_at(&repo, None);
 
         // Dep `a` exists on disk with its branch already cut (typical
         // shape for an in-progress dep).
         run_git(&repo, &["branch", "shelbi/a", "main"]);
-        std::env::set_var("SHELBI_HOME", &home);
         shelbi_state::save_task(
             &p.name,
             &task_with("a", Column::in_progress(), Some("shelbi/a"), &[]),
@@ -1387,9 +1383,6 @@ mod tests {
             a_sha,
             "shelbi/b must be cut at shelbi/a's HEAD"
         );
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -1438,12 +1431,10 @@ mod tests {
         // hub yet (e.g. an SSH workspace that hasn't pushed). The cut must
         // refuse rather than silently rebase onto main and pretend
         // depends_on was satisfied.
-        let _g = test_lock::acquire();
-        let home = fresh_home("ensure-missing-base");
+        let _home = crate::test_lock::shared_home();
         let (_tmp, repo) = fixture_repo();
         let p = project_at(&repo, None);
 
-        std::env::set_var("SHELBI_HOME", &home);
         shelbi_state::save_task(
             &p.name,
             &task_with("a", Column::in_progress(), Some("shelbi/a"), &[]),
@@ -1460,9 +1451,6 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("shelbi/a"), "msg: {msg}");
         assert!(!branch_exists(&repo, "shelbi/b"));
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -1471,12 +1459,10 @@ mod tests {
         // the branch). Dep A's task file still has `branch: shelbi/a`.
         // Starting B (which depends on A) must succeed by cutting off
         // the project base, not blow up because `shelbi/a` is gone.
-        let _g = test_lock::acquire();
-        let home = fresh_home("ensure-done-dep");
+        let _home = crate::test_lock::shared_home();
         let (_tmp, repo) = fixture_repo();
         let p = project_at(&repo, None);
 
-        std::env::set_var("SHELBI_HOME", &home);
         shelbi_state::save_task(
             &p.name,
             &task_with("a", Column::done(), Some("shelbi/a"), &[]),
@@ -1509,21 +1495,16 @@ mod tests {
             .unwrap()
             .stdout;
         assert_eq!(main_sha, b_sha, "shelbi/b must be cut at main's HEAD");
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
     fn ensure_refuses_when_dep_is_still_in_todo() {
         // Dep A hasn't been started; B depends on A. The cut must refuse
         // and name A rather than silently falling back to main.
-        let _g = test_lock::acquire();
-        let home = fresh_home("ensure-todo-dep");
+        let _home = crate::test_lock::shared_home();
         let (_tmp, repo) = fixture_repo();
         let p = project_at(&repo, None);
 
-        std::env::set_var("SHELBI_HOME", &home);
         shelbi_state::save_task(&p.name, &task_with("a", Column::todo(), None, &[]), "").unwrap();
         shelbi_state::save_task(&p.name, &task_with("b", Column::todo(), None, &["a"]), "")
             .unwrap();
@@ -1536,9 +1517,6 @@ mod tests {
         assert!(msg.contains("`b`"), "msg: {msg}");
         assert!(msg.contains("not yet started: a"), "msg: {msg}");
         assert!(!branch_exists(&repo, "shelbi/b"));
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     // ----- `produces: result` issues get no branch ----------------------
@@ -1569,11 +1547,9 @@ mod tests {
 
     #[test]
     fn ensure_cuts_and_saves_no_branch_for_a_result_issue() {
-        let _g = test_lock::acquire();
-        let home = fresh_home("ensure-result");
+        let _home = crate::test_lock::shared_home();
         let (_tmp, repo) = fixture_repo();
         let p = project_at(&repo, None);
-        std::env::set_var("SHELBI_HOME", &home);
         shelbi_state::save_task(&p.name, &result_task(&p, "plan", Column::todo(), &[]), "").unwrap();
         let before = std::fs::read_to_string(shelbi_state::task_path(&p.name, "plan").unwrap()).unwrap();
 
@@ -1585,35 +1561,25 @@ mod tests {
             before,
             "nothing is saved on the issue"
         );
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
     fn a_result_issue_still_waits_for_a_dependency_that_has_not_started() {
-        let _g = test_lock::acquire();
-        let home = fresh_home("ensure-result-blocked");
+        let _home = crate::test_lock::shared_home();
         let (_tmp, repo) = fixture_repo();
         let p = project_at(&repo, None);
-        std::env::set_var("SHELBI_HOME", &home);
         shelbi_state::save_task(&p.name, &task_with("a", Column::todo(), None, &[]), "").unwrap();
         shelbi_state::save_task(&p.name, &result_task(&p, "plan", Column::todo(), &["a"]), "").unwrap();
 
         let err = ensure_branch_for_in_progress(&p, "plan").unwrap_err().to_string();
         assert!(err.contains("dep(s) not yet started: a"), "{err}");
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
     fn an_issue_that_depends_on_a_result_issue_is_cut_from_the_normal_base() {
-        let _g = test_lock::acquire();
-        let home = fresh_home("ensure-after-result");
+        let _home = crate::test_lock::shared_home();
         let (_tmp, repo) = fixture_repo();
         let p = project_at(&repo, None);
-        std::env::set_var("SHELBI_HOME", &home);
         // The result issue is in progress with no branch, as dispatch left it.
         shelbi_state::save_task(&p.name, &result_task(&p, "plan", Column::in_progress(), &[]), "").unwrap();
         shelbi_state::save_task(&p.name, &task_with("build", Column::todo(), None, &["plan"]), "").unwrap();
@@ -1625,8 +1591,5 @@ mod tests {
             String::from_utf8(out.stdout).unwrap().trim().to_string()
         };
         assert_eq!(sha("shelbi/build"), sha("main"), "cut from the project base");
-
-        std::env::remove_var("SHELBI_HOME");
-        let _ = std::fs::remove_dir_all(&home);
     }
 }

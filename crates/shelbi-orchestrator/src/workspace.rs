@@ -15453,7 +15453,7 @@ mod rebase_git_tests {
     #[test]
     fn scp_signs_in_as_ssh_does() {
         use shelbi_state::tailnet::ssh::{set_connection, Connection};
-        let _g = crate::test_lock::isolated_home();
+        let _home = crate::test_lock::shared_home();
         let args = || -> Vec<String> {
             let cmd = scp_command("devbox", Path::new("/tmp/a"), "devbox:b");
             cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
@@ -15497,7 +15497,7 @@ mod rebase_git_tests {
     #[cfg(unix)]
     #[test]
     fn refresh_skills_rm_cannot_escape_spaced_worktree() {
-        let _home = crate::test_lock::isolated_home();
+        let _home = crate::test_lock::shared_home();
         let root = std::env::temp_dir().join(format!("shelbi-rm-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         // Sibling that the buggy word-split (`rm -rf <root>/my`) would nuke.
@@ -16193,32 +16193,6 @@ mod sync_worktree_git_tests {
     use shelbi_core::{AgentRunnerSpec, MachineKind, OrchestratorSpec, WorkspaceSpec};
     use std::collections::BTreeMap;
 
-    struct StateHomeGuard {
-        previous: Option<std::ffi::OsString>,
-        _home: tempfile::TempDir,
-    }
-
-    impl StateHomeGuard {
-        fn install() -> Self {
-            let home = tempfile::tempdir().unwrap();
-            let previous = std::env::var_os("SHELBI_HOME");
-            std::env::set_var("SHELBI_HOME", home.path());
-            Self {
-                previous,
-                _home: home,
-            }
-        }
-    }
-
-    impl Drop for StateHomeGuard {
-        fn drop(&mut self) {
-            match self.previous.take() {
-                Some(previous) => std::env::set_var("SHELBI_HOME", previous),
-                None => std::env::remove_var("SHELBI_HOME"),
-            }
-        }
-    }
-
     fn git_available() -> bool {
         std::process::Command::new("git")
             .arg("--version")
@@ -16365,8 +16339,7 @@ mod sync_worktree_git_tests {
 
     #[test]
     fn ensure_workspace_worktree_creates_missing_worktree_on_task_branch() {
-        let _state_lock = crate::test_lock::acquire();
-        let _home = StateHomeGuard::install();
+        let _home = crate::test_lock::shared_home();
         // bug-review-workspace-open-creates-missing-worktree: a task is
         // assigned to a workspace (e.g. a review workspace on a task already
         // in Review) but the workspace's worktree was never created. The pane
@@ -16458,8 +16431,7 @@ mod sync_worktree_git_tests {
 
     #[test]
     fn ensure_workspace_worktree_preserves_existing_worktree() {
-        let _state_lock = crate::test_lock::acquire();
-        let _home = StateHomeGuard::install();
+        let _home = crate::test_lock::shared_home();
         // The recovery must never disturb an in-flight worktree: if one
         // already exists (even dirty, even on another branch), `ensure` is a
         // no-op. Otherwise opening a workspace mid-task could reset the branch
@@ -16917,8 +16889,7 @@ mod sync_worktree_git_tests {
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _lock = crate::test_lock::acquire();
-        let _home = StateHomeGuard::install();
+        let _home = crate::test_lock::shared_home();
         let repo = init_repo("assigned-detach-ok");
         let origin = wire_bare_origin(&repo, "assigned-detach-ok");
         let project = project_at(&repo);
@@ -16955,8 +16926,7 @@ mod sync_worktree_git_tests {
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _lock = crate::test_lock::acquire();
-        let _home = StateHomeGuard::install();
+        let _home = crate::test_lock::shared_home();
         let repo = init_repo("assigned-detach-skip");
         let origin = wire_bare_origin(&repo, "assigned-detach-skip");
         let project = project_at(&repo);
@@ -17555,7 +17525,7 @@ mod sync_worktree_freshcut_tests {
 
     #[test]
     fn a_workspace_in_a_repository_with_no_commits_says_so() {
-        let _home = crate::test_lock::isolated_home();
+        let _home = crate::test_lock::shared_home();
         let repo = fresh_root("nocommits");
         assert_git_ok(&run_git_in(&repo, &["init", "-q", "-b", "main"]), "git init");
         let workspace = WorkspaceSpec {
@@ -17630,7 +17600,15 @@ mod sync_worktree_freshcut_tests {
     /// both point at the stale commit — no fetch has run since the clone.
     /// Returns `(root, machine_repo, fresh_sha, stale_sha)`.
     fn stale_clone_fixture(label: &str) -> (PathBuf, PathBuf, String, String) {
+        static REPOS: std::sync::OnceLock<crate::repo_snapshot::Snapshot> = std::sync::OnceLock::new();
         let root = fresh_root(label);
+        REPOS.get_or_init(|| crate::repo_snapshot::Snapshot::of(build_stale_clone)).write_into(&root);
+        let machine = root.join("machine");
+        let (fresh, stale) = (rev_parse(&root.join("writer"), "main"), rev_parse(&machine, "main"));
+        (root, machine, fresh, stale)
+    }
+
+    fn build_stale_clone(root: &std::path::Path) {
         let seed = root.join("seed");
         std::fs::create_dir_all(&seed).unwrap();
         assert_git_ok(
@@ -17642,7 +17620,7 @@ mod sync_worktree_freshcut_tests {
         let bare = root.join("origin.git");
         assert_git_ok(
             &run_git_in(
-                &root,
+                root,
                 &[
                     "clone",
                     "-q",
@@ -17657,7 +17635,7 @@ mod sync_worktree_freshcut_tests {
         let machine = root.join("machine");
         assert_git_ok(
             &run_git_in(
-                &root,
+                root,
                 &[
                     "clone",
                     "-q",
@@ -17673,7 +17651,7 @@ mod sync_worktree_freshcut_tests {
         let writer = root.join("writer");
         assert_git_ok(
             &run_git_in(
-                &root,
+                root,
                 &[
                     "clone",
                     "-q",
@@ -17695,8 +17673,6 @@ mod sync_worktree_freshcut_tests {
         );
         let fresh = rev_parse(&writer, "main");
         assert_ne!(fresh, stale, "fixture must advance origin past the clone");
-
-        (root, machine, fresh, stale)
     }
 
     #[test]
@@ -18045,7 +18021,7 @@ mod sync_worktree_freshcut_tests {
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _g = crate::test_lock::acquire();
+        let home = crate::test_lock::shared_home();
         let (root, machine_repo, _fresh, _stale) = stale_clone_fixture("event");
         assert_git_ok(
             &run_git_in(
@@ -18059,11 +18035,6 @@ mod sync_worktree_freshcut_tests {
             ),
             "break origin",
         );
-        let home = root.join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        let prev_home = std::env::var_os("SHELBI_HOME");
-        std::env::set_var("SHELBI_HOME", &home);
-
         let project = dispatch_project(&machine_repo, "claude", Vec::new());
 
         let result = start_workspace_on_task(StartSpec {
@@ -18079,11 +18050,6 @@ mod sync_worktree_freshcut_tests {
         });
 
         let events = std::fs::read_to_string(home.join("events.log")).unwrap_or_default();
-
-        match prev_home {
-            Some(v) => std::env::set_var("SHELBI_HOME", v),
-            None => std::env::remove_var("SHELBI_HOME"),
-        }
 
         assert!(
             result.is_err(),
@@ -18354,13 +18320,8 @@ mod sync_worktree_freshcut_tests {
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _g = crate::test_lock::acquire();
+        let home = crate::test_lock::shared_home();
         let (root, machine_repo, remote_tip) = branch_in_use_fixture("review-dispatch");
-        let home = root.join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        let prev_home = std::env::var_os("SHELBI_HOME");
-        std::env::set_var("SHELBI_HOME", &home);
-
         let project = dispatch_project(
             &machine_repo,
             "shelbi-test-missing-runner-binary",
@@ -18381,11 +18342,6 @@ mod sync_worktree_freshcut_tests {
         });
 
         let events = std::fs::read_to_string(home.join("events.log")).unwrap_or_default();
-
-        match prev_home {
-            Some(v) => std::env::set_var("SHELBI_HOME", v),
-            None => std::env::remove_var("SHELBI_HOME"),
-        }
 
         let err = result.expect_err("the missing runner binary must stop the dispatch");
         assert!(
@@ -18412,13 +18368,8 @@ mod sync_worktree_freshcut_tests {
             eprintln!("skipping: git not on PATH");
             return;
         }
-        let _g = crate::test_lock::acquire();
+        let _home = crate::test_lock::shared_home();
         let (root, machine_repo, _fresh, _stale) = stale_clone_fixture("pr-body-claim");
-        let home = root.join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        let prev_home = std::env::var_os("SHELBI_HOME");
-        std::env::set_var("SHELBI_HOME", &home);
-
         let project = dispatch_project(
             &machine_repo,
             "shelbi-test-missing-runner-binary",
@@ -18466,11 +18417,6 @@ mod sync_worktree_freshcut_tests {
         write_body("BODY FOR B");
         let b_with_body = body_for("task-b");
         let a_after_b = body_for("task-a");
-
-        match prev_home {
-            Some(v) => std::env::set_var("SHELBI_HOME", v),
-            None => std::env::remove_var("SHELBI_HOME"),
-        }
 
         assert!(a_first.starts_with("BODY FOR A"), "{a_first}");
         assert!(a_again.starts_with("BODY FOR A"), "{a_again}");

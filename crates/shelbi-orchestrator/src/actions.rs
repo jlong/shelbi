@@ -2263,6 +2263,9 @@ fn remote_branch_exists(host: &Host, wt: &str, branch: &str) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::OnceLock;
+
+    use crate::repo_snapshot::Snapshot;
     use super::*;
     use shelbi_core::{
         AgentRunnerSpec, Column, HeartbeatConfig, Machine, MachineKind, OrchestratorSpec,
@@ -2369,15 +2372,21 @@ mod tests {
     /// Build a tiny fixture repo with a `main` branch and an extra
     /// `feature` branch. Returns the repo path.
     fn fixture_repo_with_feature() -> (tempfile::TempDir, PathBuf) {
-        let tmp = tempfile::tempdir().unwrap();
+        static REPO: OnceLock<Snapshot> = OnceLock::new();
+        let tmp = REPO
+            .get_or_init(|| {
+                Snapshot::of(|repo| {
+                    run_git(repo, &["init", "-q", "-b", "main", "."]);
+                    run_git(repo, &["config", "user.email", "test@example.com"]);
+                    run_git(repo, &["config", "user.name", "Test"]);
+                    std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+                    run_git(repo, &["add", "README.md"]);
+                    run_git(repo, &["commit", "-q", "-m", "init"]);
+                    run_git(repo, &["branch", "feature"]);
+                })
+            })
+            .write_out();
         let repo = tmp.path().to_path_buf();
-        run_git(&repo, &["init", "-q", "-b", "main", "."]);
-        run_git(&repo, &["config", "user.email", "test@example.com"]);
-        run_git(&repo, &["config", "user.name", "Test"]);
-        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
-        run_git(&repo, &["add", "README.md"]);
-        run_git(&repo, &["commit", "-q", "-m", "init"]);
-        run_git(&repo, &["branch", "feature"]);
         (tmp, repo)
     }
 
@@ -2681,7 +2690,7 @@ mod tests {
 
     #[test]
     fn delete_branch_removes_remote_but_defers_local_when_review_slot_holds_it() {
-        let _home = crate::test_lock::isolated_home();
+        let _home = crate::test_lock::shared_home();
         // Accept path: the branch is merged, but the review slot still has it
         // checked out. `git branch -D` from the hub can't run (git refuses to
         // delete a branch checked out in a linked worktree), but the REMOTE
@@ -2718,7 +2727,7 @@ mod tests {
 
     #[test]
     fn delete_branch_not_present_when_branch_already_gone() {
-        let _home = crate::test_lock::isolated_home();
+        let _home = crate::test_lock::shared_home();
         // Use the origin-bearing fixture so `remote_branch_exists` has
         // a remote to probe; a hub repo without `origin` configured is
         // not a realistic shape for this primitive.
@@ -2784,27 +2793,27 @@ mod tests {
     /// clone whose `origin` points at it. Lets us drive `delete_branch`'s
     /// remote-side codepath without GitHub.
     fn fixture_repo_with_origin() -> (tempfile::TempDir, PathBuf, PathBuf) {
-        let tmp = tempfile::tempdir().unwrap();
-        let remote = tmp.path().join("origin.git");
-        let local = tmp.path().join("local");
-        run_git(tmp.path(), &["init", "-q", "--bare", "origin.git"]);
+        static REPOS: OnceLock<Snapshot> = OnceLock::new();
+        let tmp = REPOS.get_or_init(|| Snapshot::of(build_repo_with_origin)).write_out();
+        let (remote, local) = (tmp.path().join("origin.git"), tmp.path().join("local"));
+        (tmp, remote, local)
+    }
+
+    fn build_repo_with_origin(dir: &std::path::Path) {
+        let local = dir.join("local");
+        run_git(dir, &["init", "-q", "--bare", "origin.git"]);
 
         std::fs::create_dir_all(&local).unwrap();
         run_git(&local, &["init", "-q", "-b", "main", "."]);
         run_git(&local, &["config", "user.email", "test@example.com"]);
         run_git(&local, &["config", "user.name", "Test"]);
-        run_git(
-            &local,
-            &["remote", "add", "origin", remote.to_str().unwrap()],
-        );
+        run_git(&local, &["remote", "add", "origin", dir.join("origin.git").to_str().unwrap()]);
         std::fs::write(local.join("README.md"), "hi\n").unwrap();
         run_git(&local, &["add", "README.md"]);
         run_git(&local, &["commit", "-q", "-m", "init"]);
         run_git(&local, &["push", "-u", "origin", "main"]);
         run_git(&local, &["branch", "feature"]);
         run_git(&local, &["push", "-u", "origin", "feature"]);
-
-        (tmp, remote, local)
     }
 
     #[test]
@@ -2838,7 +2847,7 @@ mod tests {
 
     #[test]
     fn push_branch_pushes_when_local_is_ahead_of_origin() {
-        let _home = crate::test_lock::isolated_home();
+        let _home = crate::test_lock::shared_home();
         // Local `feature` advanced past `origin/feature` (a normal commit the
         // worker made) — `push_branch` must actually push it.
         let (_tmp, _remote, local) = fixture_repo_with_origin();
@@ -3040,7 +3049,7 @@ mod tests {
 
     #[test]
     fn delete_branch_removes_local_and_remote() {
-        let _home = crate::test_lock::isolated_home();
+        let _home = crate::test_lock::shared_home();
         let (_tmp, _remote, local) = fixture_repo_with_origin();
 
         let mut runners = BTreeMap::new();
@@ -3120,7 +3129,7 @@ mod tests {
 
     #[test]
     fn keeping_delete_keeps_a_branch_holding_the_only_copy_of_its_commits() {
-        let _home = crate::test_lock::isolated_home();
+        let _home = crate::test_lock::shared_home();
         let (_tmp, _remote, local) = fixture_repo_with_origin();
         commit_on(&local, "feature", "a.txt");
         commit_on(&local, "feature", "b.txt");
@@ -3141,7 +3150,7 @@ mod tests {
     #[test]
     fn keeping_delete_counts_commits_only_origin_has() {
         // Pushed from another clone: the hub's own refs have never seen them.
-        let _home = crate::test_lock::isolated_home();
+        let _home = crate::test_lock::shared_home();
         let (tmp, remote, local) = fixture_repo_with_origin();
         let other = tmp.path().join("other");
         run_git(
@@ -3165,7 +3174,7 @@ mod tests {
 
     #[test]
     fn keeping_delete_deletes_a_branch_whose_commits_exist_elsewhere() {
-        let _home = crate::test_lock::isolated_home();
+        let _home = crate::test_lock::shared_home();
         let (_tmp, _remote, local) = fixture_repo_with_origin();
         let wt = local.to_string_lossy().into_owned();
         let project = project_with_workspace(&local, "never-spawned");
@@ -3192,7 +3201,7 @@ mod tests {
     fn keeping_delete_ignores_a_detached_worktree_at_the_branch_tip() {
         // A handoff leaves the worker's worktree detached at the tip; it moves
         // on with its next issue, so it's no copy.
-        let _home = crate::test_lock::isolated_home();
+        let _home = crate::test_lock::shared_home();
         let (_tmp, repo) = fixture_repo_with_feature();
         commit_on(&repo, "feature", "a.txt");
         let project = project_with_detached_workspace(&repo, "alpha", "feature");
@@ -3205,9 +3214,7 @@ mod tests {
 
     #[test]
     fn delete_branch_preserves_cutoff_for_deferred_multi_parent_child() {
-        let _g = auto_fire_lock();
-        let home = fresh_shelbi_home("delete-deferred-cutoff");
-        std::env::set_var("SHELBI_HOME", &home);
+        let _home = crate::test_lock::shared_home();
 
         let (_tmp, _remote, local) = fixture_repo_with_stacked_branches();
         add_second_parent_branch(&local);
@@ -3247,8 +3254,6 @@ mod tests {
             &["git", "rev-parse", "--verify", "origin/parent"],
         )
         .is_ok());
-
-        std::env::remove_var("SHELBI_HOME");
     }
 
     // --- open_pr target resolution chain ----------------------------------
@@ -4403,9 +4408,17 @@ mod tests {
     /// `child` (one commit past parent). Origin tracks all three. Returns
     /// the temp dir guard, the bare remote path, and the working clone.
     fn fixture_repo_with_stacked_branches() -> (tempfile::TempDir, PathBuf, PathBuf) {
-        let (tmp, remote, local) = fixture_repo_with_origin();
+        static REPOS: OnceLock<Snapshot> = OnceLock::new();
+        let tmp = REPOS.get_or_init(|| Snapshot::of(build_repo_with_stacked_branches)).write_out();
+        let (remote, local) = (tmp.path().join("origin.git"), tmp.path().join("local"));
+        (tmp, remote, local)
+    }
+
+    fn build_repo_with_stacked_branches(dir: &std::path::Path) {
         // The `feature` branch from the origin fixture isn't needed for
-        // these tests — leave it alone.
+        // these tests: leave it alone.
+        build_repo_with_origin(dir);
+        let local = dir.join("local");
 
         // Create `parent` off main with a commit.
         run_git(&local, &["checkout", "-b", "parent", "main"]);
@@ -4424,8 +4437,6 @@ mod tests {
         // Park HEAD on main so restack's hub work_dir starts in the same
         // state the orchestrator usually leaves it in.
         run_git(&local, &["checkout", "main"]);
-
-        (tmp, remote, local)
     }
 
     /// Simulate that `parent` already merged into `main` on origin (squash
@@ -4490,20 +4501,17 @@ mod tests {
         t
     }
 
-    /// `restack()` probes for an open PR with `gh pr list` (and retargets one
-    /// with `gh pr edit`) through the login-shell runner, which resolves `gh`
-    /// from `$SHELL`, `$HOME/.profile` and `PATH`. The merge tests further down
-    /// and sibling modules (`zen`, `poller`, `git`) point those process-wide
-    /// vars at a stub `gh` while holding `crate::test_lock`, so a restack test
-    /// running beside them without the lock picks up the stub (a fake PR
-    /// number) or a `HOME` with no gh setup. Every restack test takes it.
-    fn restack_gh_lock() -> std::sync::MutexGuard<'static, ()> {
-        crate::test_lock::acquire()
-    }
+    // `restack()` probes for an open PR with `gh pr list` (and retargets one
+    // with `gh pr edit`) through the login-shell runner, which resolves `gh`
+    // from `$SHELL`, `$HOME/.profile` and `PATH`. Tests in sibling modules
+    // (`zen`, `git`) point those process-wide vars at a stub `gh` while they
+    // hold `crate::test_lock` alone, so a restack
+    // test running beside them without the lock picks up the stub (a fake PR
+    // number) or a `HOME` with no gh setup. Every restack test shares it.
 
     #[test]
     fn restack_rebases_child_onto_new_base_and_force_pushes() {
-        let _g = restack_gh_lock();
+        let _home = crate::test_lock::shared_home();
         let (_tmp, _remote, local) = fixture_repo_with_stacked_branches();
         advance_main_with_parent_squashed(&local);
 
@@ -4576,7 +4584,7 @@ mod tests {
 
     #[test]
     fn restack_is_idempotent_when_already_on_new_base() {
-        let _g = restack_gh_lock();
+        let _home = crate::test_lock::shared_home();
         // After a successful restack, re-running with the same args must
         // be a clean no-op. The rebase that *would* run replays the same
         // commits onto the same base, but we'd still force-push — which
@@ -4603,7 +4611,7 @@ mod tests {
 
     #[test]
     fn restack_skips_when_workspace_holds_the_child_branch() {
-        let _g = restack_gh_lock();
+        let _home = crate::test_lock::shared_home();
         // A workspace actively working in the child branch's worktree would
         // diverge from a force-push. Mirror `delete_branch`'s skip-on-hold
         // policy: surface the workspace name so the operator can choose to
@@ -4639,7 +4647,7 @@ mod tests {
 
     #[test]
     fn restack_skips_when_child_has_no_branch() {
-        let _g = restack_gh_lock();
+        let _home = crate::test_lock::shared_home();
         let (_tmp, _remote, local) = fixture_repo_with_stacked_branches();
         let project = project_with_no_workspaces(&local);
 
@@ -4659,7 +4667,7 @@ mod tests {
 
     #[test]
     fn restack_skips_when_child_branch_is_not_on_origin() {
-        let _g = restack_gh_lock();
+        let _home = crate::test_lock::shared_home();
         // push_branch hasn't fired yet — restack has nothing to rewrite.
         let (_tmp, _remote, local) = fixture_repo_with_stacked_branches();
         advance_main_with_parent_squashed(&local);
@@ -4680,7 +4688,7 @@ mod tests {
 
     #[test]
     fn restack_skips_when_child_has_no_commits_past_from_base() {
-        let _g = restack_gh_lock();
+        let _home = crate::test_lock::shared_home();
         // If child's tip is at parent's tip (workspace's branch was opened
         // but never advanced), the rebase would slide the branch tip up
         // to `onto` — turning an empty stack into "the merged target."
@@ -4709,7 +4717,7 @@ mod tests {
 
     #[test]
     fn restack_skips_when_rebase_produces_conflicts() {
-        let _g = restack_gh_lock();
+        let _home = crate::test_lock::shared_home();
         // Cook a conflict: have child write to a file that main also
         // changes (after the parent squash). When restack tries to replay
         // child's commit onto main, git refuses with a conflict.
@@ -4758,10 +4766,9 @@ mod tests {
     // on top of an already-tested `merge()`.
     //
     // These tests need a `SHELBI_HOME` because `restack_children` calls
-    // `shelbi_state::list_tasks`. We serialize them on the orchestrator-
-    // crate-wide `test_lock` so `lifecycle::tests` (which also mutates
-    // `SHELBI_HOME`) can't race us — a per-module lock would silently
-    // interleave on the global env var.
+    // `shelbi_state::list_tasks`. Each has one of its own
+    // (`test_lock::shared_home`), and a `gh` of its own where it needs one
+    // (`test_lock::stub_gh`), so they run side by side.
 
     /// Merging, restacking and the PR actions for a project that isn't on
     /// GitHub (`git_host`), against the GitHub routing.
@@ -4770,33 +4777,14 @@ mod tests {
     /// What a Zen check on record holds a merge off GitHub to.
     mod zen_pin;
 
-    fn auto_fire_lock() -> std::sync::MutexGuard<'static, ()> {
-        crate::test_lock::acquire()
-    }
-
     fn write_task_file(project: &str, task: &Issue) {
         shelbi_state::save_task(project, task, "").unwrap();
     }
 
-    fn fresh_shelbi_home(tag: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!(
-            "shelbi-restack-test-{}-{}-{}",
-            std::process::id(),
-            tag,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&p).unwrap();
-        p
-    }
 
     #[test]
     fn restack_children_cascades_only_to_not_done_dependents() {
-        let _g = auto_fire_lock();
-        let home = fresh_shelbi_home("auto-fire");
-        std::env::set_var("SHELBI_HOME", &home);
+        let _home = crate::test_lock::shared_home();
 
         let (_tmp, _remote, local) = fixture_repo_with_stacked_branches();
         advance_main_with_parent_squashed(&local);
@@ -4856,15 +4844,11 @@ mod tests {
         .unwrap();
         let subjects: Vec<&str> = child_log.lines().collect();
         assert_eq!(subjects[0], "child work", "{child_log}");
-
-        std::env::remove_var("SHELBI_HOME");
     }
 
     #[test]
     fn restack_children_defers_multi_parent_child_until_all_parents_done() {
-        let _g = auto_fire_lock();
-        let home = fresh_shelbi_home("multi-parent-defer");
-        std::env::set_var("SHELBI_HOME", &home);
+        let _home = crate::test_lock::shared_home();
 
         let (_tmp, _remote, local) = fixture_repo_with_stacked_branches();
         add_second_parent_branch(&local);
@@ -4908,15 +4892,11 @@ mod tests {
         let subjects: Vec<&str> = child_log.lines().collect();
         assert_eq!(subjects[0], "child work", "{child_log}");
         assert_eq!(subjects[1], "parent work", "{child_log}");
-
-        std::env::remove_var("SHELBI_HOME");
     }
 
     #[test]
     fn restack_children_rebases_multi_parent_child_once_when_all_parents_done() {
-        let _g = auto_fire_lock();
-        let home = fresh_shelbi_home("multi-parent-ready");
-        std::env::set_var("SHELBI_HOME", &home);
+        let _home = crate::test_lock::shared_home();
 
         let (_tmp, _remote, local) = fixture_repo_with_stacked_branches();
         add_second_parent_branch(&local);
@@ -4974,15 +4954,11 @@ mod tests {
             !subjects.contains(&"parent2 work"),
             "child history should not replay the second parent branch:\n{child_log}"
         );
-
-        std::env::remove_var("SHELBI_HOME");
     }
 
     #[test]
     fn restack_children_with_no_dependents_returns_empty() {
-        let _g = auto_fire_lock();
-        let home = fresh_shelbi_home("no-children");
-        std::env::set_var("SHELBI_HOME", &home);
+        let _home = crate::test_lock::shared_home();
 
         let (_tmp, _remote, local) = fixture_repo_with_stacked_branches();
         advance_main_with_parent_squashed(&local);
@@ -4995,8 +4971,6 @@ mod tests {
 
         let outcomes = restack_children(&project, &parent, "parent", "main");
         assert!(outcomes.is_empty(), "{outcomes:?}");
-
-        std::env::remove_var("SHELBI_HOME");
     }
 
     // --- merge via PR: restack target is the PR's stored base -------------
@@ -5004,15 +4978,12 @@ mod tests {
     // The gh path is normally integration-only, but the F9 regression
     // (children restacked onto the recomputed project base instead of the
     // branch the PR actually merged into) needs pinning. We drive the
-    // public `merge()` end-to-end with a stub `gh` on PATH: `run_in_dir`
-    // launches every command through a login shell that sources
-    // `~/.profile` (see `git.rs::run_in_dir_runs_in_login_shell_that_sources_rc`),
-    // so pointing HOME at a tempdir whose `.profile` prepends our stub-bin
-    // dir makes `gh` resolve to the stub while `git` stays real.
+    // public `merge()` end-to-end with a stub `gh` (`test_lock::stub_gh`),
+    // while `git` stays real.
 
     #[test]
     fn merge_via_pr_restacks_children_onto_the_prs_stored_base() {
-        let _g = auto_fire_lock();
+        let _home = crate::test_lock::shared_home();
 
         // Stacked fixture, plus a `develop` branch simulating where PR #7
         // for `parent` really merged: develop = main + squashed parent.
@@ -5029,11 +5000,7 @@ mod tests {
         run_git(&local, &["push", "-u", "origin", "develop"]);
         run_git(&local, &["checkout", "main"]);
 
-        let stub = tempfile::tempdir().unwrap();
-        let bin = stub.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        shelbi_state::test_support::write_executable(
-            bin.join("gh"),
+        let _gh = crate::test_lock::stub_gh(
             r#"#!/bin/sh
 case "$*" in
   *"pr list"*"--head parent"*) echo 7 ;;
@@ -5047,18 +5014,7 @@ esac
 exit 0
 "#,
         );
-        std::fs::write(
-            stub.path().join(".profile"),
-            format!("export PATH=\"{}:$PATH\"\n", crate::test_lock::sh_path(&bin)),
-        )
-        .unwrap();
 
-        let prev_shell = std::env::var_os("SHELL");
-        let prev_home = std::env::var_os("HOME");
-        std::env::set_var("SHELL", "/bin/sh");
-        std::env::set_var("HOME", stub.path());
-        let home = fresh_shelbi_home("via-pr-base");
-        std::env::set_var("SHELBI_HOME", &home);
 
         let mut parent_task = bare_task("par");
         parent_task.branch = Some("parent".into());
@@ -5070,18 +5026,6 @@ exit 0
 
         let project = project_with_no_workspaces(&local);
         let result = merge(&project, "fixture", &parent_task, None);
-
-        // Restore the env before asserting so a failure doesn't leave the
-        // process-global vars pointing at dead tempdirs for later tests.
-        match prev_shell {
-            Some(v) => std::env::set_var("SHELL", v),
-            None => std::env::remove_var("SHELL"),
-        }
-        match prev_home {
-            Some(v) => std::env::set_var("HOME", v),
-            None => std::env::remove_var("HOME"),
-        }
-        std::env::remove_var("SHELBI_HOME");
 
         let result = result.unwrap();
         match &result.merge {
@@ -5135,7 +5079,7 @@ exit 0
         // the transition executor's target resolution, and the direct
         // regression for the incident where `shelbi action merge` dumped a
         // subtask's whole delta onto `main`.
-        let _g = auto_fire_lock();
+        let _home = crate::test_lock::shared_home();
 
         let (_tmp, _remote, local) = fixture_repo_with_origin();
         // A `topic` branch cut from `feature` with a commit of its own,
@@ -5153,23 +5097,8 @@ exit 0
             .to_string();
 
         // Stub `gh` so `merge`'s `pr list` probe reports no open PR (hub-side
-        // path). See the `merge_via_pr` test for the login-shell mechanics.
-        let stub = tempfile::tempdir().unwrap();
-        let bin = stub.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        shelbi_state::test_support::write_executable(bin.join("gh"), "#!/bin/sh\nexit 0\n");
-        std::fs::write(
-            stub.path().join(".profile"),
-            format!("export PATH=\"{}:$PATH\"\n", crate::test_lock::sh_path(&bin)),
-        )
-        .unwrap();
-
-        let prev_shell = std::env::var_os("SHELL");
-        let prev_home = std::env::var_os("HOME");
-        std::env::set_var("SHELL", "/bin/sh");
-        std::env::set_var("HOME", stub.path());
-        let home = fresh_shelbi_home("merge-workflow-base");
-        std::env::set_var("SHELBI_HOME", &home);
+        // path).
+        let _gh = crate::test_lock::stub_gh("#!/bin/sh\nexit 0\n");
 
         // Materialize a workflow whose base is `feature`, and a task that
         // references it. `load_task_workflow` reads these off SHELBI_HOME.
@@ -5201,16 +5130,6 @@ transitions:
         let project = project_with_no_workspaces(&local);
         // No --target: the effective base must come from the workflow.
         let result = merge(&project, "fixture", &task, None);
-
-        match prev_shell {
-            Some(v) => std::env::set_var("SHELL", v),
-            None => std::env::remove_var("SHELL"),
-        }
-        match prev_home {
-            Some(v) => std::env::set_var("HOME", v),
-            None => std::env::remove_var("HOME"),
-        }
-        std::env::remove_var("SHELBI_HOME");
 
         let result = result.expect("merge should resolve the workflow base and land on it");
         match &result.merge {
@@ -5246,54 +5165,11 @@ transitions:
         );
     }
 
-    /// Install a gh stub on PATH whose body is `script`, point HOME/SHELL at
-    /// it so `run_in_dir`'s login shell resolves the stub, and return
-    /// `(tempdir, prev_shell, prev_home)`. Restore with [`restore_stub_env`].
-    /// Mirrors the login-shell mechanics documented on
-    /// `merge_via_pr_restacks_children_onto_the_prs_stored_base`.
-    fn install_gh_stub(
-        script: &str,
-    ) -> (
-        tempfile::TempDir,
-        Option<std::ffi::OsString>,
-        Option<std::ffi::OsString>,
-    ) {
-        let stub = tempfile::tempdir().unwrap();
-        let bin = stub.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        shelbi_state::test_support::write_executable(bin.join("gh"), script);
-        std::fs::write(
-            stub.path().join(".profile"),
-            format!("export PATH=\"{}:$PATH\"\n", crate::test_lock::sh_path(&bin)),
-        )
-        .unwrap();
-        let prev_shell = std::env::var_os("SHELL");
-        let prev_home = std::env::var_os("HOME");
-        std::env::set_var("SHELL", "/bin/sh");
-        std::env::set_var("HOME", stub.path());
-        (stub, prev_shell, prev_home)
-    }
-
-    fn restore_stub_env(
-        prev_shell: Option<std::ffi::OsString>,
-        prev_home: Option<std::ffi::OsString>,
-    ) {
-        match prev_shell {
-            Some(v) => std::env::set_var("SHELL", v),
-            None => std::env::remove_var("SHELL"),
-        }
-        match prev_home {
-            Some(v) => std::env::set_var("HOME", v),
-            None => std::env::remove_var("HOME"),
-        }
-        std::env::remove_var("SHELBI_HOME");
-    }
-
     #[test]
     fn open_pr_records_a_new_pr_on_the_task_and_merge_keeps_it() {
-        let _g = auto_fire_lock();
+        let _home = crate::test_lock::shared_home();
         let (_tmp, _remote, local) = fixture_repo_with_origin();
-        let (_stub, prev_shell, prev_home) = install_gh_stub(
+        let _gh = crate::test_lock::stub_gh(
             r#"#!/bin/sh
 case "$*" in
   *"--state merged"*) echo "2137 abc123 head 2026-11-05T12:00:00Z main" ;;
@@ -5303,8 +5179,6 @@ esac
 exit 0
 "#,
         );
-        let home = fresh_shelbi_home("open-pr-records");
-        std::env::set_var("SHELBI_HOME", &home);
 
         let mut task = bare_task("t");
         task.branch = Some("topic".into());
@@ -5334,7 +5208,6 @@ exit 0
             .unwrap()
             .unwrap()
             .task;
-        restore_stub_env(prev_shell, prev_home);
 
         assert_eq!(opened.unwrap(), Some(2137));
         assert_eq!(
@@ -5351,11 +5224,11 @@ exit 0
     /// Run `open_pr` for an issue titled "The issue" on a `topic` branch with the
     /// commits `build` makes, and return every `gh` call. `open` is the PR that's
     /// already open, if any.
-    fn gh_calls_of_open_pr(home: &str, open: &str, build: impl Fn(&std::path::Path)) -> String {
-        let _g = auto_fire_lock();
+    fn gh_calls_of_open_pr(open: &str, build: impl Fn(&std::path::Path)) -> String {
+        let _home = crate::test_lock::shared_home();
         let (tmp, _remote, local) = fixture_repo_with_origin();
         let log = tmp.path().join("gh.log");
-        let (_stub, prev_shell, prev_home) = install_gh_stub(&format!(
+        let _gh = crate::test_lock::stub_gh(&format!(
             r#"#!/bin/sh
 echo "$*" >> '{}'
 case "$*" in
@@ -5366,8 +5239,6 @@ esac
 "#,
             log.display()
         ));
-        let home = fresh_shelbi_home(home);
-        std::env::set_var("SHELBI_HOME", &home);
 
         let mut task = bare_task("t");
         task.title = "The issue".into();
@@ -5385,7 +5256,6 @@ esac
         build(&wt);
 
         let opened = open_pr(&project, "fixture", &task, "body", None);
-        restore_stub_env(prev_shell, prev_home);
         opened.unwrap();
         std::fs::read_to_string(log).unwrap()
     }
@@ -5401,7 +5271,7 @@ esac
     /// other change from this branch's.
     #[test]
     fn open_pr_names_the_pr_after_the_work_and_not_the_last_merge() {
-        let calls = gh_calls_of_open_pr("open-pr-title-merge", "", |wt| {
+        let calls = gh_calls_of_open_pr("", |wt| {
             commit_file(wt, "work.txt", "Hold the tabs still");
             run_git(wt, &["checkout", "-q", "--detach", "origin/main"]);
             commit_file(wt, "other.txt", "Somebody else's work");
@@ -5423,7 +5293,7 @@ esac
 
     #[test]
     fn open_pr_takes_the_issues_title_when_no_commit_speaks_for_the_branch() {
-        let calls = gh_calls_of_open_pr("open-pr-title-issue", "", |wt| {
+        let calls = gh_calls_of_open_pr("", |wt| {
             commit_file(wt, "a.txt", "Add the window");
             commit_file(wt, "b.txt", "Add the menu");
         });
@@ -5432,7 +5302,7 @@ esac
 
     #[test]
     fn open_pr_leaves_the_title_of_an_open_pr_alone() {
-        let calls = gh_calls_of_open_pr("open-pr-title-kept", "55", |wt| {
+        let calls = gh_calls_of_open_pr("55", |wt| {
             commit_file(wt, "a.txt", "Add the window");
         });
         assert!(!calls.contains("--title") && !calls.contains("pr edit"), "{calls}");
@@ -5442,10 +5312,10 @@ esac
     /// commits or the issue are called.
     #[test]
     fn merge_lands_the_pr_under_the_title_it_has_now() {
-        let _g = auto_fire_lock();
+        let _home = crate::test_lock::shared_home();
         let (tmp, _remote, local) = fixture_repo_with_origin();
         let log = tmp.path().join("gh.log");
-        let (_stub, prev_shell, prev_home) = install_gh_stub(&format!(
+        let _gh = crate::test_lock::stub_gh(&format!(
             r#"#!/bin/sh
 echo "$*" >> '{}'
 case "$*" in
@@ -5458,7 +5328,6 @@ esac
 "#,
             log.display()
         ));
-        std::env::set_var("SHELBI_HOME", fresh_shelbi_home("merge-title"));
         let mut task = bare_task("t");
         task.branch = Some("feature".into());
         write_task_file("fixture", &task);
@@ -5467,7 +5336,6 @@ esac
         project.git.host = Some(shelbi_core::GitHost::Github);
 
         let merged = merge(&project, "fixture", &task, None);
-        restore_stub_env(prev_shell, prev_home);
 
         merged.unwrap();
         let calls = std::fs::read_to_string(log).unwrap();
@@ -5476,9 +5344,9 @@ esac
 
     #[test]
     fn open_pr_records_a_pr_it_finds_with_its_url() {
-        let _g = auto_fire_lock();
+        let _home = crate::test_lock::shared_home();
         let (_tmp, _remote, local) = fixture_repo_with_origin();
-        let (_stub, prev_shell, prev_home) = install_gh_stub(
+        let _gh = crate::test_lock::stub_gh(
             r#"#!/bin/sh
 case "$*" in
   *"pr view"*) echo "https://github.com/o/r/pull/55" ;;
@@ -5487,8 +5355,6 @@ esac
 exit 0
 "#,
         );
-        let home = fresh_shelbi_home("open-pr-finds");
-        std::env::set_var("SHELBI_HOME", &home);
 
         let mut task = bare_task("t");
         task.branch = Some("topic".into());
@@ -5509,7 +5375,6 @@ exit 0
             .unwrap()
             .unwrap()
             .task;
-        restore_stub_env(prev_shell, prev_home);
 
         assert_eq!(opened.unwrap(), Some(55));
         assert_eq!(
@@ -5520,9 +5385,9 @@ exit 0
 
     #[test]
     fn close_pr_notes_the_state_and_keeps_the_record() {
-        let _g = auto_fire_lock();
+        let _home = crate::test_lock::shared_home();
         let (_tmp, _remote, local) = fixture_repo_with_origin();
-        let (_stub, prev_shell, prev_home) = install_gh_stub(
+        let _gh = crate::test_lock::stub_gh(
             r#"#!/bin/sh
 case "$*" in
   *"pr list"*) echo 55 ;;
@@ -5530,8 +5395,6 @@ esac
 exit 0
 "#,
         );
-        let home = fresh_shelbi_home("close-pr-notes");
-        std::env::set_var("SHELBI_HOME", &home);
         let mut task = bare_task("t");
         task.branch = Some("topic".into());
         task.pr = Some(shelbi_core::IssuePr::new(55, Some("https://h/pull/55".into())));
@@ -5545,7 +5408,6 @@ exit 0
             .unwrap()
             .unwrap()
             .task;
-        restore_stub_env(prev_shell, prev_home);
 
         assert_eq!(closed.unwrap(), Some(55));
         assert_eq!(cache.prs[&55].state, Some(PrState::Closed));
@@ -5559,7 +5421,7 @@ exit 0
         // hub-side path errored "branch not on origin". merge() must now spot
         // the MERGED PR, record its existing merge SHA, and advance — without
         // re-integrating or advancing origin/main a second time.
-        let _g = auto_fire_lock();
+        let _home = crate::test_lock::shared_home();
 
         let (_tmp, _remote, local) = fixture_repo_with_origin();
         let wt = local.to_string_lossy().into_owned();
@@ -5574,7 +5436,7 @@ exit 0
         // (never created) — the already-merged path must not depend on it,
         // exactly the deleted-branch case. The line mirrors `lookup_merged_pr`'s
         // 5-field `--jq` output: `<number> <mergeOid> <headOid> <mergedAt> <base>`.
-        let (_stub, prev_shell, prev_home) = install_gh_stub(
+        let _gh = crate::test_lock::stub_gh(
             r#"#!/bin/sh
 case "$*" in
   *"--state merged"*) echo "564 abc123def deadbeefhead 2026-10-05T12:00:00Z main" ;;
@@ -5583,8 +5445,6 @@ esac
 exit 0
 "#,
         );
-        let home = fresh_shelbi_home("already-merged");
-        std::env::set_var("SHELBI_HOME", &home);
 
         let mut task = bare_task("t");
         task.branch = Some("gone-topic".into());
@@ -5593,7 +5453,6 @@ exit 0
         let project = project_with_no_workspaces(&local);
         let result = merge(&project, "fixture", &task, None);
 
-        restore_stub_env(prev_shell, prev_home);
 
         let result = result.expect("an already-merged PR must resolve, not error");
         assert_eq!(
@@ -5640,17 +5499,15 @@ exit 0
 
     #[test]
     fn merge_refuses_an_empty_pr_diff_and_never_calls_merge() {
-        let _g = auto_fire_lock();
+        let _home = crate::test_lock::shared_home();
         let (tmp, _remote, local) = fixture_repo_with_origin();
         let mark = tmp.path().join("merged");
-        let (_stub, prev_shell, prev_home) = install_gh_stub(&empty_pr_merge_stub(0, &mark));
-        std::env::set_var("SHELBI_HOME", fresh_shelbi_home("empty-pr-refused"));
+        let _gh = crate::test_lock::stub_gh(&empty_pr_merge_stub(0, &mark));
         let mut task = bare_task("t");
         task.branch = Some("topic".into());
         write_task_file("fixture", &task);
 
         let result = merge(&project_with_no_workspaces(&local), "fixture", &task, None);
-        restore_stub_env(prev_shell, prev_home);
 
         let error = result.expect_err("an empty PR must not merge").to_string();
         assert!(error.contains("PR #7"), "{error}");
@@ -5660,18 +5517,16 @@ exit 0
 
     #[test]
     fn merge_refuses_when_the_diff_size_is_unreadable() {
-        let _g = auto_fire_lock();
+        let _home = crate::test_lock::shared_home();
         let (tmp, _remote, local) = fixture_repo_with_origin();
         let mark = tmp.path().join("merged");
         let stub_script = empty_pr_merge_stub(0, &mark).replace("echo 0 ;;", "echo null ;;");
-        let (_stub, prev_shell, prev_home) = install_gh_stub(&stub_script);
-        std::env::set_var("SHELBI_HOME", fresh_shelbi_home("empty-pr-unreadable"));
+        let _gh = crate::test_lock::stub_gh(&stub_script);
         let mut task = bare_task("t");
         task.branch = Some("topic".into());
         write_task_file("fixture", &task);
 
         let result = merge(&project_with_no_workspaces(&local), "fixture", &task, None);
-        restore_stub_env(prev_shell, prev_home);
 
         let error = result.expect_err("an unread diff must not merge").to_string();
         assert!(error.contains("changedFiles"), "{error}");
@@ -5680,17 +5535,15 @@ exit 0
 
     #[test]
     fn merge_lands_a_pr_with_changes() {
-        let _g = auto_fire_lock();
+        let _home = crate::test_lock::shared_home();
         let (tmp, _remote, local) = fixture_repo_with_origin();
         let mark = tmp.path().join("merged");
-        let (_stub, prev_shell, prev_home) = install_gh_stub(&empty_pr_merge_stub(1, &mark));
-        std::env::set_var("SHELBI_HOME", fresh_shelbi_home("empty-pr-with-changes"));
+        let _gh = crate::test_lock::stub_gh(&empty_pr_merge_stub(1, &mark));
         let mut task = bare_task("t");
         task.branch = Some("topic".into());
         write_task_file("fixture", &task);
 
         let result = merge(&project_with_no_workspaces(&local), "fixture", &task, None);
-        restore_stub_env(prev_shell, prev_home);
 
         result.expect("a PR with changes merges");
         assert!(mark.exists(), "`gh pr merge` must run");
@@ -5698,11 +5551,10 @@ exit 0
 
     #[test]
     fn merge_lets_a_workflow_that_produces_no_branch_land_an_empty_pr() {
-        let _g = auto_fire_lock();
+        let _home = crate::test_lock::shared_home();
         let (tmp, _remote, local) = fixture_repo_with_origin();
         let mark = tmp.path().join("merged");
-        let (_stub, prev_shell, prev_home) = install_gh_stub(&empty_pr_merge_stub(0, &mark));
-        std::env::set_var("SHELBI_HOME", fresh_shelbi_home("empty-pr-no-branch-workflow"));
+        let _gh = crate::test_lock::stub_gh(&empty_pr_merge_stub(0, &mark));
 
         shelbi_state::materialize_default_agents("fixture").unwrap();
         shelbi_state::save_project_statuses("fixture", &shelbi_core::default_project_statuses())
@@ -5728,7 +5580,6 @@ transitions:
         write_task_file("fixture", &task);
 
         let result = merge(&project_with_no_workspaces(&local), "fixture", &task, None);
-        restore_stub_env(prev_shell, prev_home);
 
         result.expect("a workflow with no branch expects an empty PR");
         assert!(mark.exists(), "`gh pr merge` must run");
@@ -5739,16 +5590,14 @@ transitions:
         // The guard against a false "already merged": no open PR, no merged
         // PR, and the branch never reached origin. merge() must still fail
         // loudly (pointing at push_branch) rather than silently advancing.
-        let _g = auto_fire_lock();
+        let _home = crate::test_lock::shared_home();
 
         let (_tmp, _remote, local) = fixture_repo_with_origin();
 
         // gh reports nothing for either state — no open PR, no merged PR.
-        let (_stub, prev_shell, prev_home) = install_gh_stub(
+        let _gh = crate::test_lock::stub_gh(
             "#!/bin/sh\nexit 0\n",
         );
-        let home = fresh_shelbi_home("genuinely-unmerged");
-        std::env::set_var("SHELBI_HOME", &home);
 
         let mut task = bare_task("t");
         task.branch = Some("never-pushed".into());
@@ -5757,7 +5606,6 @@ transitions:
         let project = project_with_no_workspaces(&local);
         let result = merge(&project, "fixture", &task, None);
 
-        restore_stub_env(prev_shell, prev_home);
 
         let err = result.expect_err("an unmerged, unpushed branch must still error");
         let msg = err.to_string();
@@ -5772,9 +5620,7 @@ transitions:
         // A workspace holding the child's branch makes `restack` skip — we
         // surface that as the cascade's outcome rather than dropping it,
         // so the operator can see *why* the child wasn't moved.
-        let _g = auto_fire_lock();
-        let home = fresh_shelbi_home("held");
-        std::env::set_var("SHELBI_HOME", &home);
+        let _home = crate::test_lock::shared_home();
 
         let (_tmp, _remote, local) = fixture_repo_with_stacked_branches();
         advance_main_with_parent_squashed(&local);
@@ -5798,7 +5644,5 @@ transitions:
             }
             other => panic!("expected Skipped(held), got {other:?}"),
         }
-
-        std::env::remove_var("SHELBI_HOME");
     }
 }

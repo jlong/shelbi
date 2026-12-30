@@ -11,22 +11,23 @@ use shelbi_proto::control::{AddSpec, EditSpec, MutationKind, Stream};
 
 use super::*;
 
-/// A short-lived `SHELBI_HOME` with a minimal filesystem project `p`.
-fn fresh_home() -> PathBuf {
-    let p = std::env::temp_dir().join(format!(
-        "shelbi-mutate-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    // Route the per-project path through the crate helper rather than
-    // hand-building `p.join("projects")` — the callsite-scan guard in
-    // `shelbi-state` forbids the raw literal. `projects_dir()` resolves
-    // `SHELBI_HOME`, so pin it to this home first (callers re-set it to
-    // the same path immediately after).
-    std::env::set_var("SHELBI_HOME", &p);
+/// A Shelbi home of this test's own with a minimal filesystem project `p`.
+fn fresh_home() -> crate::test_lock::SharedHome {
+    let home = crate::test_lock::shared_home();
+    write_project_p();
+    home
+}
+
+/// [`fresh_home`] for a test that holds `test_lock::acquire`, because it starts
+/// a thread or sets a process-wide fake: the whole process's `SHELBI_HOME`.
+fn fresh_home_alone() -> PathBuf {
+    let home = tempfile::tempdir().unwrap().keep();
+    std::env::set_var("SHELBI_HOME", &home);
+    write_project_p();
+    home
+}
+
+fn write_project_p() {
     let projects = shelbi_state::projects_dir().unwrap();
     std::fs::create_dir_all(&projects).unwrap();
     std::fs::write(
@@ -38,7 +39,6 @@ fn fresh_home() -> PathBuf {
          workspaces:\n  - { name: dev, machine: local, runner: claude }\n",
     )
     .unwrap();
-    p
 }
 
 fn task(column: Column, id: &str) -> Issue {
@@ -68,9 +68,7 @@ fn events_log() -> String {
 
 #[test]
 fn apply_move_writes_status_and_event() {
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
 
     shelbi_state::save_task("p", &task(Column::backlog(), "t"), "body").unwrap();
 
@@ -99,9 +97,6 @@ fn apply_move_writes_status_and_event() {
         sink.lines
     );
     assert!(events_log().contains(" backlog -> todo "), "{}", events_log());
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
@@ -109,9 +104,7 @@ fn apply_move_aborts_before_writing_when_the_recheck_reports_stale() {
     // Criterion: the state is rechecked immediately before the irreversible
     // step. A recheck that reports the issue moved on must abort the move with
     // no state change.
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
 
     shelbi_state::save_task("p", &task(Column::backlog(), "t"), "body").unwrap();
 
@@ -146,9 +139,6 @@ fn apply_move_aborts_before_writing_when_the_recheck_reports_stale() {
         shelbi_state::load_task("p", "t").unwrap().task.column,
         Column::backlog()
     );
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 fn column_ids(column: Column) -> Vec<String> {
@@ -163,9 +153,7 @@ fn column_ids(column: Column) -> Vec<String> {
 
 #[test]
 fn apply_prioritize_lands_the_issue_at_the_slot_and_shifts_the_rest() {
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
     for (i, id) in ["a", "b", "c", "d"].iter().enumerate() {
         let mut t = task(Column::todo(), id);
         t.priority = i as u32;
@@ -204,16 +192,11 @@ fn apply_prioritize_lands_the_issue_at_the_slot_and_shifts_the_rest() {
     )
     .unwrap();
     assert_eq!(column_ids(Column::todo()), ["d", "b", "c", "a"]);
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
 fn apply_add_lands_at_the_end_by_default_and_at_the_top_when_asked() {
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
     for (i, id) in ["a", "b"].iter().enumerate() {
         let mut t = task(Column::todo(), id);
         t.priority = i as u32;
@@ -250,16 +233,11 @@ fn apply_add_lands_at_the_end_by_default_and_at_the_top_when_asked() {
         "stdout lines: {:?}",
         sink.lines
     );
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
 fn apply_prioritize_aborts_without_reordering_when_the_recheck_reports_stale() {
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
     for (i, id) in ["a", "b"].iter().enumerate() {
         let mut t = task(Column::todo(), id);
         t.priority = i as u32;
@@ -287,16 +265,11 @@ fn apply_prioritize_aborts_without_reordering_when_the_recheck_reports_stale() {
     .unwrap_err();
     assert!(matches!(err, MutateError::Stale { .. }));
     assert_eq!(column_ids(Column::todo()), ["a", "b"]);
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
 fn apply_delete_removes_the_issue_and_closes_the_gap_in_its_column() {
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
     for (i, id) in ["a", "b", "c"].iter().enumerate() {
         let mut t = task(Column::todo(), id);
         t.priority = i as u32;
@@ -327,16 +300,11 @@ fn apply_delete_removes_the_issue_and_closes_the_gap_in_its_column() {
     // A missing issue says so, the CLI's message.
     let err = apply("p", "b", &MutationKind::Delete, &mut sink, &mut no_recheck()).unwrap_err();
     assert_eq!(err.to_string(), "issue `b` not found");
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
 fn apply_delete_keeps_the_issue_when_the_recheck_reports_stale() {
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
     shelbi_state::save_task("p", &task(Column::todo(), "a"), "").unwrap();
 
     let stale = ExpectedState {
@@ -353,9 +321,6 @@ fn apply_delete_keeps_the_issue_when_the_recheck_reports_stale() {
     let err = apply("p", "a", &MutationKind::Delete, &mut sink, &mut recheck).unwrap_err();
     assert!(matches!(err, MutateError::Stale { .. }));
     assert_eq!(column_ids(Column::todo()), ["a"]);
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// Write a second project `g` into the current `SHELBI_HOME` whose board is the
@@ -392,9 +357,7 @@ fn is_stale_change_ignores_a_self_write_rev_bump_on_a_remote_board() {
     // But on a LOCAL board the revision is a reliable token, so the same
     // same-status bump there IS stale; and a real status change is stale on
     // either backend.
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
     write_github_project();
 
     let rev_a = "2026-10-13T01:48:25+00:00";
@@ -433,16 +396,11 @@ fn is_stale_change_ignores_a_self_write_rev_bump_on_a_remote_board() {
         "a rev bump on a local issue in a tracker project reads as stale"
     );
     assert!(!is_stale_change("g", "t", &at("todo", rev_a), &at("todo", rev_b)));
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
 fn apply_add_writes_a_creation_line_in_every_status_with_the_clients_reason() {
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
 
     // Into `todo` (ready): emits a creation/wake event.
     let mut sink = RecordingSink::default();
@@ -512,16 +470,11 @@ fn apply_add_writes_a_creation_line_in_every_status_with_the_clients_reason() {
         "the poller's hub-vs-external check sees the add"
     );
     assert_eq!(shelbi_state::load_task("p", "q").unwrap().task.column, Column::backlog());
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
 fn apply_add_top_into_a_non_default_status_lands_at_slot_zero() {
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
 
     // Two cards already queued in `todo` (a ready status, not the default
     // `backlog` an add lands in).
@@ -567,9 +520,6 @@ fn apply_add_top_into_a_non_default_status_lands_at_slot_zero() {
         "reports the top placement: {:?}",
         sink.lines
     );
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
@@ -673,9 +623,7 @@ fn write_gh_index_stale(board: Vec<shelbi_state::IssueFile>) {
 /// the routed card is still non-terminal.
 #[test]
 fn workspace_busy_with_other_reports_a_different_active_issue() {
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
     write_github_project_yaml("gh");
 
     // `alpha` was the prior assignee of `handed-off`, but is now routed to
@@ -691,9 +639,6 @@ fn workspace_busy_with_other_reports_a_different_active_issue() {
         .unwrap()
         .expect("alpha is active on a different issue");
     assert_eq!(busy.id, "other-task");
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// A workspace serving a `review`-column task on a different issue is just as
@@ -702,9 +647,7 @@ fn workspace_busy_with_other_reports_a_different_active_issue() {
 /// serving an unrelated card.
 #[test]
 fn workspace_busy_with_other_counts_a_review_slot() {
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
     write_github_project_yaml("gh");
     shelbi_state::set_task_assignment("gh", "under-review", Some("alpha")).unwrap();
     write_gh_index(vec![issue_file(task_assigned(
@@ -717,9 +660,6 @@ fn workspace_busy_with_other_counts_a_review_slot() {
         .unwrap()
         .expect("alpha is serving a review on a different issue");
     assert_eq!(busy.id, "under-review");
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// The two release-fires cases: the prior assignee is still on THIS card (the
@@ -729,9 +669,7 @@ fn workspace_busy_with_other_counts_a_review_slot() {
 /// overlay marker that still points at it never reads as "busy elsewhere".
 #[test]
 fn workspace_busy_with_other_none_when_on_this_card_or_idle() {
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
     write_github_project_yaml("gh");
 
     // Still on this card: the overlay routes `handed-off` to alpha and nothing
@@ -758,9 +696,6 @@ fn workspace_busy_with_other_none_when_on_this_card_or_idle() {
             .is_none(),
         "an idle prior assignee has no other active issue"
     );
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// The incident shape (2026-10-04), the reason the first pass was reworked: the
@@ -773,9 +708,7 @@ fn workspace_busy_with_other_none_when_on_this_card_or_idle() {
 /// and A's pane is left alone.
 #[test]
 fn workspace_busy_with_other_reads_the_overlay_past_a_stale_index() {
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
     write_github_project_yaml("gh");
 
     // Local overlay (authoritative) routes `other-task` to alpha.
@@ -795,9 +728,6 @@ fn workspace_busy_with_other_reads_the_overlay_past_a_stale_index() {
         busy.id, "other-task",
         "a todo card from a stale index still counts — the release must be skipped"
     );
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// The overlay can retain a marker for a card that has since gone terminal (its
@@ -807,9 +737,7 @@ fn workspace_busy_with_other_reads_the_overlay_past_a_stale_index() {
 /// forever by a lingering marker.
 #[test]
 fn workspace_busy_with_other_frees_a_terminal_marker_against_a_warm_board() {
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
     write_github_project_yaml("gh");
 
     // Overlay still routes `done-task` to alpha, but the card has closed and the
@@ -823,9 +751,6 @@ fn workspace_busy_with_other_frees_a_terminal_marker_against_a_warm_board() {
             .is_none(),
         "a routed id absent from a warm (open-only) board is terminal — alpha is free"
     );
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// When the overlay routes another issue to A but the board **isn't warm**
@@ -835,9 +760,7 @@ fn workspace_busy_with_other_frees_a_terminal_marker_against_a_warm_board() {
 /// live worker on a false negative is not.
 #[test]
 fn workspace_busy_with_other_cant_confirm_on_a_stale_board_missing_the_routed_id() {
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
     write_github_project_yaml("gh");
 
     // Overlay routes `other-task` to alpha, but the stale index doesn't carry it
@@ -849,9 +772,6 @@ fn workspace_busy_with_other_cant_confirm_on_a_stale_board_missing_the_routed_id
         workspace_busy_with_other("gh", "alpha", "handed-off").is_err(),
         "an unconfirmable stale board must not authorize a release"
     );
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 // ---- tracker ownership: `start` on a shared remote tracker -------------------
@@ -933,7 +853,7 @@ fn claimed(calls: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> bool {
 #[test]
 fn start_refuses_an_issue_assigned_to_someone_else() {
     let _g = crate::test_lock::acquire();
-    let home = fresh_home();
+    let home = fresh_home_alone();
     std::env::set_var("SHELBI_HOME", &home);
     write_github_project_yaml("gh");
     let calls = fake_github_issue(&["alice"]);
@@ -952,7 +872,7 @@ fn start_refuses_an_issue_assigned_to_someone_else() {
 #[test]
 fn start_refuses_an_unassigned_issue() {
     let _g = crate::test_lock::acquire();
-    let home = fresh_home();
+    let home = fresh_home_alone();
     std::env::set_var("SHELBI_HOME", &home);
     write_github_project_yaml("gh");
     let calls = fake_github_issue(&[]);
@@ -969,7 +889,7 @@ fn start_refuses_an_unassigned_issue() {
 #[test]
 fn start_passes_the_ownership_gate_for_the_users_own_issue() {
     let _g = crate::test_lock::acquire();
-    let home = fresh_home();
+    let home = fresh_home_alone();
     std::env::set_var("SHELBI_HOME", &home);
     write_github_project_yaml("gh");
     let calls = fake_github_issue(&["octocat"]);
@@ -991,7 +911,7 @@ fn start_passes_the_ownership_gate_for_the_users_own_issue() {
 #[test]
 fn start_take_claims_someone_elses_issue_before_starting_it() {
     let _g = crate::test_lock::acquire();
-    let home = fresh_home();
+    let home = fresh_home_alone();
     std::env::set_var("SHELBI_HOME", &home);
     write_github_project_yaml("gh");
     let calls = fake_github_issue(&["alice"]);
@@ -1018,9 +938,7 @@ fn apply_edit_refuses_when_the_text_it_replaces_changed() {
     // differs from what is stored is refused as stale, writing nothing; a
     // match (trailing whitespace aside, which the store folds) saves only the
     // fields sent.
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
 
     let mut t = task(Column::backlog(), "t");
     t.branch = Some("feat/x".into());
@@ -1056,9 +974,6 @@ fn apply_edit_refuses_when_the_text_it_replaces_changed() {
     assert_eq!(after.task.branch.as_deref(), Some("feat/x"), "frontmatter untouched");
     edit(Some("New"), Some(" t "), None, None).unwrap();
     assert_eq!(shelbi_state::load_task("p", "t").unwrap().task.title, "New");
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// `EditSpec::frontmatter`, as an editor save and `--param` send it: each key is
@@ -1066,9 +981,7 @@ fn apply_edit_refuses_when_the_text_it_replaces_changed() {
 /// named change.
 #[test]
 fn apply_edit_changes_frontmatter_by_key() {
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
 
     let mut t = task(Column::backlog(), "t");
     t.branch = Some("feat/x".into());
@@ -1147,9 +1060,6 @@ fn apply_edit_changes_frontmatter_by_key() {
 
     edit(&[("task", None)]).unwrap();
     assert_eq!(shelbi_state::load_task("p", "t").unwrap().task.param_str("task"), None);
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// The content guard on a GitHub-backed board, where the revision can't tell
@@ -1159,7 +1069,7 @@ fn apply_edit_changes_frontmatter_by_key() {
 #[test]
 fn apply_edit_on_github_refuses_a_save_over_a_body_it_hasnt_seen() {
     let _g = crate::test_lock::acquire();
-    let home = fresh_home();
+    let home = fresh_home_alone();
     std::env::set_var("SHELBI_HOME", &home);
     write_github_project_yaml("gh");
     let node = r#"{"data":{"rateLimit":{"remaining":4999},"repository":{"issue":{"number":7,"title":"T","state":"OPEN","stateReason":null,"createdAt":"2026-08-01T00:00:00Z","updatedAt":"2026-08-02T00:00:00Z","body":"agent's body","assignees":{"nodes":[]},"labels":{"nodes":[{"name":"shelbi:id/t"},{"name":"shelbi:status/todo"}]}}}}}"#;
@@ -1237,9 +1147,7 @@ fn edit_body(project: &str, body: &str, expect_body: Option<&str>) -> Result<Cha
 /// through the edit and every read, and an edit to the same text is no edit.
 #[test]
 fn apply_edit_keeps_a_body_of_rules_byte_for_byte_on_the_filesystem() {
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
 
     let mut t = task(Column::backlog(), "t");
     t.branch = Some("feat/x".into());
@@ -1258,9 +1166,6 @@ fn apply_edit_keeps_a_body_of_rules_byte_for_byte_on_the_filesystem() {
     // The same text again changes nothing, so it isn't reported as an edit.
     edit_body("p", RULED_BODY, Some(RULED_BODY)).unwrap();
     assert_eq!(edited(&events_log()), 1, "{}", events_log());
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// A fake GitHub holding issue #7 (`t`). With `keeps_writes` a body PATCH is
@@ -1305,7 +1210,7 @@ fn github_body_fake(body: &str, keeps_writes: bool) -> std::sync::Arc<std::sync:
 #[test]
 fn apply_edit_keeps_a_body_of_rules_byte_for_byte_on_github() {
     let _g = crate::test_lock::acquire();
-    let home = fresh_home();
+    let home = fresh_home_alone();
     std::env::set_var("SHELBI_HOME", &home);
     write_github_project_yaml("gh");
     let stored = github_body_fake("Umbrella for the Documentation.", true);
@@ -1328,7 +1233,7 @@ fn apply_edit_keeps_a_body_of_rules_byte_for_byte_on_github() {
 #[test]
 fn apply_edit_refuses_a_body_the_tracker_did_not_keep() {
     let _g = crate::test_lock::acquire();
-    let home = fresh_home();
+    let home = fresh_home_alone();
     std::env::set_var("SHELBI_HOME", &home);
     write_github_project_yaml("gh");
     let stored = github_body_fake("Umbrella for the Documentation.", false);
@@ -1392,9 +1297,7 @@ statuses:
 /// (which drops closed cards) instead, so the stranded entry is inert.
 #[test]
 fn dispatch_guard_ignores_a_done_card_stranded_in_the_stale_snapshot() {
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
     write_github_project_yaml("gh");
     shelbi_state::seed_board_snapshot_for_test(
         "gh",
@@ -1405,18 +1308,13 @@ fn dispatch_guard_ignores_a_done_card_stranded_in_the_stale_snapshot() {
 
     ensure_workspace_dispatchable("gh", "dev", "next-card")
         .expect("a stale snapshot entry must not manufacture a phantom occupant");
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// A genuine in-flight card is refused and named with its real column; the card
 /// excluded by id (a resume, a same-slot restart) never blocks itself.
 #[test]
 fn dispatch_guard_names_a_live_card_and_never_blocks_the_card_itself() {
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
     write_github_project_yaml("gh");
     write_gh_index(vec![issue_file(task_assigned("live-1", Column::in_progress(), "dev"))]);
     shelbi_state::set_task_assignment("gh", "live-1", Some("dev")).unwrap();
@@ -1429,18 +1327,13 @@ fn dispatch_guard_names_a_live_card_and_never_blocks_the_card_itself() {
         "err should name the blocking card and its real column: {err}"
     );
     ensure_workspace_dispatchable("gh", "dev", "live-1").unwrap();
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// `issue start` onto a slot running an agent-owned gate must refuse, not tear
 /// down the gate's agent, and so must a slot on a renamed active status.
 #[test]
 fn start_refuses_a_slot_running_an_agent_owned_gate() {
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
     write_gated_workflow("p");
     shelbi_state::save_task(
         "p",
@@ -1473,16 +1366,11 @@ fn start_refuses_a_slot_running_an_agent_owned_gate() {
     );
     let next = shelbi_state::load_task("p", "next").unwrap();
     assert_eq!(next.task.column, Column::todo(), "a refused start moves nothing");
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
 fn dispatch_guard_refuses_a_renamed_active_status() {
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
     write_gated_workflow("p");
     shelbi_state::save_task(
         "p",
@@ -1492,18 +1380,13 @@ fn dispatch_guard_refuses_a_renamed_active_status() {
     .unwrap();
 
     assert!(ensure_workspace_dispatchable("p", "dev", "next").is_err());
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// The dev slot that built a queued review is reusable: its worker closed at the
 /// handoff, and counting the card would lock the slot until the review lands.
 #[test]
 fn dispatch_guard_lets_a_dev_slot_take_new_work_after_a_handoff() {
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
     shelbi_state::save_task(
         "p",
         &task_assigned("queued", Column::review(), "dev"),
@@ -1512,9 +1395,6 @@ fn dispatch_guard_lets_a_dev_slot_take_new_work_after_a_handoff() {
     .unwrap();
 
     ensure_workspace_dispatchable("p", "dev", "next").unwrap();
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// The daemon's recheck (`run_job` in `shelbi-cli`'s control server): re-read
@@ -1573,8 +1453,7 @@ fn startable_project() -> tempfile::TempDir {
 #[test]
 fn start_right_after_assign_is_not_refused_for_its_own_branch_write() {
     let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home_alone();
     let _repo = startable_project();
     shelbi_state::save_task("s", &task(Column::todo(), "t"), "body").unwrap();
     let read = current_state("s", "t").unwrap();
@@ -1624,9 +1503,6 @@ fn start_right_after_assign_is_not_refused_for_its_own_branch_write() {
     let after = shelbi_state::load_task("s", "t").unwrap().task;
     assert!(after.branch.is_some(), "the branch was cut and written");
     assert_eq!(after.column, Column::todo(), "the failed launch rolled the card back");
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// `start-after-move-refused-stale`: Zen's promote-then-dispatch runs
@@ -1641,7 +1517,7 @@ fn start_right_after_assign_is_not_refused_for_its_own_branch_write() {
 #[test]
 fn start_right_after_move_is_not_refused_for_its_own_branch_write() {
     let _g = crate::test_lock::acquire();
-    let home = fresh_home();
+    let home = fresh_home_alone();
     std::env::set_var("SHELBI_HOME", &home);
     let _repo = startable_project();
     shelbi_state::save_task("s", &task(Column::backlog(), "t"), "body").unwrap();
@@ -1745,9 +1621,7 @@ fn add_spec(title: &str, id: Option<&str>, tracked: Option<bool>) -> MutationKin
 
 #[test]
 fn with_no_tracker_local_and_tracked_are_accepted_and_ignored() {
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
 
     let mut sink = RecordingSink::default();
     // `--tracked` with nothing to track in: a plain local issue, and a
@@ -1759,15 +1633,12 @@ fn with_no_tracker_local_and_tracked_are_accepted_and_ignored() {
     assert_eq!(note.id, "plain");
     assert!(shelbi_state::task_path("p", "42").unwrap().exists());
     assert!(shelbi_state::task_path("p", "plain").unwrap().exists());
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
 fn a_local_issue_on_a_github_project_never_takes_a_github_id() {
     let _g = crate::test_lock::acquire();
-    let home = fresh_home();
+    let home = fresh_home_alone();
     std::env::set_var("SHELBI_HOME", &home);
     let projects = shelbi_state::projects_dir().unwrap();
     let yaml = std::fs::read_to_string(projects.join("p.yaml")).unwrap();
@@ -1837,9 +1708,7 @@ fn start_event_line_carries_agent_segment_via_move_to_round_trip() {
     // composed reason (mirrors what `start()` writes) so the test
     // doesn't need to stand up a real tmux pane to spawn the
     // workspace.
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
 
     let dispatched =
         start::dispatch_reason_with_agent("orchestrator:auto-dispatch workspace=alpha", "developer");
@@ -1858,9 +1727,6 @@ fn start_event_line_carries_agent_segment_via_move_to_round_trip() {
         log.contains(" reason=orchestrator:auto-dispatch_workspace=alpha_agent=developer "),
         "log: {log}",
     );
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
@@ -1869,9 +1735,7 @@ fn resolve_active_agent_dispatches_developer_for_default_workflow() {
     // start` resolves the active status's agent and lands on
     // `developer`. The resolver doesn't care about Zen mode for an
     // `owner: agent` status, so this passes regardless of state.
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
     shelbi_state::materialize_default_agents("p").unwrap();
     write_workflow(
         "p",
@@ -1890,9 +1754,6 @@ statuses:
     let issue = task(Column::todo(), "t1");
     let agent = start::resolve_active_agent_for_dispatch("p", &issue, &mut NullSink).unwrap();
     assert_eq!(agent, "developer");
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
@@ -1903,9 +1764,7 @@ fn resolve_active_agent_falls_back_to_developer_for_workflow_without_active() {
     // bundled `developer` agent — that way the spawn path still
     // mounts agent context, instead of silently dispatching with
     // nothing.
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
     shelbi_state::materialize_default_agents("p").unwrap();
     write_workflow(
         "p",
@@ -1920,9 +1779,6 @@ statuses:
     let issue = task(Column::todo(), "t2");
     let agent = start::resolve_active_agent_for_dispatch("p", &issue, &mut NullSink).unwrap();
     assert_eq!(agent, shelbi_state::DEVELOPER_AGENT);
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// A workflow with a custom agent-owned active gate (`adversarial-review`)
@@ -2013,9 +1869,7 @@ fn resolve_active_agent_dispatches_the_gate_agent_for_a_parked_custom_active_sta
     // already sitting in the agent-owned `adversarial-review` gate resolves
     // to that gate's agent, not the developer of `in-progress`. Asserted
     // through the dispatch resolver, not a spawned pane.
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
     shelbi_state::materialize_default_agents("p").unwrap();
     write_statuses("p", GATED_STATUSES);
     write_workflow("p", "default", GATED_WORKFLOW_REFS);
@@ -2033,9 +1887,6 @@ fn resolve_active_agent_dispatches_the_gate_agent_for_a_parked_custom_active_sta
         start::resolve_active_agent_for_dispatch("p", &queued, &mut NullSink).unwrap(),
         "developer",
     );
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 // --- resume -----------------------------------------------------------------
@@ -2055,18 +1906,13 @@ fn resume_with(
 /// touching anything rather than guessing.
 #[test]
 fn resume_needs_an_assigned_or_named_workspace() {
-    let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home();
     shelbi_state::save_task("p", &task(Column::in_progress(), "orphan"), "").unwrap();
 
     let err = resume_with("p", "orphan", None, &mut no_recheck()).unwrap_err().to_string();
     assert!(err.contains("no assigned workspace"), "{err}");
     let err = resume_with("p", "orphan", Some("ghost"), &mut no_recheck()).unwrap_err().to_string();
     assert!(err.contains("workspace `ghost` not declared"), "{err}");
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// `fake_github_issue`'s issue is in `todo`, so a resume that got past the gate
@@ -2074,7 +1920,7 @@ fn resume_needs_an_assigned_or_named_workspace() {
 #[test]
 fn resume_passes_the_same_ownership_gate_as_a_start() {
     let _g = crate::test_lock::acquire();
-    let home = fresh_home();
+    let home = fresh_home_alone();
     std::env::set_var("SHELBI_HOME", &home);
     write_github_project_yaml("gh");
 
@@ -2105,8 +1951,7 @@ fn resume_passes_the_same_ownership_gate_as_a_start() {
 #[test]
 fn a_failed_or_stale_resume_leaves_the_card_where_it_was() {
     let _g = crate::test_lock::acquire();
-    let home = fresh_home();
-    std::env::set_var("SHELBI_HOME", &home);
+    let _home = fresh_home_alone();
     let _repo = startable_project();
     shelbi_state::materialize_default_agents("s").unwrap();
     write_statuses("s", GATED_STATUSES);
@@ -2123,7 +1968,4 @@ fn a_failed_or_stale_resume_leaves_the_card_where_it_was() {
     assert!(err.starts_with("resuming workspace: "), "{err}");
     let after = shelbi_state::load_task("s", "t").unwrap().task;
     assert_eq!((after.column, after.assigned_to), (Column::todo(), None));
-
-    std::env::remove_var("SHELBI_HOME");
-    let _ = std::fs::remove_dir_all(&home);
 }
