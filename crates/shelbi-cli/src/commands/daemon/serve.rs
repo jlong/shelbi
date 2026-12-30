@@ -410,6 +410,8 @@ fn serve_foreground(lock_wait: Duration) -> Result<()> {
     // Tailscale's status, for every process on this computer. Nothing runs
     // without remotes, without Tailscale, or with the setting off.
     super::tailnet::spawn_tailnet_watch(stop.clone());
+    // What was dropped on this machine's terminals from another, and is old.
+    crate::commands::relay::remove_old_drops();
     // Exit when no project is open (the on-demand lifecycle: nothing to serve,
     // and the next open restarts us). A short minimum-lifetime debounce keeps a
     // just-started daemon alive long enough for the opener to record its open

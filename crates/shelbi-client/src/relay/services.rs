@@ -24,7 +24,8 @@
 //!   session they were dropped on ([`super::drops`]). They are saved under
 //!   [`RelayServices::drop_dir`] on the machine that session runs on, which a
 //!   [`DropRouter`] the far CLI injects finds: this one, or another of the
-//!   project's machines, whose own relay the stream is then bridged to.
+//!   project's machines, whose own relay the stream is then bridged to. Each
+//!   drop also removes old ones there ([`super::drop_cleanup`]).
 //!
 //! - **`session`**: a session of the far project, on whichever of its
 //!   machines it runs. A [`SessionOpener`] the far CLI injects resolves the
@@ -55,6 +56,7 @@ use shelbi_core::platform::ipc::UnixStream;
 use shelbi_proto::control::{self, ClientMsg, DetachSelector, MutationError, ServerMsg};
 use shelbi_proto::{ProtoError, RelayFrame, RelayService, SessionOpenError, SessionTarget};
 
+use super::drop_cleanup::remove_old_drops_in_background;
 use super::{
     forward_to_hub, send_out, Links, Peel, RelayServices, SharedOut, DATA_CHUNK, MAX_QUERY_LEN,
 };
@@ -389,7 +391,7 @@ pub fn put_file_name(file: &str) -> String {
 
 /// A `DirBuilder` for owner-only directories (mode 0700). On Windows a new
 /// directory inherits the per-user ACL of its parent, which is already private.
-fn private_dir_builder() -> std::fs::DirBuilder {
+pub(super) fn private_dir_builder() -> std::fs::DirBuilder {
     #[allow(unused_mut)]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
@@ -432,7 +434,7 @@ fn open_drop(
     out: &SharedOut,
     links: &Links,
 ) {
-    let (router, root) = (services.drop.clone(), services.drop_dir.clone());
+    let (router, root, log) = (services.drop.clone(), services.drop_dir.clone(), services.drop_log.clone());
     let (out, links) = (out.clone(), links.clone());
     std::thread::spawn(move || {
         let unavailable = || "That machine's Shelbi has no place for dropped files.".to_string();
@@ -449,6 +451,7 @@ fn open_drop(
                 let (inbox, chunks) = channel();
                 links.lock().unwrap().insert(stream, Link::Drop(inbox));
                 if send_out(&out, &RelayFrame::Opened { stream }).is_ok() {
+                    remove_old_drops_in_background(root.clone(), log);
                     super::drops::receive(stream, &root, chunks, &out);
                 }
                 if links.lock().unwrap().remove(&stream).is_some() {

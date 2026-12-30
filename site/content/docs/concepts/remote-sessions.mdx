@@ -128,8 +128,13 @@ works in a full window on another machine, and for a
 - One drop can hold up to 256 MB and 10,000 files and folders.
 - If the copy fails, a note over the terminal says why and nothing is pasted.
 - The copies go in `~/.shelbi/tmp/drops` on that machine, in folders only your
-  user can read, and stay until you delete them. They are copies: changes an
-  agent makes to them don't come back to yours.
+  user can read. They are copies: changes an agent makes to them don't come back
+  to yours.
+- Copies are kept for 7 days after they were last used. Shelbi removes older ones
+  when you drop something else on that machine and when Shelbi starts or connects
+  there. A drop is kept or removed as a whole. Reading a file doesn't always count
+  as using it, because some systems don't record every read, so move anything you
+  want to keep out of that folder.
 
 The terminal view and the TUI can't copy dropped files to another machine.
 
