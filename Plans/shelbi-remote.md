@@ -197,7 +197,7 @@ Each phase ends with something usable. Issues are filed once this plan is approv
 ### 0. Prove it
 
 - [x] `rm-spike-core`: build `shelbi-proto`, `shelbi-term` and the client for iOS and Android, sign in to a real `sshd` with a Secure Enclave key and to a Tailscale SSH machine, and draw a live Claude Code session on an iPhone. Measure typing delay, battery and reconnect time.
-- [ ] `rm-design`: designs for the main screens in light and dark, for review.
+- [x] `rm-design`: designs for the main screens in light and dark, for review.
 
 **Go or no-go here.** If UniFFI, `russh` or terminal drawing falls short, the plan changes before the larger work starts.
 
