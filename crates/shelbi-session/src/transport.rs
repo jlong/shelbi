@@ -649,6 +649,7 @@ fn handle_frame(frame: AnyFrame, shared: &Arc<Shared>, ch: &Arc<ClientChannel>) 
         }
         AnyFrame::Ext(ExtFrame::SetMeta(m)) => shared.set_meta(m.name, m.task),
         AnyFrame::Ext(ExtFrame::Detach) => shared.detach(ch),
+        AnyFrame::Ext(ExtFrame::SizeClaim(size)) => shared.on_size_claim(ch.id, size.claim),
         AnyFrame::Ext(ExtFrame::Colors(colors)) => shared.report_colors(ch.id, colors),
         AnyFrame::Ext(ExtFrame::ClipboardRequest(request)) => {
             if shared.runs_here(ch.peer) {
@@ -672,8 +673,8 @@ fn handle_frame(frame: AnyFrame, shared: &Arc<Shared>, ch: &Arc<ClientChannel>) 
     }
 }
 
-/// `ch` sent input: the PTY follows its size, and a clipboard request from the
-/// pane goes to it.
+/// `ch` sent input: the PTY follows its size (unless it claims that itself),
+/// and a clipboard request from the pane goes to it.
 fn took_control(shared: &Shared, ch: &ClientChannel) {
     shared.on_input(ch.id);
     if ch.is_attached() {

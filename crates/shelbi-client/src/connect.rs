@@ -34,7 +34,7 @@ use shelbi_core::platform::ipc::UnixStream;
 
 use shelbi_proto::{
     capability, ClientColors, ClipboardOp, ClipboardReply, ClipboardRequest, Cwd, CwdData, ExtFrame, Frame, Hello, Info, Input, Kill, Resize,
-    SetMeta, Snapshot, SnapshotData, PROTOCOL_VERSION,
+    SetMeta, SizeClaim, Snapshot, SnapshotData, PROTOCOL_VERSION,
 };
 
 use crate::colors::Shown;
@@ -385,9 +385,38 @@ impl Connection {
     /// [`Input`], which the session counts as activity and writes nothing for.
     /// Every session binary treats it so (a sender of any input becomes the
     /// sizing client), so it needs no capability. A viewer sends it when it
-    /// takes focus.
+    /// takes focus. It does nothing for a client that called
+    /// [`release_size`](Self::release_size), which has
+    /// [`hold_size`](Self::hold_size) instead.
     pub fn claim_size(&self) -> Result<(), ClientError> {
         self.input(&[])
+    }
+
+    /// Claim the session's size until [`release_size`](Self::release_size),
+    /// a detach or a disconnect gives it back to the last client still
+    /// attached, or another client takes it. What this client types no longer
+    /// takes it. A session without the `size-claim` capability takes this as
+    /// [`claim_size`](Self::claim_size), and gives nothing back.
+    pub fn hold_size(&self) -> Result<(), ClientError> {
+        if !self.supports(capability::SIZE_CLAIM) {
+            return self.claim_size();
+        }
+        self.send(&ExtFrame::SizeClaim(SizeClaim { claim: true }).encode()?)
+    }
+
+    /// Give the session's size back, and type without taking it from here on.
+    /// A client that is to leave the size alone calls this first, before
+    /// [`resize`](Self::resize) and [`attach`](Self::attach); its size is then
+    /// used only while no other client is attached, or while it
+    /// [holds](Self::hold_size) it.
+    ///
+    /// Requires the `size-claim` capability: in an older session, typing takes
+    /// the size and nothing can prevent it.
+    pub fn release_size(&self) -> Result<(), ClientError> {
+        if !self.supports(capability::SIZE_CLAIM) {
+            return Err(ClientError::Unsupported(capability::SIZE_CLAIM));
+        }
+        self.send(&ExtFrame::SizeClaim(SizeClaim { claim: false }).encode()?)
     }
 
     /// Report this client's viewport size.

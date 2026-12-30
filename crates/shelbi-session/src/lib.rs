@@ -41,6 +41,7 @@
 //!   local OSC 7, else the foreground process's cwd, else the spawn cwd.
 //! - [`foreground`] — the program the shell has in front, for the pushed
 //!   `event-foreground`.
+//! - `sizing`: whose size the PTY takes, and the `size-claim` capability.
 //! - [`replay`] — attach replay: serialize the emulator's *full* state (both
 //!   buffers, scrollback, saved cursors, scroll region, tabs, charsets, modes,
 //!   the kitty keyboard-protocol stack) into a byte stream a fresh client
@@ -74,6 +75,7 @@ pub mod replay;
 pub mod resize_spacer;
 pub mod responder;
 pub mod session;
+mod sizing;
 pub mod spawn;
 pub mod transport;
 mod vt;
