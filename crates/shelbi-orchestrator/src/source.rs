@@ -337,6 +337,10 @@ impl Connector for LocalSessions {
     fn connect(&self, project: &str, target: &SessionRef) -> Result<Connected, ConnectFailure> {
         crate::session_connect::connect(project, target)
     }
+
+    fn drop_route(&self, project: &str, target: &SessionRef) -> shelbi_app::drops::DropRoute {
+        crate::session_connect::drop_route(project, target)
+    }
 }
 
 #[cfg(test)]

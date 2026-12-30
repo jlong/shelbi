@@ -16,11 +16,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use shelbi_app::drops::DropRoute;
 use shelbi_app::launch::HostLink;
 use shelbi_app::panes::remote::{FarPlace, PlacedShell};
 use shelbi_app::panes::{PaneId, PaneLaunch, WorkspacePlace};
 use shelbi_app::session::remote::{RemotePaneConnector, RemotePaneError, RemoteSessionConnector};
-use shelbi_app::session::{self as app_session, ConnectFailure, GridSize, PaneActivity, RetryPolicy, SessionRef};
+use shelbi_app::session::{self as app_session, ConnectFailure, Connector, GridSize, PaneActivity, RetryPolicy, SessionRef};
 use shelbi_app::source::{ProjectLink, ProjectSource};
 use shelbi_term::Size;
 
@@ -45,8 +46,8 @@ pub struct RemotePanes {
     /// again has another, and panes on the old one don't come back by
     /// themselves.
     pub link: Arc<HostLink>,
-    /// The project's link, for the files dropped on a pane and the paths
-    /// clicked in one: both are the far machine's.
+    /// The project's link, for the paths clicked in a pane: they are the far
+    /// machine's.
     pub files: ProjectLink,
     /// The project's folder there, as the host's listing names it: where a
     /// split from the main pane starts, when the far side doesn't say.
@@ -169,6 +170,10 @@ impl SessionConnector for FarPane {
 
     fn far_files(&self) -> Option<ProjectLink> {
         self.files.clone()
+    }
+
+    fn drop_route(&self, project: &str, target: &SessionRef) -> DropRoute {
+        self.conn.drop_route(project, target)
     }
 
     fn connect(&self, project: &str, target: &SessionRef, retry: RetryPolicy) -> Result<Connected, ConnectFailure> {

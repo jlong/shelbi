@@ -38,8 +38,8 @@
 //! [`crate::settings::store`]); workspace and machine changes and machine
 //! checks run from the far hub ([`crate::far`]); Edit opens the far file in
 //! the far `$EDITOR`, in a terminal session there ([`crate::far::FarFile`]);
-//! and a file dropped on a far terminal is uploaded there and its far path
-//! pasted ([`crate::far::upload`]).
+//! and what is dropped on a far terminal is copied to the machine its session
+//! runs on and the paths there pasted ([`crate::drops`]).
 //!
 //! The far daemon is never started implicitly: the window's link only
 //! reconnects after [`RemoteConnector::connect`] says the daemon runs, and a

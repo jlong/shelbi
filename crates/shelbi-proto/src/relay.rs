@@ -31,7 +31,7 @@
 //! Version 2 adds one frame, [`RelayFrame::OpenService`], which opens a logical
 //! stream to a named [`RelayService`] rather than a session: the far project's
 //! read `query` handler, a filtered bridge to the far daemon's `control.sock`,
-//! a one-way `changes` subscription on the far `hub.sock`, a file `put`, or a
+//! a one-way `changes` subscription on the far `hub.sock`, a `drop` of files, or a
 //! `session` of the far project on whichever of its machines it runs (a second
 //! hop through the far side's own relay). It is answered by
 //! [`RelayFrame::Opened`] / [`RelayFrame::OpenError`] exactly like
@@ -53,7 +53,9 @@
 //!
 //! [`SessionTarget::MachinePane`] came later without a new version: a pane is
 //! started on another machine through the `pane` service first, which an older
-//! relay refuses, so it is never asked to attach to one.
+//! relay refuses, so it is never asked to attach to one. [`RelayService::Drop`]
+//! did too: an older relay answers it with [`UNKNOWN_SERVICE`], which says as
+//! much as a version would.
 
 use serde::{Deserialize, Serialize};
 
@@ -80,6 +82,11 @@ pub const RELAY_SERVICES_VERSION: u16 = 2;
 /// and the [`SessionTarget::Pane`] target. A client never asks an older relay
 /// for either: it refuses the split with the far Shelbi named as too old.
 pub const RELAY_PANES_VERSION: u16 = 3;
+
+/// The [`RelayFrame::OpenError`] a relay answers a service it doesn't know with.
+/// Every v2 and later relay says it in these words, so a client can tell a far
+/// Shelbi too old for a service from one that couldn't open it.
+pub const UNKNOWN_SERVICE: &str = "unknown relay service";
 
 /// The one-byte type tag leading each relay frame's payload. Its own space,
 /// unrelated to [`crate::FrameType`].
@@ -170,11 +177,11 @@ pub struct RelaySession {
 /// - [`Changes`](RelayService::Changes): the relay subscribes to the far
 ///   `hub.sock` for `project` itself and forwards the notification lines
 ///   down. One way: nothing the client writes reaches `hub.sock`.
-/// - [`Put`](RelayService::Put): a file dropped on a far terminal. The
-///   client writes its bytes as one message framed `[len: u32 BE][bytes]`;
-///   the relay saves them as `file` in a fresh directory under the far
-///   machine's temp directory and answers one framed message, the file's
-///   far path (UTF-8), then closes the stream.
+/// - [`Drop`](RelayService::Drop): the files and folders the user dropped on a
+///   session's terminal. The relay saves them on the machine the session runs
+///   on, passing them on through its own relay when that's another of the
+///   project's machines, and answers their paths there. The messages are
+///   `shelbi_client::relay::drops`'.
 /// - [`Session`](RelayService::Session): a session of `project`, wherever the
 ///   far project runs it. The far relay resolves `target` as the far hub
 ///   would (`shelbi_orchestrator::session_connect`): a session on the far
@@ -211,12 +218,16 @@ pub enum RelayService {
         /// The project to subscribe to.
         project: String,
     },
-    /// Save one file the client sends in the far temp directory and answer
-    /// its path.
-    Put {
-        /// The file's name (its base name is kept; anything else is
-        /// dropped).
-        file: String,
+    /// Save the files and folders the client sends where a session can read
+    /// them, and answer their paths.
+    Drop {
+        /// The project the session belongs to (`""` for a projectless shell
+        /// tab's).
+        project: String,
+        /// The session they're for. `None` saves them on the relay's own
+        /// machine.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<SessionTarget>,
     },
     /// A session of `project`, on whichever of its machines it runs.
     Session {
@@ -243,7 +254,7 @@ impl RelayService {
             RelayService::Query => "query",
             RelayService::Control { .. } => "control",
             RelayService::Changes { .. } => "changes",
-            RelayService::Put { .. } => "put",
+            RelayService::Drop { .. } => "drop",
             RelayService::Session { .. } => "session",
             RelayService::Pane { .. } => "pane",
             RelayService::Unknown => "unknown",
@@ -704,8 +715,12 @@ mod tests {
             r#"{"name":"changes","project":"p"}"#
         );
         assert_eq!(
-            json(&RelayService::Put { file: "shot.png".into() }),
-            r#"{"name":"put","file":"shot.png"}"#
+            json(&RelayService::Drop { project: String::new(), target: None }),
+            r#"{"name":"drop","project":""}"#
+        );
+        assert_eq!(
+            json(&RelayService::Drop { project: "p".into(), target: Some(SessionTarget::Orchestrator) }),
+            r#"{"name":"drop","project":"p","target":{"kind":"orchestrator"}}"#
         );
         assert_eq!(
             json(&RelayService::Session {

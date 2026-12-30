@@ -40,11 +40,11 @@ P6 dev setting (`desktop.native_remote` / `SHELBI_NATIVE_REMOTE=1`).
   window of its own (`views::far_editor`), "Editing task.yaml on devbox".
   Quitting the editor closes the window. Far paths are never opened as local
   files.
-- **Drops** onto a far terminal are uploaded with the relay's new `put`
-  service into a fresh private directory under the far user's temp directory
-  (`$XDG_RUNTIME_DIR` or `$TMPDIR`, else `~/.shelbi/tmp/drops`), and the far
-  paths are pasted. A folder, or a file over 64 MB, is refused with a note
-  over the pane.
+- **Drops** onto a far terminal are copied with the relay's `drop` service into
+  a fresh private directory under the far user's `~/.shelbi/tmp/drops` (on disk:
+  a drop can be large and stays there), and the far paths are pasted. Folders go too, up to 256 MB and 10,000 files and folders
+  at once; more is refused with a note over the pane. (This began as `put`, one
+  file at a time; `remote-drop-access` replaced it.)
 - **Add Project** stays unavailable from a remote window.
 
 ## Tests
@@ -55,7 +55,7 @@ P6 dev setting (`desktop.native_remote` / `SHELBI_NATIVE_REMOTE=1`).
   form checks and saves on the far hub.
 - `shelbi-orchestrator/tests/remote_sessions.rs`: the window attaches by name
   to the editor session the far side started.
-- `shelbi-client/tests/relay_services_e2e.rs`: `put` round trip, settings
+- `shelbi-client/tests/relay_services_e2e.rs`: `drop` round trips, settings
   writes for another project refused by the relay.
 - shelbi-state `config_write` and `workflow_config` tests, the daemon's
   `control` tests, `shelbi_app::far` and `shelbi_orchestrator::far`.

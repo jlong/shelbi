@@ -1459,8 +1459,8 @@ of the load menu opened.
 - **A split from a shell on another machine** starts on the tab's machine in
   the project's folder: its own folder isn't there.
 - **Too many panes, or no room**: Split Right's messages; the focus stays.
-- **Files** dropped on a shell two machines away aren't copied: this Mac has
-  no link to that machine.
+- **Files** dropped on a shell two machines away are copied there through the
+  tab's machine (`remote-drop-access`).
 
 Tests: `app_workspace_shell_tests.rs` (every row of the task, over fakes and,
 for the last two rows, over real relays), `a_workspaces_shell_pane_runs_on_its_own_machine`

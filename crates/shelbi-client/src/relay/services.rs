@@ -20,10 +20,11 @@
 //!   down. Nothing the client writes on the stream ever reaches `hub.sock`, so
 //!   a remote client cannot inject worker events.
 //!
-//! - **`put`**: one file a remote window drops on a far terminal. The client
-//!   writes its bytes as one framed message; the relay saves them under a
-//!   fresh directory in [`RelayServices::put_dir`] and answers the far path,
-//!   which the window pastes. Capped at [`MAX_PUT_LEN`].
+//! - **`drop`**: the files and folders a user dropped on a terminal, for the
+//!   session they were dropped on ([`super::drops`]). They are saved under
+//!   [`RelayServices::drop_dir`] on the machine that session runs on, which a
+//!   [`DropRouter`] the far CLI injects finds: this one, or another of the
+//!   project's machines, whose own relay the stream is then bridged to.
 //!
 //! - **`session`**: a session of the far project, on whichever of its
 //!   machines it runs. A [`SessionOpener`] the far CLI injects resolves the
@@ -58,7 +59,7 @@ use super::{
     forward_to_hub, send_out, Links, Peel, RelayServices, SharedOut, DATA_CHUNK, MAX_QUERY_LEN,
 };
 use crate::error::ClientError;
-use crate::transport::{ShutdownHandle, Transport};
+use crate::transport::{ShutdownHandle, Transport, TransportHalves};
 
 /// Answers one `query` request payload with one or more response payloads,
 /// each handed to the reply callback in order as soon as it is ready (an
@@ -81,8 +82,10 @@ pub type SessionOpener =
 /// worker thread on the far machine; may spawn a session there.
 pub type PaneHandler = Arc<dyn Fn(&str, &[u8], &mut dyn FnMut(Vec<u8>)) + Send + Sync>;
 
-/// The largest file the `put` service takes.
-pub const MAX_PUT_LEN: usize = 64 * 1024 * 1024;
+/// Finds the machine a [`RelayService::Drop`] for `target` of `project` goes to:
+/// `None` for this one, else a `drop` stream to the machine's own relay. `Err`
+/// is a sentence for the user. Blocking; runs on the stream's worker thread.
+pub type DropRouter = Arc<dyn Fn(&str, &SessionTarget) -> Result<Option<Box<dyn Transport>>, String> + Send + Sync>;
 
 /// Why the relay refuses a control message from a remote window, or `None`
 /// when it may be forwarded to the far daemon. `project` is the window's own
@@ -182,7 +185,7 @@ pub(crate) fn read_message(reader: &mut impl Read) -> Result<Option<Vec<u8>>, Cl
 
 /// Take one whole framed message off the front of `buf`, if it holds one.
 /// `Err` for a length past [`MAX_QUERY_LEN`].
-fn take_message(buf: &mut Vec<u8>) -> Result<Option<Vec<u8>>, ()> {
+pub(super) fn take_message(buf: &mut Vec<u8>) -> Result<Option<Vec<u8>>, ()> {
     if buf.len() < 4 {
         return Ok(None);
     }
@@ -209,11 +212,11 @@ pub(crate) enum Link {
     Changes(UnixStream),
     /// The query (or pane) worker's inbox.
     Query(Sender<Vec<u8>>),
-    /// The `put` worker's inbox.
-    Put(Sender<Vec<u8>>),
-    /// A `session` stream: the write half of the transport the
-    /// [`SessionOpener`] gave (bytes go straight in, as for
-    /// [`Link::Session`]), and what closes it.
+    /// The `drop` worker's inbox.
+    Drop(Sender<Vec<u8>>),
+    /// A `session` stream, or a `drop` for another machine: the write half of
+    /// the transport the [`SessionOpener`] or [`DropRouter`] gave (bytes go
+    /// straight in, as for [`Link::Session`]), and what closes it.
     Bridge {
         write: Box<dyn Write + Send>,
         shutdown: ShutdownHandle,
@@ -233,7 +236,7 @@ impl Link {
             Link::Control(link) => link.accept(stream, bytes, out),
             // One way: the client never writes to hub.sock.
             Link::Changes(_) => Ok(()),
-            Link::Query(inbox) | Link::Put(inbox) => inbox
+            Link::Query(inbox) | Link::Drop(inbox) => inbox
                 .send(bytes.to_vec())
                 .map_err(|_| io::Error::other("worker stopped")),
         }
@@ -249,7 +252,7 @@ impl Link {
                 let _ = link.sock.shutdown(std::net::Shutdown::Both);
             }
             Link::Bridge { shutdown, .. } => shutdown(),
-            Link::Query(_) | Link::Put(_) => {}
+            Link::Query(_) | Link::Drop(_) => {}
         }
     }
 }
@@ -304,13 +307,16 @@ pub(crate) fn open(
         RelayService::Query => open_query(stream, services, out, links),
         RelayService::Control { project } => open_control(stream, project, services, links),
         RelayService::Changes { project } => open_changes(stream, &project, services, links),
-        RelayService::Put { file } => open_put(stream, &file, services, out, links),
+        RelayService::Drop { project, target } => {
+            open_drop(stream, project, target, services, out, links);
+            return;
+        }
         RelayService::Session { project, target } => {
             open_session(stream, project, target, services, out, links);
             return;
         }
         RelayService::Pane { project } => open_pane(stream, project, services, out, links),
-        RelayService::Unknown => Err("unknown relay service".to_string()),
+        RelayService::Unknown => Err(shelbi_proto::UNKNOWN_SERVICE.to_string()),
     };
     match opened {
         Ok(forward) => {
@@ -368,7 +374,7 @@ fn open_changes(
     Ok(Some(read))
 }
 
-/// A name `put` may save a dropped file as: `file`'s last component, with
+/// A name a file from another machine may be saved as: `file`'s last component, with
 /// nothing that could climb or hide it; `drop` when nothing is left.
 pub fn put_file_name(file: &str) -> String {
     let base = file.rsplit(['/', '\\']).next().unwrap_or_default();
@@ -414,56 +420,62 @@ pub fn fresh_private_dir(root: &std::path::Path, prefix: &str) -> io::Result<std
     Ok(dir)
 }
 
-fn open_put(
+/// Open a `drop` stream: find the machine it goes to on a worker thread (the
+/// second hop may start an SSH connection), then save it here, or bridge it to
+/// that machine's relay. The client sends nothing on the stream before
+/// `Opened`.
+fn open_drop(
     stream: u32,
-    file: &str,
+    project: String,
+    target: Option<SessionTarget>,
     services: &RelayServices,
     out: &SharedOut,
     links: &Links,
-) -> Result<Option<UnixStream>, String> {
-    let root = services
-        .put_dir
-        .clone()
-        .ok_or_else(|| "the put service isn't available on this relay".to_string())?;
-    let name = put_file_name(file);
-    let (inbox, chunks) = channel::<Vec<u8>>();
-    let out = out.clone();
-    let worker_links = links.clone();
+) {
+    let (router, root) = (services.drop.clone(), services.drop_dir.clone());
+    let (out, links) = (out.clone(), links.clone());
     std::thread::spawn(move || {
-        let mut buf: Vec<u8> = Vec::new();
-        let mut want: Option<usize> = None;
-        while let Ok(bytes) = chunks.recv() {
-            buf.extend_from_slice(&bytes);
-            if want.is_none() && buf.len() >= 4 {
-                let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-                if len > MAX_PUT_LEN {
-                    break;
-                }
-                want = Some(len);
-            }
-            if want.is_some_and(|len| buf.len() >= 4 + len) {
-                break;
-            }
-        }
-        let saved = match want {
-            Some(len) if buf.len() >= 4 + len => fresh_private_dir(&root, "").and_then(|dir| {
-                let path = dir.join(&name);
-                std::fs::write(&path, &buf[4..4 + len]).map(|_| path)
-            }),
-            _ => Err(io::Error::other("the file didn't arrive whole")),
+        let unavailable = || "That machine's Shelbi has no place for dropped files.".to_string();
+        let elsewhere = match &target {
+            None => Ok(None),
+            Some(target) => router.ok_or_else(unavailable).and_then(|route| route(&project, target)),
         };
-        // The answer: the far path, or nothing (the client reads the close).
-        if let Ok(path) = saved {
-            if let Ok(framed) = frame_message(path.to_string_lossy().as_bytes()) {
-                let _ = send_out(&out, &RelayFrame::Data { stream, bytes: framed });
+        let opened = elsewhere.and_then(|elsewhere| match elsewhere {
+            Some(transport) => transport.split().map(Err).map_err(|e| format!("Couldn't pass the files on: {e}.")),
+            None => root.ok_or_else(unavailable).map(Ok),
+        });
+        match opened {
+            Ok(Ok(root)) => {
+                let (inbox, chunks) = channel();
+                links.lock().unwrap().insert(stream, Link::Drop(inbox));
+                if send_out(&out, &RelayFrame::Opened { stream }).is_ok() {
+                    super::drops::receive(stream, &root, chunks, &out);
+                }
+                if links.lock().unwrap().remove(&stream).is_some() {
+                    let _ = send_out(&out, &RelayFrame::Close { stream });
+                }
             }
-        }
-        if worker_links.lock().unwrap().remove(&stream).is_some() {
-            let _ = send_out(&out, &RelayFrame::Close { stream });
+            Ok(Err(halves)) => bridge(stream, halves, Peel::Raw, out, links),
+            Err(error) => {
+                let _ = send_out(&out, &RelayFrame::OpenError { stream, error });
+            }
         }
     });
-    links.lock().unwrap().insert(stream, Link::Put(inbox));
-    Ok(None)
+}
+
+/// Register `halves`, the far end of `stream`, as its [`Link::Bridge`], answer
+/// `Opened`, and forward what comes from it down until either side closes.
+/// Runs on the stream's worker thread.
+fn bridge(stream: u32, halves: TransportHalves, peel: Peel, out: SharedOut, links: Links) {
+    let (read, write, shutdown) = halves;
+    links.lock().unwrap().insert(stream, Link::Bridge { write, shutdown });
+    if send_out(&out, &RelayFrame::Opened { stream }).is_err() {
+        if let Some(link) = links.lock().unwrap().remove(&stream) {
+            link.shutdown();
+        }
+        return;
+    }
+    forward_to_hub(stream, read, peel, out, links);
 }
 
 /// Open a `session` stream: resolve it on a worker thread (the second hop
@@ -505,8 +517,10 @@ fn open_session(
                 message: format!("opening the session: {e}"),
             })
         });
-        let (read, write, shutdown) = match halves {
-            Ok(halves) => halves,
+        match halves {
+            // The session's frames, whole, until it or its hop closes; then the
+            // client is told the stream is gone and reconnects.
+            Ok(halves) => bridge(stream, halves, Peel::SessionFrames, out, links),
             Err(error) => {
                 let _ = send_out(
                     &out,
@@ -515,19 +529,8 @@ fn open_session(
                         error: error.to_wire(),
                     },
                 );
-                return;
             }
-        };
-        links.lock().unwrap().insert(stream, Link::Bridge { write, shutdown });
-        if send_out(&out, &RelayFrame::Opened { stream }).is_err() {
-            if let Some(link) = links.lock().unwrap().remove(&stream) {
-                link.shutdown();
-            }
-            return;
         }
-        // The session's frames, whole, until it or its hop closes; then the
-        // client is told the stream is gone and reconnects.
-        forward_to_hub(stream, read, Peel::SessionFrames, out, links);
     });
 }
 

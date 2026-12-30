@@ -210,41 +210,6 @@ fn far_join(cwd: &std::path::Path, rest: &str) -> String {
     }
 }
 
-/// The largest file a drop uploads (the relay `put`'s cap).
-pub const MAX_DROP: u64 = shelbi_client::relay::services::MAX_PUT_LEN as u64;
-
-/// Upload files dropped on a far terminal to its machine over `link` (the
-/// relay's `put`: each into a fresh directory under the far user's temp
-/// directory) and answer their far paths, in order, for the pane to paste.
-/// A folder, a file past [`MAX_DROP`], or one that can't be read or sent
-/// refuses the drop with a sentence saying so. Blocking.
-pub fn upload(link: &ProjectLink, paths: &[std::path::PathBuf]) -> Result<Vec<std::path::PathBuf>, String> {
-    let host = crate::remote_window::bare_host(link.key().host().unwrap_or("the far machine")).to_string();
-    let mut far = Vec::with_capacity(paths.len());
-    for path in paths {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "drop".into());
-        let meta = std::fs::metadata(path).map_err(|e| format!("Couldn't read {name}: {e}."))?;
-        if meta.is_dir() {
-            return Err(format!("{name} is a folder: only files can be dropped on {host}'s terminals."));
-        }
-        if meta.len() > MAX_DROP {
-            return Err(format!(
-                "{name} is too big to send to {host} (the limit is {} MB).",
-                MAX_DROP / (1024 * 1024)
-            ));
-        }
-        let bytes = std::fs::read(path).map_err(|e| format!("Couldn't read {name}: {e}."))?;
-        let sent = link
-            .put_file(&name, &bytes)
-            .map_err(|e| format!("Couldn't send {name} to {host}: {e}."))?;
-        far.push(std::path::PathBuf::from(sent));
-    }
-    Ok(far)
-}
-
 /// The session name an editor session started with `key` has.
 pub fn editor_session_name(project: &str, key: &str) -> String {
     format!("{project}/edit/{key}")

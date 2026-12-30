@@ -26,6 +26,7 @@ use shelbi_app::launch::remote::{RemoteConnector, RemoteError, RemoteSession};
 use shelbi_app::launch::RemoteListing;
 use shelbi_app::remote_window;
 use shelbi_app::launch::terminal::{self, TerminalConnector};
+use shelbi_app::session::Connector as _;
 use shelbi_app::session::{
     self as app_session, ConnectFailure, GridSize, NoopRelauncher, ReconnectPolicy, RetryPolicy,
     SessionRef,
@@ -421,6 +422,10 @@ pub fn open_with(
 struct Terminal(TerminalConnector);
 
 impl SessionConnector for Terminal {
+    fn drop_route(&self, project: &str, target: &SessionRef) -> shelbi_app::drops::DropRoute {
+        self.0.drop_route(project, target)
+    }
+
     fn connect(
         &self,
         project: &str,

@@ -362,6 +362,13 @@ impl Default for RetryPolicy {
 /// state can be tested against a connector that needs no real session.
 pub trait Connector: Send + Sync {
     fn connect(&self, project: &str, target: &SessionRef) -> Result<Connected, ConnectFailure>;
+
+    /// What a terminal showing `target` does with files dropped on it. A
+    /// connector whose sessions can be on another machine says so here, or the
+    /// terminal pastes paths that aren't there. Blocking: it may read config.
+    fn drop_route(&self, _project: &str, _target: &SessionRef) -> crate::drops::DropRoute {
+        crate::drops::DropRoute::Here
+    }
 }
 
 /// Discover the session `target` names in `project` on disk, open it, and

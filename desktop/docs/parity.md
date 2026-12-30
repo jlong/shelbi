@@ -711,6 +711,14 @@ paths on every `cargo test`.
   writes it to a file (`~/Library/Caches/<bundle id>/drops/`, PNG for raw
   image data) and pastes that path. Every terminal pane takes drops (chat,
   workspace agent and user shell, review).
+  A pane whose session runs on another machine (any pane of a remote window,
+  or a workspace on another of a local project's machines) has nothing at
+  those paths, so the desktop app copies what was dropped there first, folders
+  included, and pastes the paths it has there (`shelbi_app::drops`; the route
+  comes from the pane's connector, `Connector::drop_route`). When it can't,
+  a note over the pane says why and nothing is pasted. The TUI can't do this:
+  its terminal hands it a dropped file as pasted text, the same as a path the
+  user copied, so it pastes this machine's path.
 
 ### On Linux (Omarchy)
 

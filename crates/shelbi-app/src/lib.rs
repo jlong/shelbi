@@ -94,6 +94,7 @@ pub mod daemon_link;
 pub mod command;
 pub mod command_model;
 pub mod diff;
+pub mod drops;
 pub mod estimate;
 pub mod exec;
 pub mod exec_daemon;

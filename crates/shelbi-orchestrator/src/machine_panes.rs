@@ -269,6 +269,10 @@ impl Connector for MachinePane {
         }
         Ok(connected)
     }
+
+    fn drop_route(&self, project: &str, _: &SessionRef) -> shelbi_app::drops::DropRoute {
+        crate::session_connect::drop_route(project, &SessionRef::pane(&self.id, Some(&self.machine)))
+    }
 }
 
 #[cfg(test)]
