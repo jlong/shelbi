@@ -30,8 +30,17 @@ fn facts(installed: bool) -> SimSetupFacts {
             why: (!installed).then(|| "Live video needs `idb_companion`.".into()),
             tools: Some("Xcode 27.2".into()),
             wants_companion: !installed,
+            wants_tools: false,
         }),
         ios_systems: vec!["iOS 27.2".into(), "iOS 26.3".into()],
+        android: Some(SimSupport {
+            platform: SimPlatform::Android,
+            level: SupportLevel::None,
+            why: Some("The Android tools aren't installed. Android Studio installs them.".into()),
+            tools: None,
+            wants_companion: false,
+            wants_tools: true,
+        }),
         memory: Some(16 * GB),
         ..Default::default()
     }
@@ -85,10 +94,10 @@ fn the_setup_says_what_it_found_and_suggests_one_on_16_gb(cx: &mut TestAppContex
     assert_eq!(limit, 1);
     assert_eq!(
         lines,
-        ["Xcode 27.2", "iOS 27.2, iOS 26.3", "idb_companion is needed for iOS"]
+        ["Xcode 27.2", "iOS 27.2, iOS 26.3", "idb_companion is needed for iOS", "Android tools not found"]
     );
     h.draw();
-    for part in ["sim-setup-dialog", "sim-setup-line-companion", "sim-setup-companion-install", "sim-setup-limit-2", "sim-setup-continue"] {
+    for part in ["sim-setup-dialog", "sim-setup-line-companion", "sim-setup-companion-install", "sim-setup-line-android", "sim-setup-limit-2", "sim-setup-continue"] {
         assert!(h.cx.debug_bounds(part).is_some(), "{part} is drawn");
     }
     assert_eq!(*asked.installs.lock().unwrap(), 0, "nothing is downloaded without a click");

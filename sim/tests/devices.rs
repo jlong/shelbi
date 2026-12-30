@@ -104,7 +104,9 @@ fn a_device_that_was_there_is_shut_down_and_kept_and_a_copy_is_deleted() {
     for sim in [&first, &second] {
         sims::stop(&sim.id).unwrap();
         m.wait_gone(&sim.id);
-        assert!(!sim.paths().unwrap().dir.exists(), "its folder goes too");
+        // Its folder goes right after its entry does.
+        let dir = sim.paths().unwrap().dir;
+        m.wait("its folder to go", || !dir.exists());
     }
     assert_eq!(m.devices(), [("iPhone 17".into(), false)]);
     assert_eq!(m.done("delete"), [format!("delete {}", second.device.udid)]);

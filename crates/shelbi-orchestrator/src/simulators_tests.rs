@@ -18,6 +18,7 @@ fn device(udid: &str, name: &str, os: &str, in_use: bool) -> ListedDevice {
             os: os.into(),
         },
         in_use,
+        copy_only: false,
     }
 }
 
@@ -27,7 +28,7 @@ fn model(name: &str, os: &str) -> SimModel {
 }
 
 fn machine(devices: Vec<ListedDevice>) -> SimInventory {
-    let support = SimSupport { platform: SimPlatform::Ios, level: SupportLevel::Live, why: None, tools: None, wants_companion: false };
+    let support = SimSupport { platform: SimPlatform::Ios, level: SupportLevel::Live, why: None, tools: None, wants_companion: false, wants_tools: false };
     SimInventory { devices, models: vec![model("iPhone 17", "iOS 27.2"), model("iPhone 16", "iOS 27.2")], support: vec![support] }
 }
 
@@ -88,10 +89,24 @@ fn a_free_device_of_the_newest_system_is_used_and_otherwise_one_is_made() {
     assert!(made.starts_with("no device named") && !made.contains("There are: iPhone 17 (Shelbi"), "{made}");
 }
 
+/// An Android device of the user's, on or off.
+#[test]
+fn a_device_that_is_only_copied_is_never_used_itself() {
+    let mut theirs = device("THEIRS", "My Phone", "Android 17", false);
+    theirs.copy_only = true;
+    for in_use in [false, true] {
+        theirs.in_use = in_use;
+        let all = machine(vec![theirs.clone()]);
+        for asked in ["My Phone", "THEIRS"] {
+            assert_eq!(chosen(asked, &all, &[]), "make iPhone 17 on Android 17");
+        }
+    }
+}
+
 #[test]
 fn a_machine_that_runs_none_says_why() {
     let why = Some("iOS simulators run only on a Mac.".to_string());
-    let support = vec![SimSupport { platform: SimPlatform::Ios, level: SupportLevel::None, why, tools: None, wants_companion: false }];
+    let support = vec![SimSupport { platform: SimPlatform::Ios, level: SupportLevel::None, why, tools: None, wants_companion: false, wants_tools: false }];
     let none = SimInventory { support, ..Default::default() };
     assert_eq!(chosen("iPhone 17", &none, &[]), "simulators can't run on this machine: iOS simulators run only on a Mac.");
 }

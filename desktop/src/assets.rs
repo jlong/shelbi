@@ -382,6 +382,8 @@ heroicons! {
     CAMERA = "camera";
     /// A simulator pane's Stop.
     STOP = "stop";
+    /// The same beside Android's Recents, which is a square too.
+    STOP_CIRCLE = "stop-circle";
     ARROW_UTURN_LEFT = "arrow-uturn-left";
     ARROW_TOP_RIGHT_ON_SQUARE = "arrow-top-right-on-square";
     /// The drawing `ARROW_UP_RIGHT_BUTTON` widens; no view draws it at 20pt.
@@ -478,6 +480,10 @@ heroicons! {
         // The tracker flow's cards (Figma 2753:12002).
         GITHUB = "github";
         LINEAR = "linear";
+        // An Android simulator pane's header: its own three buttons.
+        ANDROID_BACK = "android-back";
+        ANDROID_HOME = "android-home";
+        ANDROID_RECENTS = "android-recents";
     }
     @small {
         FUNNEL_SMALL = "funnel";

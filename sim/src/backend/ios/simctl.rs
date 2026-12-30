@@ -108,6 +108,7 @@ impl List {
                         os: system.name.clone(),
                     },
                     in_use: d.state != "Shutdown",
+                    copy_only: false,
                 });
             }
         }

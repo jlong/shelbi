@@ -608,6 +608,7 @@ mod live {
     use shelbi_app::sim_pane::link::{LinkEvent, SimLink};
     use shelbi_app::sim_pane::{Area, Heard, SimPaneModel};
     use shelbi_proto::sim::{ClientMessage, Codec, SimInput, SimOrientation};
+    use shelbi_state::simulators::SimPlatform;
 
     use super::Decoder;
 
@@ -733,6 +734,7 @@ mod live {
         println!("status: {status:?}");
         let screen = l.model.screen().expect("running with a screen");
         assert!(l.model.takes_input(), "{:?}", l.model.why_limited());
+        let android = SimPlatform::of(&status.os) == SimPlatform::Android;
 
         // Watching: the first picture decodes, in proportion.
         let watch = l.model.gate.drawn(Instant::now(), 1.0);
@@ -781,7 +783,7 @@ mod live {
         // and light, a text size.
         let seqs = [
             {
-                let m = l.model.home();
+                let m = l.model.button(shelbi_proto::sim::SimButton::Home);
                 l.send(m)
             },
             {
@@ -792,8 +794,11 @@ mod live {
             },
             {
                 let start = l.model.press(area, (area.w * 0.6, area.h * 0.5), true);
-                assert!(start.is_none());
-                let _ = l.model.drag(area, (area.w * 0.8, area.h * 0.5));
+                let moved = l.model.drag(area, (area.w * 0.8, area.h * 0.5));
+                assert_eq!((start.is_some(), moved.is_some()), (android, android), "live on Android only");
+                for m in [start, moved].into_iter().flatten() {
+                    l.send(Some(m));
+                }
                 let pinch = l.model.release(area, (area.w * 0.8, area.h * 0.5));
                 l.send(pinch)
             },
@@ -824,7 +829,8 @@ mod live {
         for seq in seqs {
             assert!(l.done.iter().any(|(s, _)| *s == seq), "seq {seq} done");
         }
-        assert!(l.done.iter().any(|(_, skipped)| skipped.contains('🙂')), "the emoji is named");
+        let named = l.done.iter().any(|(_, skipped)| skipped.contains('🙂'));
+        assert_eq!(named, !android, "an iOS keyboard has no emoji, and Android's is pasted");
 
         // Rotate left, from however it is held: the pictures turn with it.
         // Then right, back to where it was.

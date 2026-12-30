@@ -496,9 +496,10 @@ fn pane_content(
 /// What a simulator pane's header buttons and menu rows run on its view.
 type SimRun = fn(&mut SimView, &mut Context<SimView>);
 
-/// A simulator pane's header: the device, then Home, Rotate, Take Screenshot
-/// and Stop; Light and Dark Appearance, Text Size…, Rotate Right and Open in
-/// Simulator in its ⋮ menu. What the device can't do now is grayed out.
+/// A simulator pane's header: the device, then Home (Back, Home and Recents on
+/// Android), Rotate, Take Screenshot and Stop; Light and Dark Appearance, Text
+/// Size…, Rotate Right and, on iOS, Open in Simulator in its ⋮ menu. What the
+/// device can't do now is grayed out.
 fn sim_header(
     key: &str,
     sim: &shelbi_app::panes::SimPane,
@@ -508,6 +509,8 @@ fn sim_header(
 ) -> PaneHeader {
     use crate::theme::style::IconButtonSize;
     use shelbi_app::sim_pane as model;
+    use shelbi_proto::sim::SimButton;
+    use shelbi_state::simulators::SimPlatform;
     let (input, screen) = {
         let v = view.read(cx);
         (v.takes_input(), v.has_screen())
@@ -531,24 +534,40 @@ fn sim_header(
         })
         .refused(refused(ok))
     };
-    let (sim_id, device) = (sim.key(), sim.device.clone());
-    let this = cx.weak_entity();
+    let (this, shown) = (cx.weak_entity(), sim.clone());
     let text_size = MenuEntry::new("sim-menu-text-size", format!("{}…", model::TEXT_SIZE), move |window, cx| {
-        let _ = this.update(cx, |w, cx| w.open_sim_text_size(&sim_id, &device, window, cx));
+        let _ = this.update(cx, |w, cx| w.open_sim_text_size(&shown, window, cx));
     })
     .refused(refused(screen));
-    PaneHeader::new(icons::DEVICE_PHONE_MOBILE, sim.device.clone())
-        .right(button("home", icons::HOME, model::HOME, input, |v, cx| v.home(cx)))
+    let header = PaneHeader::new(icons::DEVICE_PHONE_MOBILE, sim.device.clone());
+    let home: SimRun = |v, cx| v.press_button(SimButton::Home, cx);
+    let (header, simulator, stop) = match sim.platform() {
+        SimPlatform::Ios => {
+            let open = entry("open-in-simulator", model::OPEN_IN_SIMULATOR, true, |v, cx| v.open_in_simulator(cx));
+            (header.right(button("home", icons::HOME, model::HOME, input, home)), Some(open.ruled()), icons::STOP)
+        }
+        // As Android draws its own. There is no window to open: it runs with none.
+        SimPlatform::Android => {
+            let back: SimRun = |v, cx| v.press_button(SimButton::Back, cx);
+            let recents: SimRun = |v, cx| v.press_button(SimButton::Recents, cx);
+            let header = header
+                .right(button("back", icons::ANDROID_BACK, model::BACK, input, back))
+                .right(button("home", icons::ANDROID_HOME, model::HOME, input, home))
+                .right(button("recents", icons::ANDROID_RECENTS, model::RECENTS, input, recents));
+            (header, None, icons::STOP_CIRCLE)
+        }
+    };
+    header
         .right(button("rotate", icons::ARROW_PATH, model::ROTATE, input, |v, cx| v.rotate(false, cx)))
         .right(button("screenshot", icons::CAMERA, model::SCREENSHOT, screen, |v, cx| v.screenshot(cx)))
-        .right(button("stop", icons::STOP, model::STOP, true, |v, cx| v.stop(cx)))
+        .right(button("stop", stop, model::STOP, true, |v, cx| v.stop(cx)))
         .items([
             entry("light", model::LIGHT, screen, |v, cx| v.appearance(false, cx)),
             entry("dark", model::DARK, screen, |v, cx| v.appearance(true, cx)),
             text_size,
             entry("rotate-right", model::ROTATE_RIGHT, input, |v, cx| v.rotate(true, cx)),
-            entry("open-in-simulator", model::OPEN_IN_SIMULATOR, true, |v, cx| v.open_in_simulator(cx)).ruled(),
         ])
+        .items(simulator)
 }
 
 /// A session pane's header: a shell's icon and name, or those of the `program`

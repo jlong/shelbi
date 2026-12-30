@@ -482,6 +482,7 @@ fn sniff_entry(entry: &InventoryEntry, out: &mut Vec<UpgradeFinding>) {
         sniff_shared_preamble(entry, &text, out);
         sniff_shared_preamble_jobs(entry, &text, out);
         sniff_shared_preamble_simulators(entry, &text, out);
+        sniff_preamble_simulators_android(entry, &text, out);
         sniff_shared_preamble_docs(entry, &text, out);
     } else if id.ends_with(".changelog-template") {
         sniff_changelog_template(entry, &text, out);
@@ -4803,6 +4804,88 @@ fn sniff_shared_preamble_simulators(entry: &InventoryEntry, text: &str, out: &mu
     ));
 }
 
+/// The shared preamble's `## Simulators` section as it shipped before Android
+/// emulators ran, byte for byte.
+pub(crate) const IOS_ONLY_PREAMBLE_SIMULATORS_SECTION: &str = "\
+To run an iOS app and check your work in it, start a simulator of your own:
+
+- `shelbi sim start \"iPhone 17\"` prints its id (`s3`) once it is ready.
+  `shelbi sim list` shows the devices and which are running.
+- `shelbi sim install s3 <path to the .app>`, then `shelbi sim launch s3
+  <bundle id>`.
+- `shelbi sim screenshot s3 <file>.png` saves the screen and prints its size
+  in points. Look at the picture to see what the app shows.
+- `shelbi sim tap s3 <x> <y>`, `swipe s3 <x1> <y1> <x2> <y2>`, `type s3
+  \"<text>\"`, `button s3 home`: positions in points, from the top left.
+- `shelbi sim logs s3 --app <bundle id>` prints the app's recent log (`-f`
+  to follow it).
+- `shelbi sim stop s3` when you are done. Shelbi stops it anyway once your
+  issue is finished.
+- Change only a simulator you started. If `start` says simulators aren't set
+  up, or the limit is reached, tell the user instead of changing the setting.
+";
+
+/// The stable code for "the shared preamble has the shipped `## Simulators`
+/// section that knows only iOS". An auto-heal: that section is replaced in
+/// place by the shipped one.
+pub(crate) const SHARED_PREAMBLE_SIMULATORS_IOS_ONLY: &str = "SHARED_PREAMBLE_SIMULATORS_IOS_ONLY";
+/// The same for a preamble that teaches `shelbi sim` in its own words: needs
+/// judgment, to keep them.
+pub(crate) const SHARED_PREAMBLE_SIMULATORS_IOS_ONLY_EDITED: &str = "SHARED_PREAMBLE_SIMULATORS_IOS_ONLY_EDITED";
+
+/// Whether a preamble teaches `shelbi sim` and says nothing of Android.
+fn simulators_without_android(text: &str) -> bool {
+    text.contains(PREAMBLE_SIMULATORS_COMMAND_MARKER) && !text.to_ascii_lowercase().contains("android")
+}
+
+/// Where a preamble has the shipped `## Simulators` section from before
+/// Android, unedited.
+fn ios_only_simulators_section(text: &str) -> Option<std::ops::Range<usize>> {
+    let (span, body) = find_section(text, PREAMBLE_SIMULATORS_SECTION_HEADING)?;
+    (body.trim() == IOS_ONLY_PREAMBLE_SIMULATORS_SECTION.trim() && simulators_without_android(text)).then_some(span)
+}
+
+/// The healer's write-back for [`SHARED_PREAMBLE_SIMULATORS_IOS_ONLY`].
+pub(crate) fn replace_preamble_ios_only_simulators(text: &str) -> String {
+    match ios_only_simulators_section(text) {
+        Some(span) => format!("{}{}{}", &text[..span.start], shipped_preamble_simulators_section(), &text[span.end..]),
+        None => text.to_string(),
+    }
+}
+
+/// A finding for a preamble whose agents would run only iOS apps in a
+/// simulator. The shipped section is swapped for the current one; one in the
+/// project's own words goes to the orchestrator.
+fn sniff_preamble_simulators_android(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFinding>) {
+    if !simulators_without_android(text) {
+        return;
+    }
+    let line = text.lines().position(|l| l.contains(PREAMBLE_SIMULATORS_COMMAND_MARKER)).map_or(1, |i| i + 1);
+    let location = Location { line, column: 1 };
+    if ios_only_simulators_section(text).is_some() {
+        out.push(finding(
+            entry,
+            Classification::AutoHeal,
+            SHARED_PREAMBLE_SIMULATORS_IOS_ONLY,
+            "the shared agent preamble says simulators run iOS apps, and they run Android ones now too",
+            "Replace the `## Simulators` section with the shipped one, which covers Android.",
+            location,
+        ));
+    } else {
+        out.push(finding(
+            entry,
+            Classification::NeedsJudgment,
+            SHARED_PREAMBLE_SIMULATORS_IOS_ONLY_EDITED,
+            "the shared agent preamble teaches `shelbi sim` in its own words, and doesn't say that it runs \
+             Android emulators too",
+            "If the project has an Android app, say so there, keeping its wording: `shelbi sim start \
+             \"Medium Phone\"` starts an Android device, `install` takes an `.apk`, and `button` also takes \
+             `back` and `recents`. A project with no Android app needs no change.",
+            location,
+        ));
+    }
+}
+
 /// Heading of the docs section in the shared preamble and in the orchestrator
 /// instructions (read and write the project's docs with `shelbi docs`; plans go
 /// there, never in the repo). The sniffers key on it and the healers append the
@@ -5901,6 +5984,10 @@ fn needs_judgment_rationale(code: &str) -> &'static str {
             "The project words its docs section its own way, so the rule for links and images can't \
              be merged in mechanically without risking its own content — the orchestrator adds it to \
              its copy instead."
+        }
+        SHARED_PREAMBLE_SIMULATORS_IOS_ONLY_EDITED => {
+            "The project words its guidance on simulators its own way, so Android can't be merged in \
+             mechanically without risking its own content — the orchestrator adds it to its copy instead."
         }
         SHARED_PREAMBLE_DOCS_ATTACH_MISSING_EDITED => {
             "The project words its guidance on images in the docs its own way, so the command that adds \

@@ -133,11 +133,11 @@ impl Backend for Fake {
         let why = self.knob("unsupported");
         let level = if why.is_some() { SupportLevel::Screenshots } else { SupportLevel::Live };
         let wants_companion = why.is_some() && self.knob("wants_companion").is_some();
-        SimSupport { platform: SimPlatform::Ios, level, why, tools: Some("Pretend 1.0".into()), wants_companion }
+        SimSupport { platform: SimPlatform::Ios, level, why, tools: Some("Pretend 1.0".into()), wants_companion, wants_tools: false }
     }
 
     async fn inventory(&self) -> Result<SimInventory> {
-        let listed = |d: FakeDevice| ListedDevice { platform: SimPlatform::Ios, in_use: d.run.is_some(), device: d.device };
+        let listed = |d: FakeDevice| ListedDevice { platform: SimPlatform::Ios, in_use: d.run.is_some(), device: d.device, copy_only: false };
         let model = |name: &str| SimModel {
             platform: SimPlatform::Ios,
             name: name.into(),

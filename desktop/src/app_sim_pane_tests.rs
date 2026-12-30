@@ -133,6 +133,11 @@ fn host() -> Host {
 
 /// [`host`], sending `after_hello` once it has said hello.
 fn host_sending(after_hello: Vec<SimFrame>) -> Host {
+    host_of("iPhone 17", "iOS 26.3", after_hello)
+}
+
+/// [`host_sending`], of another device.
+fn host_of(device: &'static str, os: &'static str, after_hello: Vec<SimFrame>) -> Host {
     let dir = super::Scratch::new();
     let sock = dir.0.join("sock");
     let listener = UnixListener::bind(&sock).unwrap();
@@ -155,8 +160,8 @@ fn host_sending(after_hello: Vec<SimFrame>) -> Host {
                 if matches!(message, ClientMessage::Hello { .. }) {
                     let status = SimStatus {
                         id: "s2".into(),
-                        device: "iPhone 17".into(),
-                        os: "iOS 26.3".into(),
+                        device: device.into(),
+                        os: os.into(),
                         phase: SimPhase::Running,
                         screen: Some(SimScreen { width: 402.0, height: 874.0, scale: 3.0, turn: 0 }),
                         view: Can { video: true, input: true, why: None },
@@ -266,6 +271,38 @@ fn the_load_menu_offers_simulators_and_a_pick_shows_one_live(cx: &mut TestAppCon
     let gone = host.gone.clone();
     until(cx, h, "the link closes", |_| *gone.lock().unwrap());
     assert!(sims.stopped.lock().unwrap().is_empty(), "closing doesn't stop it");
+}
+
+/// An Android device's header has Android's own buttons, and its ⋮ menu nothing
+/// of Apple's.
+#[gpui::test]
+fn an_android_pane_has_back_home_and_recents(cx: &mut TestAppContext) {
+    let (_f, h, sims) = setup_sims(cx);
+    let host = host_of("Medium Phone", "Android 17", Vec::new());
+    sims.found.lock().unwrap().insert("s2".into(), Found::Here { sock: host.sock.clone() });
+    let id = split_for_sim(cx, h);
+    let (device, os) = ("Medium Phone".to_string(), "Android 17".to_string());
+    pick(cx, h, SimChoice::Open { id: "s2".into(), device, os, machine: None });
+    let view = view_of(cx, h, &id);
+    until(cx, h, "it takes input", |cx| read(cx, h, |_, cx| view.read(cx).takes_input()));
+    let heard = host.heard.clone();
+    let mut last = gpui::px(0.0);
+    for (name, wants) in [("back", SimButton::Back), ("home", SimButton::Home), ("recents", SimButton::Recents)] {
+        let at = bounds_in(cx, h, leak(format!("sim-{name}-{id}"))).unwrap_or_else(|| panic!("{name} is drawn")).center();
+        assert!(at.x > last, "{name} is in its place");
+        last = at.x;
+        vcx(cx, h).simulate_click(at, Modifiers::none());
+        until(cx, h, name, |_| {
+            let pressed = |m: &ClientMessage| matches!(m, ClientMessage::Input { input: SimInput::Button { button }, .. } if *button == wants);
+            heard.lock().unwrap().iter().any(pressed)
+        });
+    }
+    let menu = leak(format!("pane-more-pane-{id}"));
+    let at = bounds_in(cx, h, menu).expect("the ⋮ is drawn").center();
+    vcx(cx, h).simulate_click(at, Modifiers::none());
+    draw(cx, h);
+    assert!(bounds_in(cx, h, "sim-menu-text-size").is_some(), "the menu is open");
+    assert!(bounds_in(cx, h, "sim-menu-open-in-simulator").is_none(), "it has no window to open");
 }
 
 #[gpui::test]

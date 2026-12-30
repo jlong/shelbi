@@ -97,24 +97,26 @@ pub fn gather() -> SimSetupFacts {
         companion,
         companion_is_shelbis,
         memory: memory(),
-        android: android_emulator(&|key| std::env::var_os(key).map(PathBuf::from)),
         companion_install_dir: companion_home(&COMPANION).ok(),
         ..SimSetupFacts::default()
     };
     match simulators::inventory() {
         Ok(inventory) => {
-            facts.ios = inventory.support.iter().find(|s| s.platform == SimPlatform::Ios).cloned();
-            facts.ios_systems = systems(&inventory);
+            let support = |platform| inventory.support.iter().find(|s| s.platform == platform).cloned();
+            facts.ios = support(SimPlatform::Ios);
+            facts.ios_systems = systems(&inventory, SimPlatform::Ios);
+            facts.android = support(SimPlatform::Android);
+            facts.android_systems = systems(&inventory, SimPlatform::Android);
         }
         Err(e) => facts.problem = Some(e.to_string()),
     }
     facts
 }
 
-/// The iOS versions there are devices or models of, newest first.
-fn systems(inventory: &shelbi_state::simulators::SimInventory) -> Vec<String> {
-    let devices = inventory.devices.iter().filter(|d| d.platform == SimPlatform::Ios).map(|d| &d.device.os);
-    let models = inventory.models.iter().filter(|m| m.platform == SimPlatform::Ios).map(|m| &m.os);
+/// The versions of `platform` there are devices or models of, newest first.
+fn systems(inventory: &shelbi_state::simulators::SimInventory, platform: SimPlatform) -> Vec<String> {
+    let devices = inventory.devices.iter().filter(|d| d.platform == platform).map(|d| &d.device.os);
+    let models = inventory.models.iter().filter(|m| m.platform == platform).map(|m| &m.os);
     let mut systems: Vec<String> = Vec::new();
     for os in devices.chain(models) {
         if !os.is_empty() && !systems.contains(os) {
@@ -136,16 +138,6 @@ pub fn memory() -> Option<u64> {
     let line = meminfo.lines().find(|l| l.starts_with("MemTotal:"))?;
     let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
     Some(kb * 1024)
-}
-
-/// The Android emulator, where Android Studio and the SDK put it.
-fn android_emulator(env: &dyn Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
-    let name = format!("emulator{}", std::env::consts::EXE_SUFFIX);
-    let mut sdks: Vec<PathBuf> = ["ANDROID_HOME", "ANDROID_SDK_ROOT"].iter().filter_map(|key| env(key)).collect();
-    if let Some(home) = env("HOME") {
-        sdks.push(if cfg!(target_os = "macos") { home.join("Library/Android/sdk") } else { home.join("Android/Sdk") });
-    }
-    sdks.into_iter().map(|sdk| sdk.join("emulator").join(&name)).find(|p| p.is_file())
 }
 
 // ---------------------------------------------------------------------------
@@ -337,28 +329,16 @@ mod tests {
     }
 
     #[test]
-    fn android_is_found_where_the_sdk_puts_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let sdk = dir.path().join("sdk");
-        let emulator = sdk.join("emulator").join(format!("emulator{}", std::env::consts::EXE_SUFFIX));
-        let env = |sdk: Option<PathBuf>| move |key: &str| (key == "ANDROID_HOME").then(|| sdk.clone()).flatten();
-        assert_eq!(android_emulator(&env(Some(sdk.clone()))), None);
-        std::fs::create_dir_all(emulator.parent().unwrap()).unwrap();
-        std::fs::write(&emulator, "").unwrap();
-        assert_eq!(android_emulator(&env(Some(sdk))), Some(emulator));
-        assert_eq!(android_emulator(&env(None)), None);
-    }
-
-    #[test]
-    fn the_systems_are_listed_once_newest_first() {
+    fn a_platforms_systems_are_listed_once_newest_first() {
         use shelbi_state::simulators::{ListedDevice, SimDevice, SimInventory, SimModel};
         let device = |os: &str| ListedDevice {
-            platform: SimPlatform::Ios,
+            platform: SimPlatform::of(os),
             device: SimDevice { os: os.into(), ..Default::default() },
             in_use: false,
+            copy_only: false,
         };
         let model = |os: &str| SimModel {
-            platform: SimPlatform::Ios,
+            platform: SimPlatform::of(os),
             name: "iPhone 17".into(),
             model: String::new(),
             runtime: String::new(),
@@ -366,10 +346,11 @@ mod tests {
         };
         let inventory = SimInventory {
             devices: vec![device("iOS 26.3"), device("iOS 27.2"), device("iOS 26.3")],
-            models: vec![model("iOS 27.2"), model("iOS 26.10")],
+            models: vec![model("iOS 27.2"), model("Android 9"), model("iOS 26.10"), model("Android 17")],
             support: vec![],
         };
-        assert_eq!(systems(&inventory), ["iOS 27.2", "iOS 26.10", "iOS 26.3"]);
+        assert_eq!(systems(&inventory, SimPlatform::Ios), ["iOS 27.2", "iOS 26.10", "iOS 26.3"]);
+        assert_eq!(systems(&inventory, SimPlatform::Android), ["Android 17", "Android 9"]);
     }
 
     #[test]

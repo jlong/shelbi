@@ -1,6 +1,6 @@
 # shelbi-sim
 
-`shelbi-sim` runs one simulator. Shelbi launches one for each simulator it
+`shelbi-sim` runs one simulator: an iOS one, or an Android emulator. Shelbi launches one for each simulator it
 starts, and it outlives the app and the hub, as a session does. It starts the
 device, owns the only connection to it, and shares its screen and its touch
 with any number of clients over a local socket.
@@ -16,7 +16,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-No `protoc` is needed: `build.rs` compiles `proto/idb.proto` itself.
+No `protoc` is needed: `build.rs` compiles the files in `proto/` itself.
 
 ## Who does what
 
@@ -70,8 +70,8 @@ gesture and closed after it: closing is when the device says whether it took it.
 While a finger is down, everyone else waits.
 
 Light and dark appearance and the text size are settings, not gestures: the
-host sets them with `simctl ui`, in the same queue, and they work where touch
-doesn't.
+host sets them with `simctl ui` or `adb`, in the same queue, and they work where
+touch doesn't.
 
 ## iOS
 
@@ -87,14 +87,59 @@ folder beside it.
 
 `proto/idb.proto` is cut from idb's own (MIT, see `proto/LICENSE`).
 
+## Android
+
+On a Mac with Apple Silicon. Linux needs its own measurements first. The numbers
+behind these rules are in the project's docs, `Research/simulator-panes-spike.md`.
+
+| File in `src/backend/android/` | What |
+| --- | --- |
+| `sdk.rs` | Finds the Android SDK and says what is missing. Never installs anything or accepts a license |
+| `avd.rs` | Makes and deletes devices, by writing their two files |
+| `run.rs` | Starts and ends the emulator, and knows a run again |
+| `emulator.rs`, `video.rs`, `encode.rs` | Its gRPC interface: touch, keys, the screen in shared memory, and VideoToolbox's H.264 |
+| `adb.rs`, `apk.rs` | Apps, settings and the log |
+
+- **Everything of Shelbi's is in `~/.shelbi/simulators/android/`**: the devices,
+  the tools' own settings and temporary files, and which emulator runs what. The
+  user's devices are read to list them and never opened: a start always makes a
+  copy. Only a device in that folder can be started, ended or deleted.
+- **The emulator always gets** `-gpu host` (a moving screen costs six cores
+  without it), `-grpc-use-token` (without it anyone on the network controls the
+  device) and `-idle-grpc-timeout`, with a small call every 5 seconds. A host that
+  dies takes its emulator with it a minute later.
+- **`adb` is a server of our own**, on a port of its own. The one on 5037 is
+  Android Studio's, and is never asked or stopped.
+- **Pictures**: the newest is encoded and any older one is dropped, never queued.
+  An encoder is kept ready, so the first picture is quick.
+- **Turned**, the emulator's touch stays on the upright screen, so the host
+  converts each position. It offers 0, 90 and 270 degrees.
+- **Typing** goes letter by letter with a pause: the device drops keys that come
+  faster. Text its keyboard hasn't got, and long text, is put on its clipboard
+  and pasted.
+- Google calls the `emulator` command deprecated in favor of `android emulator`,
+  which can't be given the options above. Shelbi runs the SDK's `emulator`, and
+  looks for `android` only to say how to install what is missing.
+
+`proto/emulator_controller.proto` is the one the emulator comes with (Apache 2.0,
+see `proto/LICENSE-APACHE`).
+
 ## Tests
 
 `tests/` runs the hub's side against real hosts over pretend devices
 (`shelbi-sim-fake`, `src/backend/fake.rs`), on Linux as well as on a Mac.
+`tests/android.rs` runs the real Android code over a pretend SDK, whose emulator
+is the test program itself. It needs a Mac with Apple Silicon.
 
 `tests/real.rs` runs all of it on a real simulator. It makes a device of its own
 and touches no other:
 
 ```sh
 SHELBI_IDB_COMPANION=/path/to/idb_companion cargo test --test real -- --ignored --nocapture
+```
+
+`tests/real_android.rs` does the same on a real Android emulator:
+
+```sh
+cargo test --test real_android -- --ignored --nocapture
 ```

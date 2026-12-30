@@ -36,7 +36,15 @@ pub const PROGRAM_ENV: &str = "SHELBI_SIM";
 
 /// What a host's environment takes from whoever launches it, on top of the
 /// login shell's: the tools to use, and (in tests) the pretend ones.
-const PASSED_ON: [&str; 3] = ["SHELBI_IDB_COMPANION", "DEVELOPER_DIR", "SHELBI_SIM_FAKE_DIR"];
+const PASSED_ON: [&str; 7] = [
+    "SHELBI_IDB_COMPANION",
+    "DEVELOPER_DIR",
+    "ANDROID_HOME",
+    "ANDROID_SDK_ROOT",
+    "ANDROID_USER_HOME",
+    "ANDROID_AVD_HOME",
+    "SHELBI_SIM_FAKE_DIR",
+];
 
 /// How long a launched host may take to hold its lock before it counts as gone.
 const LAUNCH_GRACE: Duration = Duration::from_secs(20);
@@ -207,8 +215,9 @@ enum Choice {
 
 /// The device for `asked`. One of that name that nobody uses is used, on the
 /// newest system that has one. If they are all in use, a new one like the newest
-/// is made. A model nobody has a device of (or only under a name of their own,
-/// which makes it theirs) is made too.
+/// is made, as it is of a device that is only ever copied
+/// ([`ListedDevice::copy_only`]). A model nobody has a device of (or only under a
+/// name of their own, which makes it theirs) is made too.
 fn choose(asked: &str, inventory: &SimInventory, store: &SimulatorStore) -> Result<Choice> {
     let asked = asked.trim();
     let matches = |name: &str, os: &str| {
@@ -222,7 +231,7 @@ fn choose(asked: &str, inventory: &SimInventory, store: &SimulatorStore) -> Resu
         .filter(|d| !is_made_name(&d.device.name))
         .collect();
     named.sort_by_key(|d| std::cmp::Reverse(version(&d.device.os)));
-    let free = |d: &ListedDevice| !d.in_use && !store.claims(&d.device.udid);
+    let free = |d: &ListedDevice| !d.copy_only && !d.in_use && !store.claims(&d.device.udid);
     if let Some(newest) = named.first().copied() {
         let same_system = |d: &&&ListedDevice| d.device.os == newest.device.os;
         let choice = match named.iter().filter(same_system).find(|d| free(d)) {
@@ -417,7 +426,7 @@ pub fn local_machine(project: &Project) -> String {
 // ---------------------------------------------------------------------------
 // Apps and logs
 
-/// Install the app at `app` (a `.app` folder) on simulator `id`. Returns the
+/// Install the app at `app` (iOS: a `.app` folder, Android: an `.apk` file) on simulator `id`. Returns the
 /// app's id when it says it.
 pub fn install(id: &str, app: &std::path::Path) -> Result<Option<String>> {
     let answer = tool(&["install", id, &app.to_string_lossy()])?;

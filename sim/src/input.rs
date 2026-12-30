@@ -68,15 +68,41 @@ impl Input {
     }
 }
 
-/// A finger that is down.
+/// A finger that is down, or two that move together.
 struct Finger {
     client: u64,
     stream: Box<dyn InputStream>,
     /// The screen it came down on. One drag is measured on one screen.
     screen: SimScreen,
     /// Where it is, as sent to the device.
-    at: (f64, f64),
+    at: At,
     moved: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum At {
+    One((f64, f64)),
+    Two([(f64, f64); 2]),
+}
+
+impl At {
+    fn event(self, phase: TouchPhase) -> Event {
+        match self {
+            At::One((x, y)) => Event::Touch { phase, x, y },
+            At::Two(at) => Event::TwoTouch { phase, at },
+        }
+    }
+
+    fn map(self, f: impl Fn((f64, f64)) -> (f64, f64)) -> At {
+        match self {
+            At::One(at) => At::One(f(at)),
+            At::Two(at) => At::Two(at.map(f)),
+        }
+    }
+
+    fn same_hand(self, other: At) -> bool {
+        matches!((self, other), (At::One(_), At::One(_)) | (At::Two(_), At::Two(_)))
+    }
 }
 
 struct Queue {
@@ -142,8 +168,8 @@ impl Queue {
 
     /// Lift the finger where it is.
     async fn lift(&mut self) {
-        let Some(Finger { mut stream, at: (x, y), .. }) = self.finger.take() else { return };
-        let up = stream.send(Event::Touch { phase: TouchPhase::Up, x, y }).await;
+        let Some(Finger { mut stream, at, .. }) = self.finger.take() else { return };
+        let up = stream.send(at.event(TouchPhase::Up)).await;
         if let Err(e) = up.and(stream.finish().await) {
             crate::log!("a finger wasn't lifted cleanly: {e:#}");
         }
@@ -182,19 +208,21 @@ impl Queue {
             bail!(view.why.unwrap_or_else(|| "this simulator takes no touches".into()));
         }
         let screen = match (&self.finger, &input) {
-            (Some(finger), SimInput::Touch { phase: TouchPhase::Move | TouchPhase::Up, .. }) => finger.screen,
+            (
+                Some(finger),
+                SimInput::Touch { phase: TouchPhase::Move | TouchPhase::Up, .. }
+                | SimInput::TwoTouch { phase: TouchPhase::Move | TouchPhase::Up, .. },
+            ) => finger.screen,
             _ => self.screen.read(&*link).await.ok_or_else(|| anyhow!("the simulator isn't ready yet"))?,
         };
         check(&screen, &input)?;
-        if self.finger.is_some() && !matches!(input, SimInput::Touch { .. }) {
+        if self.finger.is_some() && !matches!(input, SimInput::Touch { .. } | SimInput::TwoTouch { .. }) {
             bail!("a finger is down. Lift it first");
         }
         let send = |event| turn::event_back(&screen, event);
         match input {
-            SimInput::Touch { phase, x, y } => {
-                let (x, y) = if phase == TouchPhase::Down { (x, y) } else { on_screen(&screen, (x, y)) };
-                self.touch(client, &*link, screen, phase, turn::back(&screen, (x, y))).await
-            }
+            SimInput::Touch { phase, x, y } => self.touch(client, &*link, screen, phase, At::One((x, y))).await,
+            SimInput::TwoTouch { phase, at } => self.touch(client, &*link, screen, phase, At::Two(at)).await,
             SimInput::Tap { x, y } => {
                 let touch = |phase| send(Event::Touch { phase, x, y });
                 held(&*link, vec![touch(TouchPhase::Down)], vec![touch(TouchPhase::Up)]).await
@@ -224,8 +252,9 @@ impl Queue {
         link: &dyn Link,
         screen: SimScreen,
         phase: TouchPhase,
-        at: (f64, f64),
+        at: At,
     ) -> Result<()> {
+        let at = at.map(|at| turn::back(&screen, on_screen(&screen, at)));
         if phase == TouchPhase::Down {
             // The up of an earlier one was lost.
             self.lift().await;
@@ -233,8 +262,11 @@ impl Queue {
             self.finger = Some(Finger { client, stream, screen, at, moved: Instant::now() });
         }
         let finger = self.finger.as_mut().ok_or_else(|| anyhow!("no finger is down"))?;
+        if !finger.at.same_hand(at) {
+            bail!("another finger is down. Lift it first");
+        }
         (finger.at, finger.moved) = (at, Instant::now());
-        let sent = finger.stream.send(Event::Touch { phase, x: at.0, y: at.1 }).await;
+        let sent = finger.stream.send(at.event(phase)).await;
         if sent.is_err() || phase == TouchPhase::Up {
             let finger = self.finger.take().expect("just used");
             return sent.and(finger.stream.finish().await);
@@ -306,6 +338,9 @@ fn check(screen: &SimScreen, input: &SimInput) -> Result<()> {
     match input {
         // A drag may leave the screen, as a finger does.
         SimInput::Touch { phase: TouchPhase::Move | TouchPhase::Up, x, y } if x.is_finite() && y.is_finite() => Ok(()),
+        SimInput::TwoTouch { phase: TouchPhase::Move | TouchPhase::Up, at }
+            if at.iter().all(|(x, y)| x.is_finite() && y.is_finite()) => Ok(()),
+        SimInput::TwoTouch { at, .. } => on(at[0]).and(on(at[1])),
         SimInput::Touch { x, y, .. } | SimInput::Tap { x, y } => on((*x, *y)),
         SimInput::Swipe { from, to, millis } => on(*from).and(on(*to)).and(lasts(*millis)),
         SimInput::Pinch { x, y, scale, millis } => {

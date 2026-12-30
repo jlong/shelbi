@@ -539,7 +539,7 @@ mod tests {
     #[test]
     fn another_machines_menu_offers_only_what_its_relay_opens() {
         let held = sim("s3", "web", "A");
-        let device = ListedDevice { platform: SimPlatform::Ios, device: held.device.clone(), in_use: true };
+        let device = ListedDevice { platform: SimPlatform::Ios, device: held.device.clone(), in_use: true, copy_only: false };
         let inventory = SimInventory { devices: vec![device], ..Default::default() };
         let answer = SimReply::Menu { simulators: vec![held, sim("s4", "demo", "B")], inventory: Some(inventory), why: None };
         let facts = menu_of("demo", Some("mac2"), Ok(answer));

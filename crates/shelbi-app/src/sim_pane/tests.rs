@@ -15,6 +15,14 @@ fn running(width: f64, height: f64) -> SimPaneModel {
     m
 }
 
+/// The same, of an Android device.
+fn droid(width: f64, height: f64) -> SimPaneModel {
+    let mut m = running(width, height);
+    let status = SimStatus { os: "Android 17".into(), ..m.status().unwrap().clone() };
+    m.hear(LinkEvent::Status(status), Instant::now());
+    m
+}
+
 fn input(message: Option<ClientMessage>) -> SimInput {
     match message {
         Some(ClientMessage::Input { input, .. }) => input,
@@ -47,6 +55,15 @@ fn the_picture_fits_the_pane_in_its_own_proportions() {
     assert_eq!(needed_scale(2000.0, 2.0, &screen), 1.0);
 }
 
+/// An iPhone's corners would cut off the clock of an Android phone, whose
+/// screen is square.
+#[test]
+fn an_android_screens_corners_are_slight() {
+    let phone = SimScreen { width: 411.0, height: 914.0, scale: 2.625, turn: 0 };
+    assert_eq!(corner_radius(SimPlatform::Ios, 400.0, &phone).round(), 44.0);
+    assert_eq!(corner_radius(SimPlatform::Android, 400.0, &phone).round(), 12.0);
+}
+
 #[test]
 fn a_click_is_a_tap_and_a_drag_follows_the_finger() {
     let mut m = running(400.0, 800.0);
@@ -60,7 +77,7 @@ fn a_click_is_a_tap_and_a_drag_follows_the_finger() {
 }
 
 #[test]
-fn option_drag_sends_one_finished_pinch_about_the_middle() {
+fn option_drag_sends_ios_one_finished_pinch_about_the_middle() {
     let mut m = running(400.0, 800.0);
     // The middle is (200, 400) on the device, (110, 220) on the picture.
     assert_eq!(m.press(PICTURE, (160.0, 220.0), true), None, "nothing until it is done");
@@ -69,6 +86,20 @@ fn option_drag_sends_one_finished_pinch_about_the_middle() {
     let SimInput::Pinch { x, y, scale, .. } = input(m.release(PICTURE, (210.0, 220.0))) else { panic!() };
     assert_eq!((x, y, scale), (200.0, 400.0, 2.0));
     assert_eq!(m.pinch_fingers(), None);
+}
+
+#[test]
+fn option_drag_moves_two_fingers_on_android_as_the_mouse_moves() {
+    let mut m = droid(400.0, 800.0);
+    let two = |phase, x: f64| SimInput::TwoTouch { phase, at: [(x, 400.0), (400.0 - x, 400.0)] };
+    assert_eq!(input(m.press(PICTURE, (160.0, 220.0), true)), two(TouchPhase::Down, 300.0));
+    assert_eq!(input(m.drag(PICTURE, (185.0, 220.0))), two(TouchPhase::Move, 350.0));
+    assert_eq!(input(m.release(PICTURE, (210.0, 220.0))), two(TouchPhase::Up, 400.0));
+    assert_eq!((m.pinch_fingers(), m.release(PICTURE, (210.0, 220.0))), (None, None));
+    // Let go where the pane couldn't hear it: lifted where they were.
+    m.press(PICTURE, (160.0, 220.0), true);
+    assert_eq!(input(m.cancel()), two(TouchPhase::Up, 300.0));
+    assert_eq!(m.cancel(), None);
 }
 
 #[test]
@@ -131,9 +162,16 @@ fn rotate_turns_from_how_it_was_last_held() {
     assert_eq!(input(Some(sent.clone())), SimInput::Rotate { to: SimOrientation::LandscapeLeft });
     m.hear(LinkEvent::Done { seq: seq(&sent), skipped: String::new() }, now);
     assert_eq!(input(m.rotate(false)), SimInput::Rotate { to: SimOrientation::PortraitUpsideDown });
+    // Android isn't held upside down: it goes on round.
+    let mut m = droid(400.0, 800.0);
+    for to in [SimOrientation::LandscapeLeft, SimOrientation::LandscapeRight, SimOrientation::Portrait] {
+        let sent = m.rotate(false).unwrap();
+        assert_eq!(input(Some(sent.clone())), SimInput::Rotate { to });
+        m.hear(LinkEvent::Done { seq: seq(&sent), skipped: String::new() }, now);
+    }
     // Sideways from the start: taken as the left.
     assert_eq!(input(running(800.0, 400.0).rotate(true)), SimInput::Rotate { to: SimOrientation::Portrait });
-    assert_eq!(input(running(1.0, 2.0).home()), SimInput::Button { button: SimButton::Home });
+    assert_eq!(input(running(1.0, 2.0).button(SimButton::Home)), SimInput::Button { button: SimButton::Home });
 }
 
 #[test]
@@ -158,7 +196,7 @@ fn a_device_without_touch_takes_none_and_says_why() {
     m.hear(LinkEvent::Status(status), Instant::now());
     assert_eq!(m.why_limited(), Some("Needs idb_companion."));
     assert_eq!(m.press(Area::new(0.0, 0.0, 100.0, 200.0), (5.0, 5.0), false), None);
-    assert_eq!(m.home(), None);
+    assert_eq!(m.button(SimButton::Home), None);
     assert!(m.appearance(true).is_some(), "settings need no touch");
 }
 

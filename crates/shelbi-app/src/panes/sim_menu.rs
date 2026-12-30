@@ -13,7 +13,7 @@
 //! `shelbi-sim devices` lists (`shelbi_orchestrator::simulators`), each time a
 //! split asks for its menu: simulators come and go between two splits.
 
-use shelbi_state::simulators::{is_made_name, SimInventory, SimState, Simulator, SupportLevel};
+use shelbi_state::simulators::{is_made_name, SimInventory, SimPlatform, SimState, Simulator, SupportLevel};
 
 use super::SimPane;
 use crate::overlay::palette_menu::{Menu, MenuAction, MenuRow};
@@ -94,6 +94,9 @@ pub struct DeviceRow {
     pub in_use: bool,
     /// No device of it yet: a start makes one.
     pub new: bool,
+    /// Its owner's, which Shelbi never starts itself (Android's): a start
+    /// makes a copy whether or not it is on.
+    pub copied: bool,
 }
 
 impl SimMenuFacts {
@@ -139,7 +142,13 @@ impl SimMenuFacts {
             if is_made_name(&d.device.name) || held(&d.device.udid) {
                 continue;
             }
-            let row = DeviceRow { name: d.device.name.clone(), os: d.device.os.clone(), in_use: d.in_use, new: false };
+            let row = DeviceRow {
+                name: d.device.name.clone(),
+                os: d.device.os.clone(),
+                in_use: d.in_use,
+                new: false,
+                copied: d.copy_only,
+            };
             match devices.iter_mut().find(|r| r.name == row.name && r.os == row.os) {
                 // Two of one name: a start takes whichever is free.
                 Some(seen) => seen.in_use &= row.in_use,
@@ -148,16 +157,18 @@ impl SimMenuFacts {
         }
         for m in &inventory.models {
             if !devices.iter().any(|r| r.name == m.name && r.os == m.os) {
-                devices.push(DeviceRow { name: m.name.clone(), os: m.os.clone(), in_use: false, new: true });
+                devices.push(DeviceRow { name: m.name.clone(), os: m.os.clone(), in_use: false, new: true, copied: false });
             }
         }
 
         let support = inventory.support.iter();
         let usable = |level: SupportLevel| level != SupportLevel::None;
-        let note = support
-            .clone()
-            .find(|s| s.level == SupportLevel::Screenshots)
-            .map(|_| "screenshots only".to_string());
+        let limited = support.clone().find(|s| s.level == SupportLevel::Screenshots);
+        let live = support.clone().any(|s| s.level == SupportLevel::Live);
+        let note = limited.map(|s| match live {
+            true => format!("{} shows screenshots only", s.platform.label()),
+            false => "screenshots only".to_string(),
+        });
         let mut unavailable = None;
         if rows.is_empty() && devices.is_empty() {
             let why: Vec<&str> = support.clone().filter(|s| !usable(s.level)).filter_map(|s| s.why.as_deref()).collect();
@@ -196,10 +207,11 @@ impl SimMenuFacts {
                 .with_detail(format!("{} · {} · {state} · {}", r.os, r.id, r.owner))
         };
         let start = |d: &DeviceRow| {
-            let detail = match (d.new, d.in_use) {
-                (true, _) => format!("{} · makes a new one", d.os),
-                (false, true) => format!("{} · in use, starts a copy", d.os),
-                (false, false) => d.os.clone(),
+            let detail = match d {
+                DeviceRow { new: true, .. } => format!("{} · makes a new one", d.os),
+                DeviceRow { in_use: true, .. } => format!("{} · in use, starts a copy", d.os),
+                DeviceRow { copied: true, .. } => format!("{} · starts a copy", d.os),
+                _ => d.os.clone(),
             };
             let choice = SimChoice::Start {
                 start: format!("{} ({})", d.name, d.os),
@@ -226,11 +238,16 @@ pub const LIST_TITLE: &str = "Simulators";
 pub const OPEN_IN_PANE: &str = "Open in Pane";
 pub const STOP: &str = "Stop";
 
-/// A simulator pane's Text Size…: every size iOS has, smallest first.
-pub fn text_size_menu(id: &str, device: &str) -> Menu {
-    let rows = shelbi_proto::sim::SimTextSize::ALL
+/// A simulator pane's Text Size…: every size its platform has, smallest first.
+pub fn text_size_menu(id: &str, device: &str, platform: SimPlatform) -> Menu {
+    use shelbi_proto::sim::SimTextSize;
+    let (sizes, label): (&[SimTextSize], fn(SimTextSize) -> &'static str) = match platform {
+        SimPlatform::Ios => (&SimTextSize::ALL, SimTextSize::label),
+        SimPlatform::Android => (&SimTextSize::ANDROID, SimTextSize::android_label),
+    };
+    let rows = sizes
         .iter()
-        .map(|size| MenuRow::action(size.label(), MenuAction::SimTextSize { id: id.to_string(), size: *size }))
+        .map(|size| MenuRow::action(label(*size), MenuAction::SimTextSize { id: id.to_string(), size: *size }))
         .collect();
     Menu { title: crate::sim_pane::TEXT_SIZE.to_string(), context: Some(device.to_string()), rows, on_cancel: None }
 }
@@ -299,7 +316,7 @@ mod tests {
 
     fn device(name: &str, os: &str, udid: &str, in_use: bool) -> ListedDevice {
         let device = SimDevice { udid: udid.into(), name: name.into(), model: name.into(), runtime: os.into(), os: os.into() };
-        ListedDevice { platform: SimPlatform::Ios, device, in_use }
+        ListedDevice { platform: SimPlatform::Ios, device, in_use, copy_only: false }
     }
 
     fn sim(id: &str, udid: &str, state: SimState) -> Simulator {
@@ -324,7 +341,7 @@ mod tests {
     }
 
     fn live() -> SimSupport {
-        SimSupport { platform: SimPlatform::Ios, level: SupportLevel::Live, why: None, tools: None, wants_companion: false }
+        SimSupport { platform: SimPlatform::Ios, level: SupportLevel::Live, why: None, tools: None, wants_companion: false, wants_tools: false }
     }
 
     fn labels(row: &MenuRow) -> Vec<(String, Option<String>)> {
@@ -476,12 +493,45 @@ mod tests {
 
     #[test]
     fn text_size_lists_every_size_for_its_simulator() {
-        let menu = text_size_menu("s2", "iPhone 17");
+        let menu = text_size_menu("s2", "iPhone 17", SimPlatform::Ios);
         assert_eq!(menu.rows.len(), shelbi_proto::sim::SimTextSize::ALL.len());
         assert_eq!(
             menu.rows[0].target,
             MenuTarget::Action(MenuAction::SimTextSize { id: "s2".into(), size: shelbi_proto::sim::SimTextSize::ALL[0] })
         );
+        // Android's own, each once.
+        let menu = text_size_menu("s3", "Medium Phone", SimPlatform::Android);
+        let labels: Vec<&str> = menu.rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, ["85%", "100% (Default)", "115%", "130%", "150%", "180%", "200%"]);
+    }
+
+    #[test]
+    fn android_devices_are_offered_beside_ios_as_copies() {
+        let android = |level, why: Option<&str>| SimSupport {
+            platform: SimPlatform::Android,
+            level,
+            why: why.map(Into::into),
+            ..live()
+        };
+        let theirs = |in_use| ListedDevice { copy_only: true, ..device("My Phone", "Android 17", "/avd/My.avd", in_use) };
+        let mut inventory = SimInventory {
+            devices: vec![device("iPhone 17", "iOS 26.3", "A", false), theirs(false)],
+            models: vec![],
+            support: vec![live(), android(SupportLevel::Live, None)],
+        };
+        let details = |inventory: &SimInventory| labels(&SimMenuFacts::new(&[], Ok(inventory)).row());
+        let row = |name: &str, detail: &str| (name.to_string(), Some(detail.to_string()));
+        assert_eq!(details(&inventory), [row("iPhone 17", "iOS 26.3"), row("My Phone", "Android 17 · starts a copy")]);
+        inventory.devices[1] = theirs(true);
+        assert_eq!(details(&inventory)[1], row("My Phone", "Android 17 · in use, starts a copy"));
+
+        // One platform's limits aren't the other's.
+        inventory.support[0].level = SupportLevel::Screenshots;
+        let note = SimMenuFacts::new(&[], Ok(&inventory)).row().detail;
+        assert_eq!(note.as_deref(), Some("iOS shows screenshots only"));
+        inventory.support = vec![live(), android(SupportLevel::None, Some("The Android tools aren't installed."))];
+        let row = SimMenuFacts::new(&[], Ok(&inventory)).row();
+        assert_eq!((row.disabled, row.detail), (None, None));
     }
 
     #[test]
@@ -492,6 +542,7 @@ mod tests {
             why: Some("Xcode isn't installed.".into()),
             tools: None,
             wants_companion: false,
+            wants_tools: false,
         };
         let inventory = SimInventory { support: vec![none], ..Default::default() };
         let row = SimMenuFacts::new(&[], Ok(&inventory)).row();

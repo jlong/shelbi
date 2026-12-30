@@ -40,7 +40,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 
-# The client of `idb_companion`, over its local socket.
+# The clients of `idb_companion` and of the Android emulator.
 hyper-util = { version = "0.1", features = ["tokio"] }
 prost = "0.14"
 tokio-stream = "0.1"
@@ -49,7 +49,7 @@ tonic-prost = "0.14"
 tower = { version = "0.5", features = ["util"] }
 
 [build-dependencies]
-# Compiles `proto/idb.proto` without needing `protoc` installed.
+# Compiles `proto/`  without needing `protoc` installed.
 protox = "0.9"
 tonic-prost-build = "0.14"
 
@@ -58,5 +58,5 @@ tonic-prost-build = "0.14"
 shelbi-orchestrator = { path = "../crates/shelbi-orchestrator" }
 tempfile = "3"
 tokio-stream = { version = "0.1", features = ["net"] }
-# A pretend `idb_companion`.
+# A pretend `idb_companion`, and a pretend Android emulator.
 tonic = { version = "0.14", default-features = false, features = ["server", "router"] }

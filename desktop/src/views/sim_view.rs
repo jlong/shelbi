@@ -40,7 +40,7 @@ use shelbi_app::sim_pane::link::{LinkEvent, SimLink};
 use shelbi_app::sim_pane::{
     self as model, fit, route_key, Area, Heard, KeyRoute, Mods, Phase, ScrollPhase, SimPaneModel, CLIENT,
 };
-use shelbi_proto::sim::{ClientMessage, Codec, SimStatus, SimTextSize};
+use shelbi_proto::sim::{ClientMessage, Codec, SimButton, SimStatus, SimTextSize};
 
 use crate::platform::sim_video::{Decoder, Frame};
 use crate::sims::{AttachFailed, Found, Simulators};
@@ -481,8 +481,8 @@ impl SimView {
 
     // ----- the header's ---------------------------------------------------
 
-    pub fn home(&mut self, cx: &mut Context<Self>) {
-        let m = self.model.home();
+    pub fn press_button(&mut self, button: SimButton, cx: &mut Context<Self>) {
+        let m = self.model.button(button);
         self.send_some(m, cx);
     }
 
@@ -739,6 +739,7 @@ impl Render for SimView {
         }
         let size = self.shown_size();
         let screen = self.model.screen();
+        let platform = self.pane.platform();
         let frame = self.frame.as_ref().map(|(f, _)| f.clone());
         let still = self.still.as_ref().map(|(i, _)| i.clone());
         let drawn = self.drawn.clone();
@@ -770,7 +771,7 @@ impl Render for SimView {
                     gpui::point(px(at.x as f32), px(at.y as f32)),
                     gpui::size(px(at.w as f32), px(at.h as f32)),
                 );
-                let radius = screen.map_or(0.0, |s| model::corner_radius(at.w, &s));
+                let radius = screen.map_or(0.0, |s| model::corner_radius(platform, at.w, &s));
                 if let Some(frame) = &frame {
                     frame.paint(rect, px(radius as f32), window);
                 }
@@ -1003,6 +1004,7 @@ mod tests {
     fn only_xcode_27_and_later_gets_the_p3_step() {
         assert!(!p3(&status(None)));
         assert!(!p3(&status(Some("Xcode 26.2"))));
+        assert!(!p3(&status(Some("Android emulator 37.3.10"))));
         assert!(p3(&status(Some("Xcode 27.2"))));
         assert!(p3(&status(Some("Xcode 28.0"))));
     }
