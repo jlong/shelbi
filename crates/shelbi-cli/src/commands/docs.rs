@@ -51,6 +51,7 @@ EDITING
   write       Replace a document's text, or one section's
   append      Add to the end of a document or section
   prepend     Add to the start of a document (after its title) or section
+  attach      Add an image to the end of a document or section
 
 FILE MANAGEMENT
   mv          Move or rename a document or folder
@@ -86,6 +87,7 @@ EXAMPLES
   shelbi docs read Plans/docs.md --section \"## Design\"
   shelbi docs new Plans/ --title \"Auth plan\" --content \"## Goals\"
   cat notes.md | shelbi docs write Plans/auth.md   Replace the text (title kept)
+  shelbi docs attach Plans/auth.md flow.png --alt \"The sign-in flow\"
   shelbi docs search \"PIX-\\d+\" --regex
   shelbi docs tasks Plans/ --pending               Open tasks across a folder
   shelbi docs sync now
@@ -284,9 +286,39 @@ EXAMPLES
         #[command(flatten)]
         content: ContentArg,
     },
+    /// Add an image to the end of a document or section.
+    #[command(after_help = "\
+FILE is a PNG, JPEG, GIF, WebP or SVG on this machine, at most 10 MB. It is
+copied, never moved, into the images folder beside the document
+(Plans/images/ for Plans/auth.md), and the document gets
+`![alt](images/<file>)` as a paragraph of its own. A name another image has
+there gets a number (flow-2.png). The command prints the image's path.
+
+The docs can be public: anyone who can read the project's repository can see
+an image in them, and it stays in their history after it's removed. Look at the
+picture first, and don't attach one that shows a password, a token, or anything
+private.
+
+EXAMPLES
+  shelbi docs attach Plans/auth.md flow.png
+  shelbi docs attach Plans/auth.md flow.png --alt \"The sign-in flow\"
+  shelbi docs attach Plans/auth.md flow.png --section \"## Design\"")]
+    Attach {
+        /// The document, relative to the docs' root.
+        path: String,
+        /// The image file, on this machine.
+        file: PathBuf,
+        /// What the image shows, for whoever can't see it (the file's name
+        /// when omitted).
+        #[arg(long, value_name = "TEXT")]
+        alt: Option<String>,
+        #[command(flatten)]
+        section: SectionArg,
+    },
     /// Move or rename a document or folder.
     #[command(after_help = "\
-A destination that is an existing folder receives the source inside it. To give
+A document moved to another folder takes the images it shows from the images
+folder beside it, and links to images keep working. A destination that is an existing folder receives the source inside it. To give
 a document a new title and file name at once, use `shelbi docs write --title`.
 
 EXAMPLES
@@ -297,6 +329,8 @@ EXAMPLES
     Mv { source: String, destination: String },
     /// Copy a document or folder.
     #[command(after_help = "\
+A copy in another folder gets copies of the document's images.
+
 EXAMPLES
   shelbi docs cp Plans/template.md Plans/new.md
   shelbi docs cp Plans Archive/plans-2026")]
@@ -305,7 +339,9 @@ EXAMPLES
     /// Remove a document or folder, or one section of a document.
     #[command(after_help = "\
 Removed files stay in the docs' history (`shelbi docs log`), except in docs
-with `source: state`, which have none. Nothing goes to the system Trash.
+with `source: state`, which have none. Nothing goes to the system Trash. A
+document's images (in the images folder beside it) go with it, except any that
+another document shows. Removing a section leaves its images' files.
 
 EXAMPLES
   shelbi docs rm Plans/old.md                          A document
@@ -855,6 +891,27 @@ pub fn execute(hub: &dyn Hub, input: &dyn Input, cmd: DocsCmd, json: bool) -> Ou
             };
             let at = landed(&path, hub.ask(req))?;
             Ok(at.report(json, |p| format!("Prepended to {p}"), json!({ "prepended": at.path })))
+        }
+        DocsCmd::Attach { path, file, alt, section } => {
+            let path = clean(&path)?;
+            let shelbi_app::docs_image::NewImage { name, alt, image } =
+                shelbi_app::docs_image::read(&file, alt.as_deref()).map_err(Failure::from_wire)?;
+            let req = DocsRequest::Attach {
+                path: path.clone(),
+                name,
+                image,
+                alt,
+                section: section.section,
+                by,
+            };
+            match hub.ask(req) {
+                DocsReply::Attached { path, image, markdown } => Ok(done(
+                    json,
+                    &format!("Attached {image} to {path}"),
+                    json!({ "attached": image, "path": path, "markdown": markdown }),
+                )),
+                other => Err(unexpected(other)),
+            }
         }
         DocsCmd::Mv { source, destination } => {
             let (from, to) = (clean(&source)?, clean(&destination)?);

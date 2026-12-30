@@ -148,6 +148,35 @@ pub fn append_to_section(content: &str, heading: &str, addition: &str) -> crate:
     sections::append_to_section(content, heading, addition.trim_matches('\n')).map(ensure_newline)
 }
 
+/// Add `block` at the end of the document, or of the section under `heading`,
+/// as a paragraph of its own: blank lines keep it apart from what is around
+/// it.
+pub fn append_block(content: &str, heading: Option<&str>, block: &str) -> crate::markdown::Result<String> {
+    let mut lines: Vec<&str> = content.lines().collect();
+    let (start, end) = match heading {
+        None => (0, lines.len()),
+        Some(h) => {
+            let section = find_section(content, h)?;
+            let start = section.start_line.min(lines.len());
+            (start, (section.end_line - 1).clamp(start, lines.len()))
+        }
+    };
+    let mut last = end;
+    while last > start && lines[last - 1].trim().is_empty() {
+        last -= 1;
+    }
+    let mut added: Vec<&str> = Vec::new();
+    if last > 0 {
+        added.push("");
+    }
+    added.extend(block.trim_matches('\n').lines());
+    if end < lines.len() {
+        added.push("");
+    }
+    lines.splice(last..end, added);
+    Ok(finish(&lines))
+}
+
 /// Remove the section under `heading` (its heading and body).
 pub fn remove_section(content: &str, heading: &str) -> crate::markdown::Result<String> {
     sections::remove_section(content, heading).map(ensure_newline)
@@ -264,6 +293,16 @@ pub fn section_counts(content: &str) -> Vec<SectionCounts> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_block_is_a_paragraph_of_its_own() {
+        let doc = "# T\n\n## A\n\n- one\n\n## B\nText.";
+        assert_eq!(append_block(doc, None, "![x](y)").unwrap(), "# T\n\n## A\n\n- one\n\n## B\nText.\n\n![x](y)\n");
+        assert_eq!(append_block(doc, Some("## A"), "![x](y)").unwrap(), "# T\n\n## A\n\n- one\n\n![x](y)\n\n## B\nText.\n");
+        assert_eq!(append_block("# T\n\n## A\n## B\n", Some("## A"), "![x](y)").unwrap(), "# T\n\n## A\n\n![x](y)\n\n## B\n");
+        assert_eq!(append_block("", None, "![x](y)").unwrap(), "![x](y)\n");
+        assert!(append_block(doc, Some("## C"), "![x](y)").is_err());
+    }
 
     #[test]
     fn a_write_without_an_h1_keeps_the_frontmatter_and_title() {

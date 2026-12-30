@@ -22,6 +22,8 @@
 //!   Only a write that comes through here does: a file edited outside Shelbi,
 //!   and one a pull brought in, keep the name they came with, since whoever
 //!   made the change has the file open under it.
+//! - **Images** ([`crate::images`]): a document's own images go where it goes,
+//!   and links to them keep pointing at them.
 //! - **Without git** ([`Layout::plain`]): writes, the watcher and names work
 //!   the same; nothing is committed, pulled or pushed, there is no history,
 //!   and the status stays [`SyncStatus::Synced`].
@@ -41,6 +43,8 @@ use crate::relink;
 use crate::sync::pr::{PullRequest, PullRequests};
 use crate::sync::renames::Move;
 use crate::sync::{Content, Engine, Layout, Pushed, Setup, SetupReport, SyncError};
+
+mod images;
 
 /// Who made a change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -300,6 +304,8 @@ struct Trashed {
     /// back too), then files.
     dirs: Vec<PathBuf>,
     files: Vec<(PathBuf, Vec<u8>)>,
+    /// The images a document showed, by docs-relative path.
+    images: Vec<(String, Vec<u8>)>,
 }
 
 struct Sched {
@@ -717,7 +723,7 @@ impl DocsService {
 
     /// Move or rename a document or folder. A destination that is an
     /// existing folder receives the source inside it. The name is the one
-    /// asked for, whatever the document's title.
+    /// asked for, whatever the document's title. Its images keep showing.
     pub fn rename(&self, from: &str, to: &str, source: ChangeSource) -> Result<(), OpError> {
         let src = self.resolve_path(from)?;
         let dst = self.destination(&src, to)?;
@@ -734,8 +740,10 @@ impl DocsService {
             if let Some(dir) = dst.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| OpError::Failed(e.to_string()))?;
             }
+            let shown = self.shared.shown_images(engine);
             std::fs::rename(&src, &dst).map_err(|e| OpError::Failed(format!("moving `{from}`: {e}")))?;
             let moved = Move::new(slashed(&self.shared.root, &src), slashed(&self.shared.root, &dst));
+            self.shared.images_after_move(&shown, &moved.from, &moved.to);
             engine.forget_moves_from(&moved.to);
             if dst.is_file() {
                 engine.note_rename(&moved.from, &moved.to);
@@ -748,11 +756,11 @@ impl DocsService {
         })
     }
 
-    /// Copy a document or folder.
+    /// Copy a document or folder. Its images show in the copy too.
     pub fn copy(&self, from: &str, to: &str, source: ChangeSource) -> Result<(), OpError> {
         let src = self.resolve_path(from)?;
         let dst = self.destination(&src, to)?;
-        self.shared.mutate_files(source, || {
+        self.shared.mutate(source, |engine| {
             if !src.exists() {
                 return Err(OpError::NotFound(from.to_string()));
             }
@@ -762,29 +770,27 @@ impl DocsService {
             if dst.starts_with(&src) {
                 return Err(OpError::Invalid(format!("can't copy `{from}` into itself")));
             }
-            copy_tree(&src, &dst).map_err(|e| OpError::Failed(format!("copying `{from}`: {e}")))
+            let shown = self.shared.shown_images(engine);
+            copy_tree(&src, &dst).map_err(|e| OpError::Failed(format!("copying `{from}`: {e}")))?;
+            let (from, to) = (slashed(&self.shared.root, &src), slashed(&self.shared.root, &dst));
+            self.shared.images_after_copy(&shown, &from, &to);
+            Ok(((), Vec::new()))
         })
     }
 
     /// Remove a document or folder. Nothing goes to the platform trash: the
     /// docs' history keeps every committed version (docs outside git keep
-    /// none).
+    /// none). A document's own images go with it, unless another document
+    /// shows them.
     pub fn remove(&self, path: &str, source: ChangeSource) -> Result<(), OpError> {
         let abs = self.resolve_path(path)?;
         if abs == self.shared.root {
             return Err(OpError::Invalid("can't remove the docs' root folder".into()));
         }
-        self.shared.mutate_files(source, || {
-            let result = if abs.is_dir() {
-                std::fs::remove_dir_all(&abs)
-            } else {
-                std::fs::remove_file(&abs)
-            };
-            match result {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(OpError::NotFound(path.to_string())),
-                Err(e) => Err(OpError::Failed(format!("removing `{path}`: {e}"))),
-            }
+        self.shared.mutate(source, |engine| {
+            let shown = self.shared.shown_images(engine);
+            self.shared.remove_showing(&shown, &abs, path)?;
+            Ok(((), Vec::new()))
         })
     }
 
@@ -797,16 +803,13 @@ impl DocsService {
             return Err(OpError::Invalid("can't remove the docs' root folder".into()));
         }
         let mut kept = None;
-        self.shared.mutate_files(source, || {
-            let item = collect_trashed(&abs, path)?;
-            let result = if abs.is_dir() {
-                std::fs::remove_dir_all(&abs)
-            } else {
-                std::fs::remove_file(&abs)
-            };
-            result.map_err(|e| OpError::Failed(format!("removing `{path}`: {e}")))?;
+        self.shared.mutate(source, |engine| {
+            let shown = self.shared.shown_images(engine);
+            let mut item = collect_trashed(&abs, path)?;
+            item.images = self.shared.images_to_trash(&shown, &slashed(&self.shared.root, &abs));
+            self.shared.remove_showing(&shown, &abs, path)?;
             kept = Some(item);
-            Ok(())
+            Ok(((), Vec::new()))
         })?;
         let mut trash = lock(&self.shared.trash);
         trash.next += 1;
@@ -840,7 +843,8 @@ impl DocsService {
             if abs.exists() {
                 return Err(OpError::Exists(item.path.clone()));
             }
-            restore_trashed(&abs, &item).map_err(|e| OpError::Failed(format!("restoring `{}`: {e}", item.path)))
+            restore_trashed(&abs, &item).map_err(|e| OpError::Failed(format!("restoring `{}`: {e}", item.path)))?;
+            self.shared.restore_images(&item.path, &item.images)
         })?;
         Ok(path)
     }
@@ -939,6 +943,21 @@ impl Shared {
     /// [`Self::mutate`] for a change that moves nothing.
     fn mutate_files<T>(&self, source: ChangeSource, op: impl FnOnce() -> Result<T, OpError>) -> Result<T, OpError> {
         self.mutate(source, |_| Ok((op()?, Vec::new())))
+    }
+
+    /// Delete the document or folder at `abs` (docs-relative `path`), and
+    /// settle the images it and other documents show.
+    fn remove_showing(&self, shown: &images::Shown, abs: &Path, path: &str) -> Result<(), OpError> {
+        let at = slashed(&self.root, abs);
+        let is_dir = abs.is_dir();
+        let kept = if is_dir { self.images_before_removal(shown, &at) } else { Default::default() };
+        let result = if is_dir { std::fs::remove_dir_all(abs) } else { std::fs::remove_file(abs) };
+        result.map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => OpError::NotFound(path.to_string()),
+            _ => OpError::Failed(format!("removing `{path}`: {e}")),
+        })?;
+        self.images_after_removal(shown, &at, &kept);
+        Ok(())
     }
 
     /// Whether the document at docs-relative `path` is one whose title names
@@ -1512,6 +1531,7 @@ fn collect_trashed(abs: &Path, path: &str) -> Result<Trashed, OpError> {
         file: None,
         dirs: Vec::new(),
         files: Vec::new(),
+        images: Vec::new(),
     };
     if !meta.is_dir() {
         item.file = Some(std::fs::read(abs).map_err(fail)?);

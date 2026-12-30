@@ -12,6 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::diff::image::ImageBytes;
 use crate::far::{Reply, Request};
 use crate::settings::machine_check::StageState;
 use crate::source::ProjectLink;
@@ -56,6 +57,19 @@ pub enum DocsRequest {
     Prepend {
         path: String,
         content: String,
+        section: Option<String>,
+        by: Author,
+    },
+    /// Add an image to a document: the hub saves it beside the document and
+    /// shows it at the end of the document, or of a section. `name` is the
+    /// file's, and `alt` the image's text. [`crate::docs_image::read`] makes
+    /// `name` and `image` from a file; the hub checks them again. Answers
+    /// [`DocsReply::Attached`].
+    Attach {
+        path: String,
+        name: String,
+        image: ImageBytes,
+        alt: String,
         section: Option<String>,
         by: Author,
     },
@@ -251,6 +265,9 @@ pub enum DocsReply {
     /// request named (or, for a new one, the name its title gave it). `why`
     /// says so in a few words, when there's a reason to give.
     Saved { path: String, why: Option<String> },
+    /// [`DocsRequest::Attach`] saved the image at `image` and shows it in the
+    /// document at `path` with `markdown`.
+    Attached { path: String, image: String, markdown: String },
     /// [`DocsRequest::Trash`] removed it; `token` undoes it.
     Trashed { token: String },
     Failed(DocsFailure),

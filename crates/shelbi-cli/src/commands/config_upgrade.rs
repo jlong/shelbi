@@ -4938,6 +4938,42 @@ pub(crate) const SHARED_PREAMBLE_DOCS_LINKS_MISSING: &str = "SHARED_PREAMBLE_DOC
 /// judgment, to keep them.
 pub(crate) const SHARED_PREAMBLE_DOCS_LINKS_MISSING_EDITED: &str = "SHARED_PREAMBLE_DOCS_LINKS_MISSING_EDITED";
 
+/// The shared preamble's `## Docs` section as it shipped before `shelbi docs`
+/// could add an image, byte for byte.
+pub(crate) const UNATTACHED_PREAMBLE_DOCS_SECTION: &str = "\
+The project's docs hold its plans, designs, decisions and other long-form
+context, shared by everyone on the project. Before starting work, read the plan
+your task names, or look for one with `shelbi docs search \"<topic>\"`. Write any
+plan, design doc or decision record there, never as a file in the repo:
+`shelbi docs new Plans/ --title \"<title>\"`. The file is named after the title, so
+use the path the command prints. Read and write them only through `shelbi docs`;
+the hub commits and syncs every change. The `shelbi-docs` skill has the commands
+and the rules.
+
+In a document, write a link to another document or an image as a path relative to
+the document it is in. In `Plans/auth.md`, `[Setup](../Guides/setup.md)` opens
+`Guides/setup.md`, and `![Board](images/board.jpg)` shows
+`Plans/images/board.jpg`. Never write an absolute path, a `~/` path or a
+`file://` URL there: at best it works only on the machine you are on. Nor a path
+that leaves the docs (`../../src/main.rs`), which won't open: name a file in the
+code instead. An image has to be in the docs' own folder, or at a shared URL the
+user approved, for others to see it. `shelbi docs` can't add one, so when an
+image is only on your machine, ask the user to put it there, and leave the embed
+out until it is. Check that each link and image you write resolves. `https://`
+links to outside pages are fine.
+";
+
+/// The stable code for "the shared preamble has the shipped `## Docs` section
+/// that says `shelbi docs` can't add an image". An auto-heal: that section is
+/// replaced in place by the shipped one.
+pub(crate) const SHARED_PREAMBLE_DOCS_ATTACH_MISSING: &str = "SHARED_PREAMBLE_DOCS_ATTACH_MISSING";
+/// The same for a preamble that covers images in the docs in its own words:
+/// needs judgment, to keep them.
+pub(crate) const SHARED_PREAMBLE_DOCS_ATTACH_MISSING_EDITED: &str = "SHARED_PREAMBLE_DOCS_ATTACH_MISSING_EDITED";
+
+/// How a preamble names the command that adds an image.
+const DOCS_ATTACH_MARKER: &str = "shelbi docs attach";
+
 /// What a copy that covers document-relative links says, in lower case. A copy
 /// with any of them, wherever and however worded, is left alone.
 const DOCS_LINKS_MARKERS: &[&str] =
@@ -5067,6 +5103,64 @@ pub(crate) fn replace_preamble_unlinked_docs(text: &str) -> String {
     }
 }
 
+/// Whether a preamble covers images in the docs, but not the command that adds
+/// one, however its lines are wrapped.
+fn lacks_docs_attach(text: &str) -> bool {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    text.contains(DOCS_COMMAND_MARKER) && has_docs_links(text) && flat.contains("image") && !flat.contains(DOCS_ATTACH_MARKER)
+}
+
+/// Where a preamble has the shipped `## Docs` section from before
+/// `shelbi docs attach`, unedited.
+fn unattached_docs_section(text: &str) -> Option<std::ops::Range<usize>> {
+    let (span, body) = find_section(text, DOCS_SECTION_HEADING)?;
+    (body.trim() == UNATTACHED_PREAMBLE_DOCS_SECTION.trim() && lacks_docs_attach(text)).then_some(span)
+}
+
+/// The healer's write-back for [`SHARED_PREAMBLE_DOCS_ATTACH_MISSING`].
+pub(crate) fn replace_preamble_unattached_docs(text: &str) -> String {
+    match unattached_docs_section(text) {
+        Some(span) => format!("{}{}{}", &text[..span.start], shipped_preamble_docs_section(), &text[span.end..]),
+        None => text.to_string(),
+    }
+}
+
+/// A finding for a preamble that covers images in the docs and doesn't know
+/// `shelbi docs attach`: the shipped one told agents to ask the user to add an
+/// image. That section is swapped for the current one; one in the project's own
+/// words goes to the orchestrator.
+fn sniff_preamble_docs_attach(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFinding>) {
+    if !lacks_docs_attach(text) {
+        return;
+    }
+    let line = text.lines().position(|l| l.to_ascii_lowercase().contains("image")).map_or(1, |i| i + 1);
+    let location = Location { line, column: 1 };
+    if unattached_docs_section(text).is_some() {
+        out.push(finding(
+            entry,
+            Classification::AutoHeal,
+            SHARED_PREAMBLE_DOCS_ATTACH_MISSING,
+            "the shared agent preamble says `shelbi docs` can't add an image, and it can now",
+            "Replace the `## Docs` section with the shipped one: `shelbi docs attach` adds an image from the \
+             agent's own machine.",
+            location,
+        ));
+    } else {
+        out.push(finding(
+            entry,
+            Classification::NeedsJudgment,
+            SHARED_PREAMBLE_DOCS_ATTACH_MISSING_EDITED,
+            "the shared agent preamble covers images in the docs in its own words, and doesn't name \
+             `shelbi docs attach`, which adds one",
+            "If the copy tells agents about images in the docs, add the command there, keeping its wording: \
+             `shelbi docs attach Plans/auth.md board.jpg --alt \"The board\"` stores an image from the agent's \
+             machine beside the document and shows it, so there's no need to ask the user to put it there. Say \
+             that the docs can be public, so to look at an image before adding it.",
+            location,
+        ));
+    }
+}
+
 /// A finding for a preamble that teaches `shelbi docs` but not how to write a
 /// link or an image that works on another machine. The shipped section is
 /// swapped for the current one; one in the project's own words goes to the
@@ -5104,7 +5198,7 @@ fn sniff_preamble_docs_links(entry: &InventoryEntry, text: &str, out: &mut Vec<U
              relative to the document they are in (`[Setup](../Guides/setup.md)`, \
              `![Board](images/board.jpg)`), never as an absolute path, a `~/` path or a `file://` URL, nor as \
              a path that leaves the docs; an image has to be in the docs' folder or at a shared URL the user \
-             approved, so ask the user to add one that is only on this machine; and check that each one \
+             approved, and `shelbi docs attach` adds one that is only on this machine; and check that each one \
              resolves. `https://` links to outside pages are fine.",
             location,
         ));
@@ -5266,6 +5360,7 @@ fn sniff_shared_preamble_docs(entry: &InventoryEntry, text: &str, out: &mut Vec<
     // Healing a shipped section from before that brings the current one, links and all.
     if !matches!(legacy_docs(text, &PATH_NAMED_PREAMBLE), LegacyDocs::Shipped { .. }) {
         sniff_preamble_docs_links(entry, text, out);
+        sniff_preamble_docs_attach(entry, text, out);
     }
     if text.trim().is_empty() || has_docs_section(text) {
         return;
@@ -5806,6 +5901,11 @@ fn needs_judgment_rationale(code: &str) -> &'static str {
             "The project words its docs section its own way, so the rule for links and images can't \
              be merged in mechanically without risking its own content — the orchestrator adds it to \
              its copy instead."
+        }
+        SHARED_PREAMBLE_DOCS_ATTACH_MISSING_EDITED => {
+            "The project words its guidance on images in the docs its own way, so the command that adds \
+             one can't be merged in mechanically without risking its own content — the orchestrator adds \
+             it to its copy instead."
         }
         "DEV_INSTRUCTIONS_MSRV_CHECK_MISSING" => {
             "These are prose instructions a project may have forked and customized, so the \

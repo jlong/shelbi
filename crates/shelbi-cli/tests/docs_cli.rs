@@ -201,6 +201,69 @@ impl Drop for Fixture {
     }
 }
 
+/// `shelbi docs attach`: the file beside the document, shown where it was asked
+/// for, committed with it, and still shown wherever the document goes. A file
+/// it can't take changes nothing.
+#[test]
+fn an_attached_image_stays_with_its_document() {
+    let mut fx = Fixture::new("img");
+    fx.start_daemon_with_docs();
+    fx.ok(&["new", "Research/", "--title", "Remote design", "--content", "## Screens\n\nTwo of them.\n\n## Notes\n\nNone."]);
+    let doc = "Research/remote-design.md";
+    let before = fx.docs_file(doc);
+    std::fs::write(fx.root.join("needs-you.png"), b"\x89PNG\r\n\x1a\none").unwrap();
+    std::fs::write(fx.root.join("fake.png"), "not a picture").unwrap();
+    std::fs::File::create(fx.root.join("big.png")).unwrap().set_len(11 * 1024 * 1024).unwrap();
+
+    for (args, code, said) in [
+        (&["attach", doc, "gone.png"][..], 2, "there's no file at gone.png"),
+        (&["attach", doc, "fake.png"], 3, "fake.png isn't an image the docs can show (PNG, JPEG, GIF, WebP or SVG)"),
+        (&["attach", doc, "big.png"], 3, "big.png is 11.0 MB; an image in the docs can be at most 10.0 MB"),
+        (&["attach", doc, "."], 3, ". isn't a file"),
+        (&["attach", doc, "needs-you.png", "--section", "## Gone"], 2, "not found: section `## Gone`"),
+        (&["attach", "Research/gone.md", "needs-you.png"], 2, "not found: Research/gone.md"),
+        (&["attach", "Research", "needs-you.png"], 3, "`Research` is a folder"),
+    ] {
+        let out = fx.docs(args, None);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!((out.status.code(), stderr.trim()), (Some(code), format!("shelbi docs: {said}").as_str()), "{args:?}");
+    }
+    assert_eq!(fx.docs_file(doc), before);
+    assert!(!fx.home.join("projects/demo/docs/Research/images").exists());
+
+    assert_eq!(
+        fx.ok(&["attach", doc, "needs-you.png", "--alt", "Needs You, dark"]),
+        "Attached Research/images/needs-you.png to Research/remote-design.md\n"
+    );
+    std::fs::write(fx.root.join("needs-you.png"), b"\x89PNG\r\n\x1a\ntwo").unwrap();
+    let json = fx.json(&["attach", doc, "needs-you.png", "--section", "## Screens"]);
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "ok": true, "attached": "Research/images/needs-you-2.png", "path": doc, "markdown": "![needs-you](images/needs-you-2.png)"
+        })
+    );
+    assert_eq!(
+        fx.docs_file(doc),
+        "# Remote design\n\n## Screens\n\nTwo of them.\n\n![needs-you](images/needs-you-2.png)\n\n## Notes\n\nNone.\n\n\
+         ![Needs You, dark](images/needs-you.png)\n"
+    );
+    assert_eq!(fx.ok(&["ls", "Research"]), "remote-design.md\n");
+
+    // Renamed by a new title, then moved: both still show.
+    fx.ok(&["write", doc, "--title", "Far away", "--content", &fx.docs_file(doc)]);
+    fx.ok(&["mv", "Research/far-away.md", "Archive/2026/far-away.md"]);
+    assert!(fx.docs_file("Archive/2026/far-away.md").contains("![Needs You, dark](images/needs-you.png)"));
+    assert_eq!(fx.json(&["sync", "now"])["state"], "synced");
+    let pushed = fx.git(&fx.root.join("origin.git"), &["ls-tree", "-r", "--name-only", "docs/planning"]);
+    let images: Vec<&str> = pushed.lines().filter(|l| l.ends_with(".png")).collect();
+    assert_eq!(images, ["Archive/2026/images/needs-you-2.png", "Archive/2026/images/needs-you.png"]);
+
+    fx.ok(&["rm", "Archive/2026/far-away.md"]);
+    assert!(!fx.home.join("projects/demo/docs/Archive/2026/images").exists());
+    assert!(fx.ok(&["attach", "--help"]).contains("The docs can be public"));
+}
+
 #[test]
 fn every_docs_command_works_through_the_hub() {
     let mut fx = Fixture::new("all");
