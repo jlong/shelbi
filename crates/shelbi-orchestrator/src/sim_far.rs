@@ -26,9 +26,10 @@
 //! [`key`] `mac2:s3`. One on the hub is plain `s3`.
 
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use shelbi_app::sim_remote::{self, SimReply, SimRequest};
-use shelbi_client::{ClientError, LocalTransport, RelayStream, SimServices, Transport};
+use shelbi_client::{ClientError, RelayStream, SimServices, Transport};
 use shelbi_core::{Host, Project};
 use shelbi_proto::RelayService;
 use shelbi_state::simulators::{self as store, Simulator};
@@ -156,7 +157,7 @@ fn open_host(project: &str, id: &str) -> Result<Box<dyn Transport>, String> {
     {
         let stream = std::os::unix::net::UnixStream::connect(paths.sock())
             .map_err(|e| format!("{id}'s host isn't answering ({e})."))?;
-        Ok(Box::new(LocalTransport(stream)))
+        Ok(Box::new(shelbi_client::LocalTransport(stream)))
     }
     #[cfg(not(unix))]
     {
@@ -208,10 +209,19 @@ pub fn ask(project: &str, machine: &str, request: &SimRequest) -> Result<SimRepl
     ask_in(&project, machine, request, true)
 }
 
+/// How long the hub waits for a machine's answer to what it asks for itself
+/// (its [`tick`], a quit's [`stop_project`]): a machine that is connected but
+/// doesn't answer is passed over until the next tick, and a quit goes on.
+/// The relay's own answer deadline, which a request over it gets at least.
+pub const HUB_LIMIT: Duration = Duration::from_secs(30);
+
+/// Ask `project`'s machine `machine` `request`: for a `person` waiting on it,
+/// for as long as it takes; for the hub itself, within [`HUB_LIMIT`].
 fn ask_in(project: &Project, machine: &str, request: &SimRequest, person: bool) -> Result<SimReply, String> {
     let host = host_of(project, machine)?;
     let stream = open(&host, &project.name, None, person)?.map_err(|e| sim_remote::failure(machine, &e))?;
-    sim_remote::ask(stream, request).map_err(|e| sim_remote::failure(machine, &e))
+    let limit = (!person).then_some(HUB_LIMIT);
+    sim_remote::ask_within(stream, request, limit).map_err(|e| sim_remote::failure(machine, &e))
 }
 
 /// Why attaching to a simulator on another machine didn't work.
@@ -320,18 +330,47 @@ pub fn stop_project(project: &str) -> Vec<String> {
     let Ok(loaded) = shelbi_state::load_project(project) else {
         return Vec::new();
     };
-    let mut stopped = Vec::new();
-    for (machine, sim) in heard.all().filter(|(_, s)| !s.stopping) {
-        match ask_in(&loaded, machine, &SimRequest::Stop { id: sim.id.clone() }, false) {
-            Ok(SimReply::Done) => stopped.push(key(Some(machine), &sim.id)),
-            Ok(SimReply::Failed { message: why }) | Err(why) => {
-                tracing::warn!(project, machine, simulator = %sim.id, %why, "simulator not stopped");
-            }
-            Ok(_) => {}
-        }
-    }
+    let stopped = stop_heard(project, &heard, |machine, request| ask_in(&loaded, machine, request, false));
     let _ = std::fs::remove_file(store::far_simulators_path(project).unwrap_or_default());
     stopped
+}
+
+/// Stop each simulator in `heard` with `ask`, every machine at once, so one
+/// that doesn't answer holds up no other. A machine that couldn't be asked
+/// (unreachable, or past [`HUB_LIMIT`]) has the rest of its simulators passed
+/// over: each would wait as long again. Returns the keys of those stopped.
+fn stop_heard(
+    project: &str,
+    heard: &store::FarSimulators,
+    ask: impl Fn(&str, &SimRequest) -> Result<SimReply, String> + Sync,
+) -> Vec<String> {
+    let ask = &ask;
+    std::thread::scope(|scope| {
+        let machines: Vec<_> = heard
+            .machines
+            .iter()
+            .map(|(machine, there)| {
+                scope.spawn(move || {
+                    let mut stopped = Vec::new();
+                    for sim in there.simulators.iter().filter(|s| !s.stopping) {
+                        match ask(machine, &SimRequest::Stop { id: sim.id.clone() }) {
+                            Ok(SimReply::Done) => stopped.push(key(Some(machine), &sim.id)),
+                            Ok(SimReply::Failed { message: why }) => {
+                                tracing::warn!(project, machine, simulator = %sim.id, %why, "simulator not stopped");
+                            }
+                            Ok(_) => {}
+                            Err(why) => {
+                                tracing::warn!(project, machine, simulator = %sim.id, %why, "machine not reached; its simulators not stopped");
+                                break;
+                            }
+                        }
+                    }
+                    stopped
+                })
+            })
+            .collect();
+        machines.into_iter().flat_map(|m| m.join().unwrap_or_default()).collect()
+    })
 }
 
 /// [`stop_project`] for every project the hub heard of simulators for.
@@ -401,6 +440,32 @@ mod tests {
         assert_eq!(sims::find("s1").unwrap().started_in, Some(JobPlace::Pane("k3v7q2xa".into())));
         // A newer hub's request is named as such.
         assert_eq!(answer("demo", SimRequest::Unknown), SimReply::Failed { message: sim_remote::UNKNOWN_REQUEST.into() });
+    }
+
+    #[test]
+    fn a_quit_passes_over_a_machine_that_doesnt_answer_and_stops_the_rest() {
+        let heard_at = chrono::Utc::now();
+        let mut heard = store::FarSimulators::default();
+        for (machine, ids) in [("mac2", ["s1", "s2"]), ("devbox", ["s4", "s5"])] {
+            let simulators = ids.iter().map(|id| sim(id, "demo")).collect();
+            heard.machines.insert(machine.into(), store::FarMachineSims { heard_at, simulators });
+        }
+        let asked = Mutex::new(Vec::new());
+        let stopped = stop_heard("demo", &heard, |machine, request| {
+            let SimRequest::Stop { id } = request else { panic!("{request:?}") };
+            asked.lock().unwrap().push(key(Some(machine), id));
+            match machine {
+                // Connected, but it ran past the limit.
+                "mac2" => Err("Couldn't reach mac2: the session did not answer within 30s.".into()),
+                _ => Ok(SimReply::Done),
+            }
+        });
+        let mut stopped = stopped;
+        stopped.sort();
+        assert_eq!(stopped, ["devbox:s4", "devbox:s5"], "the other machine's are stopped");
+        let mut asked = asked.into_inner().unwrap();
+        asked.sort();
+        assert_eq!(asked, ["devbox:s4", "devbox:s5", "mac2:s1"], "mac2's second isn't asked after its first ran out");
     }
 
     #[test]
