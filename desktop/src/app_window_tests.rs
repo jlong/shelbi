@@ -528,6 +528,7 @@ fn a_launch_reopens_the_open_windows_and_a_close_forgets_one(cx: &mut TestAppCon
             slot: 0,
             project: Some(ProjectKey::local("alpha")),
             state: WindowState::default(),
+            restored: true,
         },
         LaunchWindow {
             slot: 2,
@@ -537,6 +538,7 @@ fn a_launch_reopens_the_open_windows_and_a_close_forgets_one(cx: &mut TestAppCon
                 task_pane_width: 820.0,
                 ..WindowState::default()
             },
+            restored: true,
         },
     ];
     cx.update(|cx| {
@@ -722,7 +724,9 @@ fn a_project_that_fails_to_come_up_keeps_its_tab_and_shows_why(cx: &mut TestAppC
         w.held_tabs.insert("gamma".into());
         w.project_opened("gamma", Err(failed.clone()), cx);
     });
-    assert_eq!(read(cx, h, |w, _| w.status.as_ref().map(|s| s.to_string())), Some(failed.clone()));
+    let why = |cx: &mut TestAppContext| read(cx, h, |w, _| w.open_failure().map(str::to_string));
+    assert_eq!(why(cx), Some(failed.clone()));
+    assert!(bounds_in(cx, h, "open-failed").is_some() && bounds_in(cx, h, "open-again").is_some(), "with Try Again");
 
     update(cx, h, |w, window, cx| {
         w.switch_to("alpha", window, cx);
@@ -731,7 +735,8 @@ fn a_project_that_fails_to_come_up_keeps_its_tab_and_shows_why(cx: &mut TestAppC
     assert_eq!(tabs_of(cx, h), ["alpha", "gamma"], "never recorded open, still its tab");
     // A failure reported after the window switched away isn't shown here.
     update(cx, h, |w, _, cx| w.project_opened("gamma", Err(failed.clone()), cx));
-    assert_ne!(read(cx, h, |w, _| w.status.as_ref().map(|s| s.to_string())), Some(failed));
+    assert_eq!(why(cx), None);
+    assert!(bounds_in(cx, h, "open-failed").is_none());
     assert_eq!(tabs_of(cx, h), ["alpha", "gamma"]);
 
     // Closing its tab lets it go: the open set rules it again.
@@ -763,6 +768,7 @@ fn launch_with_frame(frame: Frame) -> Vec<LaunchWindow> {
             frame: Some(frame),
             ..WindowState::default()
         },
+        restored: true,
     }]
 }
 

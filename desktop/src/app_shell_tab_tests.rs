@@ -43,7 +43,7 @@ use shelbi_app::launch::shell::{ShellPlace, ShellSpec};
 
 /// The shells' panes: the pane fakes ([`super::pane_tests::FakePanes`]).
 pub(super) struct FakeShells {
-    panes: Arc<PaneState>,
+    pub(super) panes: Arc<PaneState>,
     /// Each place looked up, with the project it was looked up in.
     places: Mutex<Vec<(Option<String>, ShellPlace)>>,
 }

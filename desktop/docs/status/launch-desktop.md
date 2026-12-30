@@ -14,12 +14,28 @@ first launch's CLI setup and wizard).
 
 *Since `restore-session` (2026-12-18):* windows left open when the app last
 ran come back even with no daemon running (after a reboot, or Quit Shelbi),
-each window's bootstrap starting the daemon
-(`window_state::restores_windows`). The launch window shows at start only
-when no window was left open: a first launch, or every window closed.
-With Settings ▸ General ▸ Restore previous session on launch off
-(`desktop.restore_session: false`) a launch opens one window on the launch
-project instead, daemon or not, and leaves the saved session untouched.
+each window's bootstrap starting the daemon (`window_state::launch_start`).
+The launch window shows at start only when there is nothing to bring back (a
+first launch, every window closed, or every project of the open ones removed)
+or Settings ▸ General ▸ Restore previous session on launch is off
+(`desktop.restore_session: false`), which leaves the saved session untouched.
+With a daemon running, either opens one window on the launch project instead.
+
+*Since `restart-reopens-tabs` (2026-12-30)* (`app_launch.rs`):
+
+- Every project tab of a window that comes back is opened again, not only the
+  selected one. The window holds them from the start, so following the open
+  set (empty after Quit Shelbi) drops none; each comes up on a thread of its
+  own once the daemon is there. One that can't open keeps its tab, which says
+  why along the foot with **Try Again**; the others go on. A project no longer
+  registered is left out, and the shell tabs keep their places without it.
+- What comes back is settled before anything closes. Quit Shelbi saves every
+  window first, then neither the tabs nor the saved slots follow the projects
+  closing and the shells ending; a quit that fails lets them follow again.
+  Relaunch Shelbi saves before it starts the new app. Shelbi quit from
+  elsewhere (`shelbi quit --all`) leaves nothing open, which drops no tab. A
+  logout that closes the windows one by one (within a second) brings them all
+  back.
 
 **The launch window** (`views/launch.rs`, Figma "Startup · Projects and
 remote sessions" 2539:10949 and "Startup · No projects yet" 2544:10318):

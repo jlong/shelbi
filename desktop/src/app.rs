@@ -226,6 +226,15 @@ pub struct Shell {
     session: WindowSession,
     /// Bumped per session change; a save writes only the newest.
     session_generation: u64,
+    /// The newest of them on disk.
+    session_saved: launch_host::SavedGeneration,
+    /// What the next launch brings back is settled: the app is quitting, and
+    /// neither the tabs nor the slots follow what closes on the way
+    /// ([`launch_host::settle_session`]).
+    settled: bool,
+    /// The slots closed with other windows still open, and when: a logout
+    /// closes them one by one ([`launch_host::last_window_closed`]).
+    just_closed: Vec<(usize, Instant)>,
     /// How the user arranged each other machine's tabs, for every window.
     arrangements: Arrangements,
     /// Bumped per arrangement; a save writes only the newest.
@@ -279,6 +288,9 @@ impl Shell {
             ready: None,
             session,
             session_generation: 0,
+            session_saved: Default::default(),
+            settled: false,
+            just_closed: Vec::new(),
             arrangements: Arrangements::default(),
             arrangements_generation: 0,
             persist: true,
@@ -326,21 +338,21 @@ pub fn shared_ready(cx: &App) -> Option<Ready> {
     cx.try_global::<Shell>().and_then(|s| s.ready.clone())
 }
 
-/// Open the windows a launch restores (`window_state::launch_plan`).
+/// Open the windows a launch restores (`window_state::launch_plan`). One that
+/// comes back opens its tabs' projects again (`app_launch.rs`).
 pub fn open_launch_windows(plan: Vec<LaunchWindow>, cx: &mut App) {
     for w in plan {
-        match &w.project {
+        let opened = match &w.project {
             // A window left on another machine's project opens at once, its
             // host opening in that tab (`mixed-host-tabs`).
-            Some(project) => {
-                open_window_on(project, None, w.slot, w.state, None, cx);
-            }
+            Some(project) => open_window_on(project, None, w.slot, w.state, None, cx),
             // One left on a shell tab opens on no project; its shell tabs
             // come back and the one it showed is selected again
             // (`restore-session`).
-            None => {
-                open_window_as(Opening::Blank, w.slot, w.state, None, cx);
-            }
+            None => open_window_as(Opening::Blank, w.slot, w.state, None, cx),
+        };
+        if let Some(handle) = opened.filter(|_| w.restored) {
+            let _ = handle.update(cx, |w, _, cx| w.restore_projects(cx));
         }
     }
 }
@@ -1200,7 +1212,8 @@ fn frame_bounds(f: Frame) -> Bounds<gpui::Pixels> {
 
 /// A window closed (`on_window_closed`): forget it. With others still open,
 /// its slot isn't reopened at the next launch; the last window closing quits
-/// the app with its slot still open, so the next launch brings it back.
+/// the app with its slot still open, so the next launch brings it back (with
+/// the ones that closed along with it: [`launch_host::last_window_closed`]).
 pub fn window_closed(id: WindowId, cx: &mut App) {
     theme::window::forget(id);
     places::forget_window(id, cx);
@@ -1213,8 +1226,15 @@ pub fn window_closed(id: WindowId, cx: &mut App) {
     };
     let closed = shell.windows.remove(at);
     let ends = shell.shell_ends.remove(&id).unwrap_or_default();
-    if !shell.windows.is_empty() {
-        shell.session.close(closed.slot);
+    let last = shell.windows.is_empty();
+    if shell.settled {
+        // Quitting: it comes back with the rest.
+        return;
+    }
+    if last {
+        launch_host::last_window_closed(cx);
+    } else {
+        launch_host::window_closed_before_others(closed.slot, cx);
         save_session(cx);
         // Its shell tabs won't come back: their panes' sessions end. (The
         // last window closing quits the app, which keeps them.)
@@ -1254,23 +1274,11 @@ fn save_session(cx: &mut App) {
     if !saves_session(cx) {
         return;
     }
-    let shell = cx.global_mut::<Shell>();
-    shell.session_generation += 1;
-    let generation = shell.session_generation;
-    let session = shell.session.clone();
-    cx.background_executor()
-        .spawn(async move {
-            static SAVED: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
-            let mut saved = SAVED.lock().unwrap_or_else(|p| p.into_inner());
-            if generation <= *saved {
-                return;
-            }
-            match session.save() {
-                Ok(()) => *saved = generation,
-                Err(e) => tracing::warn!(error = %e, "could not save the window slots"),
-            }
-        })
-        .detach();
+    cx.global_mut::<Shell>().session_generation += 1;
+    let Some(slots) = launch_host::SlotsWrite::of(cx) else {
+        return;
+    };
+    cx.background_executor().spawn(async move { slots.write() }).detach();
 }
 
 /// Save the arrangements off the UI thread, as [`save_session`] does the
@@ -2042,8 +2050,22 @@ pub struct ShelbiWindow {
     /// failure shows its error there. One goes once it comes up (the open
     /// set keeps it from then) or its tab closes.
     held_tabs: HashSet<String>,
+    /// The tabs (by id) a launch brought back whose projects it hasn't
+    /// started opening yet (`app_launch.rs`).
+    unopened: Vec<String>,
+    /// The tabs (by id) whose project is on its way up from here, each with
+    /// which opening that is ([`Self::openings`]).
+    opening: HashMap<String, u64>,
+    /// How many projects this window has started opening.
+    openings: u64,
+    /// Why each tab's (by id) project didn't open, until it is tried again.
+    open_failures: HashMap<String, String>,
+    /// Test seam: how bringing a project up goes, in place of the CLI.
+    #[cfg(test)]
+    bring_up_stub: Option<launch_host::BringUpStub>,
     /// Test seam: what a confirmed close's quit does in place of asking the
-    /// daemon ([`Self::quit_future`]), by project name.
+    /// daemon ([`Self::quit_future`]), by project name; and what Quit
+    /// Shelbi's does, with none (`""`).
     #[cfg(test)]
     quit_stub: Option<QuitStub>,
     /// ⌘ is held: the tabs show their ⌘N.
@@ -2381,7 +2403,8 @@ impl ShelbiWindow {
             // launch, or with Restore off, the shell tabs ended.
             this.quit_panes(cx);
             this.record_slot(cx);
-            let session = saves_session(cx).then(|| cx.global::<Shell>().session.clone());
+            // Every window's quit writes them: the newest stay.
+            let slots = launch_host::SlotsWrite::of(cx);
             // One made just now may still be on its way to the disk.
             let arrangements = cx
                 .try_global::<Shell>()
@@ -2391,10 +2414,8 @@ impl ShelbiWindow {
                 if let Some(Err(e)) = arrangements.map(|a| a.save()) {
                     tracing::warn!(error = %e, "could not save the tabs' arrangement");
                 }
-                if let Some(session) = session {
-                    if let Err(e) = session.save() {
-                        tracing::warn!(error = %e, "could not save the window slots");
-                    }
+                if let Some(slots) = slots {
+                    slots.write();
                 }
             })
         }));
@@ -3879,6 +3900,12 @@ impl ShelbiWindow {
             hovered_tab: None,
             closing_tabs: HashSet::new(),
             held_tabs: HashSet::new(),
+            unopened: Vec::new(),
+            opening: HashMap::new(),
+            openings: 0,
+            open_failures: HashMap::new(),
+            #[cfg(test)]
+            bring_up_stub: None,
             #[cfg(test)]
             quit_stub: None,
             command_held: false,
@@ -4451,6 +4478,7 @@ impl ShelbiWindow {
     fn on_ready(&mut self, ready: Ready, cx: &mut Context<Self>) {
         self.boot = Boot::Ready(Box::new(ready));
         self.open_project(cx);
+        self.open_unopened(cx);
         self.refresh_palette_inputs(cx);
     }
 
@@ -4474,88 +4502,77 @@ impl ShelbiWindow {
     fn screen_action(&mut self, action: ScreenAction, cx: &mut Context<Self>) {
         match action {
             ScreenAction::Retry => self.start_bootstrap(cx),
-            ScreenAction::Relaunch => match relaunch::relaunch() {
-                Ok(()) => cx.quit(),
-                Err(e) => {
+            // After this update, which every window's save needs over.
+            ScreenAction::Relaunch => {
+                let this = cx.entity().downgrade();
+                cx.defer(move |cx| {
+                    // The new app reads what this one had open as it starts,
+                    // before this one is gone: it is all on disk first.
+                    launch_host::settle_session(cx);
+                    let Err(e) = relaunch::relaunch() else {
+                        cx.quit();
+                        return;
+                    };
                     tracing::error!("relaunch failed: {e}");
-                    self.banner = Some(
-                        format!("Couldn't relaunch Shelbi: {e}. Quit and open it again.").into(),
-                    );
-                    cx.notify();
-                }
-            },
+                    launch_host::unsettle_session(cx);
+                    let _ = this.update(cx, |this, cx| {
+                        this.banner = Some(format!("Couldn't relaunch Shelbi: {e}. Quit and open it again.").into());
+                        cx.notify();
+                    });
+                });
+            }
         }
     }
 
-    /// Bring the project's orchestrator up (and record the project open) off
-    /// the UI thread, through the CLI bootstrap found.
+    /// Bring the shown project up ([`Self::bring_up`]), saying so meanwhile.
     fn open_project(&mut self, cx: &mut Context<Self>) {
         // A remote project is the far Shelbi's to run: its orchestrator is
         // never brought up from here (and the far daemon never started).
         if !self.project_handle.key().is_local() || self.chooser {
             return;
         }
-        let Some(ready) = self.ready() else {
+        if self.ready().is_none() {
             return;
-        };
-        let cli = ready.cli.path.clone();
-        let env = ready.env.clone();
+        }
         let project = self.project.clone();
         (self.check_tools)(&project, cx);
         self.status = Some(STARTUP_STATUS.into());
-        let opening = project.clone();
-        // Its tab stays while it comes up, however long that takes (a repo on
-        // a network drive), and if it fails.
-        self.held_tabs.insert(tab_id(&ProjectKey::local(&opening)));
-        let needs_onboarding = self.needs_onboarding;
-        // A project whose orchestrator was never set up shows the onboarding
-        // and starts nothing (`orch-onboarding`); its Launch Orchestrator
-        // comes back here. It is open all the same: the window shows it, so
-        // the daemon stays up under it and its tab survives a switch away.
-        let open = cx.background_executor().spawn(async move {
-            if needs_onboarding(&project) {
-                shelbi_app::onboarding::hold_open(&project);
-                return Ok(false);
-            }
-            projects::open_project(&project, &cli, &env).map(|()| true)
-        });
-        cx.spawn(async move |this, cx| {
-            let result = open.await;
-            this.update(cx, |this, cx| this.project_opened(&opening, result, cx)).ok();
-        })
-        .detach();
+        self.bring_up(&project, cx);
     }
 
-    /// [`Self::open_project`]'s bring-up of `opening` came back: `Ok(true)`
+    /// [`Self::bring_up`] of `opening` came back: `Ok(true)`
     /// up, `Ok(false)` held open for its onboarding, `Err` why it failed.
     ///
     /// Up (either way) it is recorded open, so every window gets its tab and
     /// this one stops holding it, shown or not: a window switched away while
-    /// it came up keeps its tab by the open set. Failed, its tab stays held;
-    /// the error shows only while the window shows it (switching back
-    /// retries).
+    /// it came up keeps its tab by the open set. Failed, its tab stays held
+    /// and says why while it shows, with Try Again (switching back retries
+    /// too).
     fn project_opened(&mut self, opening: &str, result: Result<bool, String>, cx: &mut Context<Self>) {
-        if result.is_ok() {
-            if let Some(catalog) = cx.try_global::<Catalog>() {
-                catalog.note_open(opening, true);
+        let id = tab_id(&ProjectKey::local(opening));
+        match &result {
+            Ok(_) => {
+                if let Some(catalog) = cx.try_global::<Catalog>() {
+                    catalog.note_open(opening, true);
+                }
+                self.held_tabs.remove(&id);
+                self.refresh_catalog(cx);
             }
-            self.held_tabs.remove(&tab_id(&ProjectKey::local(opening)));
-            self.refresh_catalog(cx);
+            Err(why) => {
+                tracing::warn!(project = opening, %why, "a project didn't open");
+                self.open_failures.insert(id, why.clone());
+            }
         }
         // The window switched away meanwhile: the rest is not its news.
         if !self.shows(opening) {
             return;
         }
+        self.status = None;
         if result == Ok(false) {
-            self.status = None;
             self.onboarding_wanted = true;
             cx.notify();
             return;
         }
-        self.status = match result {
-            Ok(_) => None,
-            Err(message) => Some(message.into()),
-        };
         // The orchestrator is up now: re-attach a chat that isn't live, even
         // mid-connect (that attach may have started before the session
         // existed and give up on it), as the TUI does after its startup.
@@ -5356,6 +5373,10 @@ impl ShelbiWindow {
 
     /// Record this window's slot (its project and frame) and save the slots.
     fn record_slot(&mut self, cx: &mut Context<Self>) {
+        // Quitting: the slot stays as it was before anything closed.
+        if launch_host::settled(cx) {
+            return;
+        }
         // A remote tab still opening is the project the window is on.
         let project = if self.on_pending_tab() {
             self.pending.clone()
@@ -7790,8 +7811,15 @@ impl ShelbiWindow {
     }
 
     /// Bring the tabs in line with the open set ([`ProjectTabs::reconcile`]).
+    ///
+    /// Not while the app quits, as every project closes under it. And with
+    /// nothing open at all no tab goes: that is Shelbi quit from elsewhere
+    /// (`shelbi quit --all`, the TUI), which the next launch brings back too.
     fn sync_tabs(&mut self, cx: &mut Context<Self>) {
-        let open = self.open_set(cx);
+        if launch_host::settled(cx) {
+            return;
+        }
+        let open = self.open_set(cx).filter(|open| !open.is_empty());
         let current = if self.on_pending_tab() {
             self.pending.as_ref().map(tab_id)
         } else {
@@ -7831,7 +7859,7 @@ impl ShelbiWindow {
         }
         let tabs = &self.tabs;
         self.closing_tabs.retain(|id| tabs.contains(id));
-        self.held_tabs.retain(|id| tabs.contains(id));
+        self.forget_closed_projects();
         self.schedule_save(cx);
         cx.notify();
     }
@@ -8570,32 +8598,48 @@ impl ShelbiWindow {
             &["Quit Shelbi", "Cancel"],
             cx,
         );
-        let control = self.ready().map(|r| r.control.clone());
-        cx.spawn_in(window, async move |this, cx| {
+        // Not tied to this window: closed meanwhile, the app still quits.
+        cx.spawn(async move |this, cx| {
             if answer.await != Ok(0) {
                 return;
             }
-            let quit = cx
-                .background_executor()
-                .spawn(async move {
-                    control
-                        .ok_or_else(|| "Couldn't reach the daemon.".to_string())?
-                        .connect()
-                        .map_err(|e| e.to_string())?
-                        .quit_shelbi()
-                        .map_err(|e| e.to_string())
-                })
-                .await;
-            this.update(cx, |this, cx| match quit {
-                Ok(()) => cx.quit(),
-                Err(e) => {
+            // What the next launch brings back, before every project closes
+            // and every shell ends.
+            cx.update(launch_host::settle_session);
+            let Ok(quit) = this.update(cx, |this, cx| this.quit_shelbi_future(cx)) else {
+                cx.update(launch_host::unsettle_session);
+                return;
+            };
+            let quit = quit.await;
+            cx.update(|cx| {
+                let Err(e) = quit else {
+                    cx.quit();
+                    return;
+                };
+                launch_host::unsettle_session(cx);
+                let _ = this.update(cx, |this, cx| {
                     this.banner = Some(format!("Couldn't quit Shelbi: {e}").into());
                     cx.notify();
-                }
-            })
-            .ok();
+                });
+            });
         })
         .detach();
+    }
+
+    /// The daemon's Quit Shelbi, run off the UI thread; a test's stub in its
+    /// place.
+    fn quit_shelbi_future(&self, cx: &App) -> QuitFuture {
+        use futures::FutureExt;
+        #[cfg(test)]
+        if let Some(stub) = &self.quit_stub {
+            return stub("");
+        }
+        let control = self.ready().map(|r| r.control.clone());
+        let quit = move || {
+            let control = control.ok_or_else(|| "Couldn't reach the daemon.".to_string())?;
+            control.connect().map_err(|e| e.to_string())?.quit_shelbi().map_err(|e| e.to_string())
+        };
+        cx.background_executor().spawn(async move { quit() }).boxed_local()
     }
 
     /// Whether Settings shows with no project: over the New tab, a shell's
@@ -10577,7 +10621,7 @@ impl ShelbiWindow {
         let laid_out = self.panes_lay_out();
         let update = cx.try_global::<UpdateState>().and_then(|u| u.visible().cloned());
         let decisions = self.decisions.notices();
-        let count = [self.model.session_lost.is_some(), update.is_some(), self.status.is_some(), self.banner.is_some()]
+        let count = [self.model.session_lost.is_some(), update.is_some(), self.status.is_some(), self.open_failure().is_some(), self.banner.is_some()]
             .into_iter()
             .filter(|shown| *shown)
             .count()
@@ -10605,6 +10649,22 @@ impl ShelbiWindow {
         }
         if let Some(status) = self.status.clone() {
             bands.push(notice(status, Hue::Neutral, bands.len()).into_any_element());
+        }
+        // The shown project didn't open: why, and another try.
+        if let Some(why) = self.open_failure() {
+            let line = format!("{} didn’t open: {why}", self.model.project_label);
+            let retry = style::xsmall_button("open-again", "Try Again", theme)
+                .debug_selector(|| "open-again".into())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_project(cx);
+                    cx.notify();
+                }));
+            bands.push(
+                notice(line.into(), Hue::Yellow, bands.len())
+                    .debug_selector(|| "open-failed".into())
+                    .child(div().flex_none().ml_4().child(style::band_button(retry, theme)))
+                    .into_any_element(),
+            );
         }
         if let Some(message) = self.banner.clone() {
             bands.push(
@@ -12316,6 +12376,11 @@ mod window_machine_tests;
 #[cfg(test)]
 #[path = "app_switcher_tests.rs"]
 mod switcher_tests;
+#[path = "app_launch.rs"]
+pub(crate) mod launch_host;
+#[cfg(test)]
+#[path = "app_launch_tests.rs"]
+mod launch_tests;
 #[path = "app_places.rs"]
 pub(crate) mod places;
 #[path = "app_command_taps.rs"]
