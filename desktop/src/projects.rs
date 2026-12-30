@@ -369,15 +369,6 @@ pub fn named_project() -> Option<String> {
         .filter(|p| !p.is_empty())
 }
 
-/// The registered projects' names (blocking: a directory read).
-pub fn project_names() -> std::collections::HashSet<String> {
-    shelbi_state::list_projects()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|p| p.name)
-        .collect()
-}
-
 /// The project a fresh launch opens, picked the way a terminal user would land
 /// on one:
 ///

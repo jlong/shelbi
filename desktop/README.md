@@ -11,9 +11,10 @@ Status: feature parity with the TUI. Every command in the shared registry
 runs in both clients (`docs/parity.md` records the walk), every view renders
 natively, and no not-implemented path is left. On launch the app finds the
 `shelbi` CLI (installing it on a Mac that has none), starts the daemon, and
-checks versions (with no daemon running it opens the launch window first:
-the projects on this Mac, the recent remote sessions, Add project and
-Connect to remote); a window shows one
+checks versions. The windows that were open when it last ran come back with
+their projects and shells, after Quit Shelbi or a restart too; with none to
+bring back and no daemon running it opens the launch window (the projects on
+this Mac, the recent remote sessions, Add project and Connect to remote). A window shows one
 project at a time, with a tab across its top for each open project (⌘1 to
 ⌘9 pick them, the `+` tab opens another, a tab's `×` closes its project),
 and switches projects in place (File ▸ New Window, ⌘⇧N, opens another),

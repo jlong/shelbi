@@ -118,9 +118,10 @@ fn the_mouse_walks_the_steps_and_launch_hands_back_to_the_chat(cx: &mut TestAppC
     assert!(!shelbi_app::onboarding::needs_onboarding("alpha"), "reopening skips it");
     assert!(onboarding(&h).is_none(), "the chat's place is the chat's again");
     // The usual open ran (the test window's CLI doesn't exist, so it says
-    // it couldn't bring the orchestrator up).
-    let status = h.window.read_with(&h.cx, |w, _| w.status.clone().map(|s| s.to_string()));
-    assert!(status.is_some_and(|s| s.contains("couldn")), "the launch path ran");
+    // it couldn't bring the orchestrator up, with Try Again).
+    let why = h.window.read_with(&h.cx, |w, _| w.open_failure().map(str::to_string));
+    assert!(why.is_some_and(|s| s.contains("couldn")), "the launch path ran");
+    assert!(h.cx.debug_bounds("open-again").is_some(), "Try Again");
 }
 
 #[gpui::test]

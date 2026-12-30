@@ -732,7 +732,8 @@ impl ShelbiWindow {
             exit.exited.as_ref(),
             cx.background_executor().now().saturating_duration_since(session.started),
         );
-        if closes {
+        // Quit Shelbi ends every session: none of them is the user's doing.
+        if closes && !super::launch_host::settled(cx) {
             self.pane_closes(at, id, window, cx);
             return;
         }

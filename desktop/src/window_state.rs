@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 pub use shelbi_app::launch::desktop_windows::{SavedMachineTabs, SESSION_FILE_NAME};
+use shelbi_app::launch::route::LaunchRoute;
 use shelbi_app::nav::{DEFAULT_SIDEBAR_WIDTH, LEGACY_DOCS_VIEW};
 use shelbi_app::panes::store::bad_path;
 use shelbi_app::panes::PaneId;
@@ -441,6 +442,46 @@ pub struct LaunchWindow {
     /// saved shell tab to show (a window left on a shell tab).
     pub project: Option<ProjectKey>,
     pub state: WindowState,
+    /// It brings back a window that was open when the app last ran, so its
+    /// projects open again with it (`crate::app::open_launch_windows`).
+    /// `false`: a window a launch opens with nothing to bring back.
+    pub restored: bool,
+}
+
+/// `tabs`, the project tabs of `host`'s set, without the projects that no
+/// longer exist. `shells` are the shell tabs saved with that machine's: each
+/// one's place counts the project tabs before it, so it moves up by the ones
+/// gone from there and stays between the same tabs.
+fn leave_out_gone(
+    host: Option<&str>,
+    tabs: &mut Vec<ProjectKey>,
+    shells: &mut [SavedShellTab],
+    exists: &dyn Fn(&ProjectKey) -> bool,
+) {
+    let here = |s: &SavedShellTab| s.set.as_deref() == host;
+    let taken: Vec<usize> = shells.iter().filter(|s| here(s)).map(|s| s.index).collect();
+    let places = (0..).filter(|place| !taken.contains(place));
+    let gone: Vec<usize> = tabs.iter().zip(places).filter(|(p, _)| !exists(p)).map(|(_, place)| place).collect();
+    tabs.retain(|p| exists(p));
+    for shell in shells.iter_mut().filter(|s| here(s)) {
+        shell.index -= gone.iter().filter(|place| **place < shell.index).count();
+    }
+}
+
+/// `state`, already split by machine, without the tabs of projects that no
+/// longer exist ([`leave_out_gone`]).
+fn without_gone(mut state: WindowState, exists: &dyn Fn(&ProjectKey) -> bool) -> WindowState {
+    let WindowState { tabs, machine, away, shell_tabs, far_shell_tabs, .. } = &mut state;
+    let mut clean = |host: Option<&str>, tabs: &mut Vec<ProjectKey>| {
+        let shells = if host.is_none() { &mut *shell_tabs } else { &mut *far_shell_tabs };
+        leave_out_gone(host, tabs, shells, exists);
+    };
+    clean(machine.as_deref(), tabs);
+    for set in away {
+        clean(set.host.as_deref(), &mut set.tabs);
+        set.selected = set.selected.take().filter(|p| set.tabs.contains(p)).or_else(|| set.tabs.first().cloned());
+    }
+    state
 }
 
 /// What open slot `slot` reopens on: its project while it still exists;
@@ -473,6 +514,9 @@ fn reopens_on(slot: &Slot, exists: &dyn Fn(&ProjectKey) -> bool) -> Option<Optio
 ///   frame (`legacy`).
 /// - With no open slot left, one window on `named` or `fallback`, in slot 0.
 ///
+/// A tab whose project no longer `exists` is left out of a window that comes
+/// back ([`without_gone`]).
+///
 /// Empty only when there is no project at all.
 pub fn launch_plan(
     session: Option<&WindowSession>,
@@ -496,6 +540,7 @@ pub fn launch_plan(
                 slot: 0,
                 state: legacy(&project),
                 project: Some(ProjectKey::local(project)),
+                restored: false,
             })
             .into_iter()
             .collect();
@@ -514,8 +559,9 @@ pub fn launch_plan(
             };
             Some(LaunchWindow {
                 slot,
-                state: split_by_machine(s.state.clone(), machine),
+                state: without_gone(split_by_machine(s.state.clone(), machine), exists),
                 project,
+                restored: true,
             })
         })
         .collect();
@@ -542,6 +588,7 @@ pub fn launch_plan(
                     slot: 0,
                     project: Some(project),
                     state: state.unwrap_or_default(),
+                    restored: false,
                 });
             }
         }
@@ -561,21 +608,51 @@ pub fn fresh_plan(named: Option<&str>, fallback: Option<&str>) -> Vec<LaunchWind
             slot: 0,
             project: Some(ProjectKey::local(project)),
             state: WindowState::default(),
+            restored: false,
         })
         .into_iter()
         .collect()
 }
 
-/// Whether a launch's `plan` brings back windows that were open when the
-/// app last ran (`restore-session`): then they open even with no daemon
-/// running (after a reboot, or Quit Shelbi), each window's bootstrap
-/// starting it, rather than the launch window. A first launch, or one with
-/// no window left open, shows the launch window as before.
-pub fn restores_windows(session: Option<&WindowSession>, plan: &[LaunchWindow]) -> bool {
-    let Some(session) = session else {
-        return false;
-    };
-    plan.iter().any(|w| session.slots.get(w.slot).is_some_and(|s| s.open))
+/// What a launch starts on.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LaunchStart {
+    /// These windows. With no daemon running, their bootstrap starts it.
+    Windows(Vec<LaunchWindow>),
+    /// The launch window (`crate::views::launch`).
+    LaunchScreen,
+    /// No project yet: the first launch's setup (`crate::views::prereqs`).
+    FirstLaunch,
+}
+
+/// What a launch with `plan` starts on (`restore-session`):
+///
+/// - Windows that were open when the app last ran come back, with a daemon
+///   running or not (Quit Shelbi, a reboot and `shelbi daemon stop` all leave
+///   none).
+/// - With nothing to bring back, or Restore previous session on launch off,
+///   it goes by `daemon`: the launch window when none is running
+///   (`shelbi_app::launch::route`), else one window on the launch project.
+/// - With the setting off, a project `named` on the command line opens either
+///   way: it was asked for.
+///
+/// `daemon` is asked only when it decides.
+pub fn launch_start(
+    plan: Vec<LaunchWindow>,
+    restore: bool,
+    named: bool,
+    daemon: impl FnOnce() -> LaunchRoute,
+) -> LaunchStart {
+    let restores = restore && plan.iter().any(|w| w.restored);
+    let asked_for = !restore && named && !plan.is_empty();
+    if restores || asked_for {
+        return LaunchStart::Windows(plan);
+    }
+    match daemon() {
+        LaunchRoute::LaunchScreen => LaunchStart::LaunchScreen,
+        _ if plan.is_empty() => LaunchStart::FirstLaunch,
+        _ => LaunchStart::Windows(plan),
+    }
 }
 
 /// Where a project was left, so switching back lands there.
@@ -898,6 +975,7 @@ mod tests {
                 slot: 0,
                 project: Some(ProjectKey::local("web")),
                 state: state(40.0),
+                restored: false,
             }]
         );
         // A project named on the command line wins over the launch project.
@@ -930,11 +1008,13 @@ mod tests {
                     slot: 0,
                     project: Some(ProjectKey::local("web")),
                     state: state(10.0),
+                    restored: true,
                 },
                 LaunchWindow {
                     slot: 2,
                     project: Some(ProjectKey::local("docs")),
                     state: state(30.0),
+                    restored: true,
                 },
             ]
         );
@@ -955,6 +1035,7 @@ mod tests {
                 slot: 0,
                 project: Some(ProjectKey::local("api")),
                 state: state(10.0),
+                restored: false,
             }]
         );
     }
@@ -1045,7 +1126,7 @@ mod tests {
         assert_eq!(opened, [(0, None), (1, Some(ProjectKey::local("api"))), (2, None)]);
         assert_eq!(plan[0].state.shell_tabs.len(), 1, "its shell tabs come with it");
         assert_eq!(plan[0].state.tabs, [ProjectKey::local("web")]);
-        assert!(restores_windows(Some(&session), &plan));
+        assert_eq!(launch_start(plan.clone(), true, false, unasked), LaunchStart::Windows(plan));
         // A project named on the command line still takes the first window.
         let plan = launch_plan(Some(&session), Some("web"), None, &exists, &never);
         assert_eq!(plan[0].project, Some(ProjectKey::local("web")));
@@ -1141,31 +1222,101 @@ mod tests {
                 slot: 0,
                 project: Some(ProjectKey::local("web")),
                 state: WindowState::default(),
+                restored: false,
             }]
         );
         assert_eq!(fresh_plan(Some("api"), Some("web"))[0].project, Some(ProjectKey::local("api")));
         assert!(fresh_plan(None, None).is_empty());
     }
 
+    /// A launch that needn't know whether a daemon runs.
+    fn unasked() -> LaunchRoute {
+        panic!("asked for the daemon")
+    }
+
+    fn stopped() -> LaunchRoute {
+        LaunchRoute::LaunchScreen
+    }
+
+    fn running() -> LaunchRoute {
+        LaunchRoute::Usual
+    }
+
     #[test]
     fn a_launch_restores_windows_only_when_some_were_left_open() {
-        let exists = |_: &ProjectKey| true;
+        let exists = |p: &ProjectKey| p.name != "gone";
         let legacy = |_: &str| WindowState::default();
-        // The first launch after the upgrade: the launch window, as before.
-        let plan = launch_plan(None, None, Some("web"), &exists, &legacy);
-        assert!(!restores_windows(None, &plan));
-        // Every window was closed: the launch window too.
+        let plan_of = |session: Option<&WindowSession>| launch_plan(session, None, Some("web"), &exists, &legacy);
+        // The first launch after the upgrade, every window closed, and one
+        // whose only project is gone: nothing to bring back, so the launch
+        // window, or with a daemon running, the launch project's.
         let closed = WindowSession {
             slots: vec![slot("web", false, 10.0)],
         };
-        let plan = launch_plan(Some(&closed), None, Some("web"), &exists, &legacy);
-        assert!(!restores_windows(Some(&closed), &plan));
+        let gone = WindowSession {
+            slots: vec![slot("gone", true, 10.0)],
+        };
+        for session in [None, Some(&closed), Some(&gone)] {
+            let plan = plan_of(session);
+            assert_eq!(launch_start(plan.clone(), true, false, stopped), LaunchStart::LaunchScreen);
+            assert_eq!(launch_start(plan.clone(), true, false, running), LaunchStart::Windows(plan));
+        }
+        assert_eq!(launch_start(Vec::new(), true, false, running), LaunchStart::FirstLaunch);
         // A window left open: it comes back, daemon or not.
         let open = WindowSession {
             slots: vec![slot("web", true, 10.0)],
         };
-        let plan = launch_plan(Some(&open), None, None, &exists, &legacy);
-        assert!(restores_windows(Some(&open), &plan));
+        let plan = plan_of(Some(&open));
+        assert_eq!(launch_start(plan.clone(), true, false, unasked), LaunchStart::Windows(plan));
+        // Restore off: by the daemon, unless a project was asked for.
+        let fresh = fresh_plan(None, Some("web"));
+        assert_eq!(launch_start(fresh.clone(), false, false, stopped), LaunchStart::LaunchScreen);
+        assert_eq!(launch_start(fresh.clone(), false, false, running), LaunchStart::Windows(fresh));
+        let named = fresh_plan(Some("api"), Some("web"));
+        assert_eq!(launch_start(named.clone(), false, true, unasked), LaunchStart::Windows(named));
+    }
+
+    /// Projects removed since leave the window without them, and each shell
+    /// tab between the same tabs as before: on this Mac's set, shown or
+    /// waiting.
+    #[test]
+    fn a_removed_projects_tab_is_left_out_and_the_shells_keep_their_places() {
+        let never = |_: &str| -> WindowState { panic!("a session never reads the legacy file") };
+        let exists = |p: &ProjectKey| !p.is_local() || !p.name.starts_with("gone");
+        let locals = |names: &[&str]| names.iter().map(|n| ProjectKey::local(*n)).collect::<Vec<_>>();
+        // gone1, web, a shell, gone2, api, a shell, docs.
+        let mut left = slot("web", true, 10.0);
+        left.state.tabs = locals(&["gone1", "web", "gone2", "api", "docs"]);
+        left.state.shell_tabs = vec![shell_tab(2, false), shell_tab(5, false)];
+        let session = WindowSession { slots: vec![left.clone()] };
+        let plan = launch_plan(Some(&session), None, None, &exists, &never);
+        assert_eq!(plan[0].state.tabs, locals(&["web", "api", "docs"]));
+        let places: Vec<usize> = plan[0].state.shell_tabs.iter().map(|s| s.index).collect();
+        assert_eq!(places, [1, 3], "web, shell, api, shell, docs");
+
+        // The same set waiting while the window is on another machine.
+        let far = ProjectKey::remote("devbox", "gone-there");
+        left.project = Some(far.clone());
+        left.state.machine = Some("devbox".into());
+        left.state.away = vec![SavedMachineTabs {
+            host: None,
+            tabs: std::mem::replace(&mut left.state.tabs, vec![far.clone()]),
+            selected: Some(ProjectKey::local("gone2")),
+        }];
+        let session = WindowSession { slots: vec![left] };
+        let plan = launch_plan(Some(&session), None, None, &exists, &never);
+        assert_eq!(plan[0].project, Some(far.clone()));
+        assert_eq!(plan[0].state.tabs, [far], "another machine's project is for its host to say");
+        assert_eq!(plan[0].state.away[0].tabs, locals(&["web", "api", "docs"]));
+        assert_eq!(plan[0].state.away[0].selected, Some(ProjectKey::local("web")));
+        let places: Vec<usize> = plan[0].state.shell_tabs.iter().map(|s| s.index).collect();
+        assert_eq!(places, [1, 3]);
+    }
+
+    #[test]
+    fn a_closed_windows_fallback_keeps_its_frame_and_none_of_its_shells() {
+        let exists = |_: &ProjectKey| true;
+        let legacy = |_: &str| WindowState::default();
         // The fallback window over a closed slot 0 keeps its frame and tabs,
         // never the shells that ended with it.
         let mut closed_shells = slot("web", false, 10.0);

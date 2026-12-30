@@ -611,9 +611,10 @@ pub struct DesktopConfig {
 
     /// Whether the desktop app brings back the previous session when it
     /// launches (`restore-session`): every window that was open, its
-    /// project tabs and its shell tabs. Off, a launch opens one window on
-    /// the launch project and neither restores nor saves the window session,
-    /// so what was saved stays as it was. Unset means on; only `false` is
+    /// project tabs and its shell tabs. Off, a launch opens one window
+    /// (the launch window with no daemon running, else one on the launch
+    /// project) and neither restores nor saves the window session, so what
+    /// was saved stays as it was. Unset means on; only `false` is
     /// written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_session: Option<bool>,

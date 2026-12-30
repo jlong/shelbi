@@ -93,7 +93,7 @@ use crate::feeds::FeedHub;
 use crate::projects::Catalog;
 use crate::refresh::ControlWatcher;
 use crate::tab_order::Arrangements;
-use crate::window_state::{launch_plan, WindowSession, WindowState};
+use crate::window_state::{launch_plan, LaunchStart, WindowSession, WindowState};
 
 /// What the command line asked for.
 enum Mode {
@@ -374,24 +374,17 @@ fn main() {
     // The windows to open: local reads before any window exists (the spike
     // has none). The window slots, else (the first launch after the
     // upgrade) one window on the launch project with its old frame.
-    // Where the app starts: with no daemon running, the launch window
-    // (`shelbi_app::launch::route`; the probe never starts one). Windows
-    // that were open when the app last ran come back all the same (a
-    // reboot or Quit Shelbi stopped the daemon): each one's bootstrap
-    // starts it (`restore-session`).
-    let (session, plan, route, restore) = match mode {
+    // Where the app starts (`window_state::launch_start`): the windows that
+    // were open when it last ran, daemon or not (a reboot or Quit Shelbi
+    // stopped it: each one's bootstrap starts it), else by the daemon
+    // (`shelbi_app::launch::route`; the probe never starts one).
+    let (session, start, restore) = match mode {
         Mode::App => {
             let restore = restores_session();
-            let (session, plan) = read_launch_plan_as(restore);
-            // Restore off opens its one window, daemon or not.
-            let route = if !plan.is_empty() && (!restore || window_state::restores_windows(session.as_ref(), &plan)) {
-                LaunchRoute::Usual
-            } else {
-                launch_route()
-            };
-            (session.unwrap_or_default(), plan, route, restore)
+            let (session, start) = read_launch_start(restore, projects::named_project().as_deref());
+            (session, start, restore)
         }
-        _ => (WindowSession::default(), Vec::new(), LaunchRoute::Usual, true),
+        _ => (WindowSession::default(), LaunchStart::Windows(Vec::new()), true),
     };
 
     gpui_platform::application()
@@ -497,29 +490,31 @@ fn main() {
             // project window shows the notice when there is.
             views::update::spawn_check(cx);
 
-            // No daemon running: the launch window (the projects here, the
-            // recent remote sessions, Add project, Connect to remote).
-            //
             // Every launch checks the tools Shelbi depends on (git, gh, a
             // coding agent, brew): quietly behind the usual windows, the
             // requirements window only when one is missing.
-            if route == LaunchRoute::LaunchScreen {
-                tracing::info!("no daemon running: the launch window");
-                views::launch::show(cx);
-                views::prereqs::check_in_background(cx);
-                return;
+            match start {
+                // Nothing to bring back and no daemon running: the launch
+                // window (the projects here, the recent remote sessions, Add
+                // project, Connect to remote).
+                LaunchStart::LaunchScreen => {
+                    tracing::info!("no daemon running and no window to restore: the launch window");
+                    views::launch::show(cx);
+                }
+                // No project yet: the first launch checks the tools (the
+                // requirements window, which goes on by itself when they're
+                // all there), then for the CLI (installing it when there is
+                // none), then becomes the Add Project wizard (closing it, the
+                // last window, quits).
+                LaunchStart::FirstLaunch => {
+                    views::prereqs::show_first_launch(cx);
+                    return;
+                }
+                LaunchStart::Windows(plan) => {
+                    app::open_launch_windows(plan, cx);
+                    cx.activate(true);
+                }
             }
-            // No project yet: the first launch checks the tools (the
-            // requirements window, which goes on by itself when they're all
-            // there), then for the CLI (installing it when there is none),
-            // then becomes the Add Project wizard (closing it, the last
-            // window, quits).
-            if plan.is_empty() {
-                views::prereqs::show_first_launch(cx);
-                return;
-            }
-            app::open_launch_windows(plan, cx);
-            cx.activate(true);
             views::prereqs::check_in_background(cx);
         });
 }
@@ -527,7 +522,16 @@ fn main() {
 /// The windows a launch opens now, and the saved window slots they came
 /// from: local reads (the slots, the project list), no daemon.
 pub(crate) fn read_launch_plan() -> (Option<WindowSession>, Vec<window_state::LaunchWindow>) {
-    read_launch_plan_as(restores_session())
+    read_launch_plan_as(restores_session(), projects::named_project().as_deref())
+}
+
+/// The saved window slots, and what the launch starts on, with Restore
+/// previous session on launch `restore` and the project `named` on the
+/// command line: local reads and a probe for the daemon, which starts none.
+fn read_launch_start(restore: bool, named: Option<&str>) -> (WindowSession, LaunchStart) {
+    let (session, plan) = read_launch_plan_as(restore, named);
+    let start = window_state::launch_start(plan, restore, named.is_some(), launch_route);
+    (session.unwrap_or_default(), start)
 }
 
 /// Whether Settings ▸ General's Restore previous session on launch is on
@@ -540,29 +544,29 @@ fn restores_session() -> bool {
 /// [`read_launch_plan`] with Restore previous session on launch `restore`:
 /// off, one fresh window on the launch project, the saved slots read (they
 /// stay in the app's session, written back untouched) but not reopened.
-fn read_launch_plan_as(restore: bool) -> (Option<WindowSession>, Vec<window_state::LaunchWindow>) {
+fn read_launch_plan_as(restore: bool, named: Option<&str>) -> (Option<WindowSession>, Vec<window_state::LaunchWindow>) {
     let session = WindowSession::load();
+    let fallback = projects::launch_project();
     if !restore {
-        let plan = window_state::fresh_plan(projects::named_project().as_deref(), projects::launch_project().as_deref());
-        return (session, plan);
+        return (session, window_state::fresh_plan(named, fallback.as_deref()));
     }
-    let named = projects::named_project();
-    let known = projects::project_names();
     let plan = launch_plan(
         session.as_ref(),
-        named.as_deref(),
-        projects::launch_project().as_deref(),
-        // A project here reopens while it is still registered; one on another
-        // machine always does (its host opens in its tab, and says there
-        // when it can't: `mixed-host-tabs`).
-        &|p: &shelbi_app::source::ProjectKey| !p.is_local() || known.contains(&p.name),
+        named,
+        fallback.as_deref(),
+        // A project here reopens while it is still registered, its config
+        // readable or not (its tab says what is wrong with it); one on
+        // another machine always does (its host opens in its tab, and says
+        // there when it can't: `mixed-host-tabs`).
+        &|p: &shelbi_app::source::ProjectKey| !p.is_local() || launch_route::project_registered(&p.name),
         &WindowState::load_legacy,
     );
     (session, plan)
 }
 
-/// The desktop's start ([`launch_route::route`]): the launch window when no
-/// daemon is running, else the usual restore.
+/// Where the desktop starts with no window to bring back
+/// ([`launch_route::route`]): the launch window when no daemon is running,
+/// else a window on the launch project.
 fn launch_route() -> LaunchRoute {
     launch_route::route(Client::Desktop, launch_route::daemon_state(), None)
 }

@@ -563,6 +563,7 @@ mod tests {
             slot: 0,
             project: Some(ProjectKey::local("shelbi")),
             state: WindowState::default(),
+            restored: true,
         }];
         let mut r = rig(cx, plan.clone());
         r.send(BootstrapState::Ready(crate::app::inert_ready()));
