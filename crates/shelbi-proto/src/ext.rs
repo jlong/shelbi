@@ -19,6 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::clipboard::{ClipboardCancel, ClipboardReply, ClipboardRequest};
 use crate::error::ProtoError;
 use crate::frame::{Frame, FrameType};
 use crate::message::ClientColors;
@@ -63,6 +64,12 @@ pub enum ExtType {
     Colors = 0x8e,
     /// [`EventForeground`] — pushed: another program is in the foreground.
     EventForeground = 0x8f,
+    /// [`ClipboardRequest`] — a program's, or the session's on its behalf.
+    ClipboardRequest = 0x90,
+    /// [`ClipboardReply`] — the answer to one.
+    ClipboardReply = 0x91,
+    /// [`ClipboardCancel`] — the session takes one back.
+    ClipboardCancel = 0x92,
 }
 
 impl ExtType {
@@ -85,6 +92,9 @@ impl ExtType {
             0x8d => Self::CwdData,
             0x8e => Self::Colors,
             0x8f => Self::EventForeground,
+            0x90 => Self::ClipboardRequest,
+            0x91 => Self::ClipboardReply,
+            0x92 => Self::ClipboardCancel,
             _ => return None,
         })
     }
@@ -297,6 +307,14 @@ pub enum ExtFrame {
     Colors(ClientColors),
     /// Pushed foreground-program event.
     EventForeground(EventForeground),
+    /// `clipboard-request`. Sent to a session that announced
+    /// [`CLIPBOARD`](crate::capability::CLIPBOARD), and to a client that
+    /// announced [`CLIPBOARD_HOST`](crate::capability::CLIPBOARD_HOST).
+    ClipboardRequest(ClipboardRequest),
+    /// `clipboard-reply`.
+    ClipboardReply(ClipboardReply),
+    /// `clipboard-cancel`.
+    ClipboardCancel(ClipboardCancel),
 }
 
 impl ExtFrame {
@@ -319,6 +337,9 @@ impl ExtFrame {
             ExtFrame::CwdData(_) => ExtType::CwdData,
             ExtFrame::Colors(_) => ExtType::Colors,
             ExtFrame::EventForeground(_) => ExtType::EventForeground,
+            ExtFrame::ClipboardRequest(_) => ExtType::ClipboardRequest,
+            ExtFrame::ClipboardReply(_) => ExtType::ClipboardReply,
+            ExtFrame::ClipboardCancel(_) => ExtType::ClipboardCancel,
         }
     }
 
@@ -335,6 +356,9 @@ impl ExtFrame {
             ExtFrame::CwdData(m) => serde_json::to_vec(m)?,
             ExtFrame::Colors(m) => serde_json::to_vec(m)?,
             ExtFrame::EventForeground(m) => serde_json::to_vec(m)?,
+            ExtFrame::ClipboardRequest(m) => serde_json::to_vec(m)?,
+            ExtFrame::ClipboardReply(m) => serde_json::to_vec(m)?,
+            ExtFrame::ClipboardCancel(m) => serde_json::to_vec(m)?,
             // Binary, not JSON: `[seq: u64 BE][replay bytes]` (see [`Resync`]).
             ExtFrame::Resync(m) => {
                 let mut buf = Vec::with_capacity(8 + m.replay.len());
@@ -414,6 +438,9 @@ impl ExtFrame {
             ExtType::CwdData => ExtFrame::CwdData(serde_json::from_slice(payload)?),
             ExtType::Colors => ExtFrame::Colors(serde_json::from_slice(payload)?),
             ExtType::EventForeground => ExtFrame::EventForeground(serde_json::from_slice(payload)?),
+            ExtType::ClipboardRequest => ExtFrame::ClipboardRequest(serde_json::from_slice(payload)?),
+            ExtType::ClipboardReply => ExtFrame::ClipboardReply(serde_json::from_slice(payload)?),
+            ExtType::ClipboardCancel => ExtFrame::ClipboardCancel(serde_json::from_slice(payload)?),
         };
         Ok((frame, total))
     }
@@ -541,6 +568,18 @@ mod tests {
                 executable: Some("vim".into()),
             }),
         }));
+        let text = || crate::ClipboardText::new("caf\u{e9}\n\u{1f980}\ttab");
+        for op in [
+            crate::ClipboardOp::Copy { text: text() },
+            crate::ClipboardOp::Read,
+            crate::ClipboardOp::Refused { what: crate::Osc52Refusal::Read },
+        ] {
+            roundtrip(ExtFrame::ClipboardRequest(ClipboardRequest { id: 9, op }));
+        }
+        roundtrip(ExtFrame::ClipboardReply(
+            ClipboardReply::read(9, text().into_string()).with_note(Some("a note".into())),
+        ));
+        roundtrip(ExtFrame::ClipboardCancel(ClipboardCancel { id: 9 }));
     }
 
     /// A newer session may answer with a source this client has never heard
@@ -585,12 +624,12 @@ mod tests {
 
     #[test]
     fn ext_type_bytes_are_all_in_the_capability_range() {
-        for b in 0x80u8..=0x8f {
+        for b in 0x80u8..=0x92 {
             let ty = ExtType::from_u8(b).unwrap();
             assert_eq!(ty as u8, b);
             assert!(ty as u8 >= FrameType::CAPABILITY_BASE);
         }
-        assert!(ExtType::from_u8(0x90).is_none());
+        assert!(ExtType::from_u8(0x93).is_none());
     }
 
     #[test]

@@ -1275,7 +1275,7 @@ pub fn attach(host: &Host, name: &str) -> std::result::Result<RemoteAttach, Remo
     };
     with_channel_for(host, &bin, asker, |ch| {
         let stream = ch.open(&session.short_id)?;
-        let (conn, events) = Connection::connect(Box::new(stream), None, capability::ALL)?;
+        let (conn, events) = Connection::connect(Box::new(stream), None, capability::VIEWER)?;
         let (cols, rows) = match conn.info() {
             Ok(info) => (info.cols.max(1), info.rows.max(1)),
             Err(_) => (80, 24),

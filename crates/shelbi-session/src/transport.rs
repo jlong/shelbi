@@ -24,7 +24,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use shelbi_proto::{
-    decode_any, AnyFrame, ExtFrame, Frame, Hello, InfoData, Resync, SnapshotData,
+    decode_any, AnyFrame, ClipboardOutcome, ClipboardReply, ExtFrame, Frame, Hello, InfoData, Resync, SnapshotData,
 };
 
 use crate::session::Shared;
@@ -90,6 +90,7 @@ const CAP_EVENT_RESIZED: u16 = 1 << 3;
 const CAP_RESYNC: u16 = 1 << 4;
 const CAP_KEEPALIVE: u16 = 1 << 5;
 const CAP_EVENT_FOREGROUND: u16 = 1 << 6;
+const CAP_CLIPBOARD_HOST: u16 = 1 << 7;
 
 fn caps_from_list(list: &[String]) -> u16 {
     use shelbi_proto::capability as cap;
@@ -103,6 +104,7 @@ fn caps_from_list(list: &[String]) -> u16 {
             cap::RESYNC => CAP_RESYNC,
             cap::KEEPALIVE => CAP_KEEPALIVE,
             cap::EVENT_FOREGROUND => CAP_EVENT_FOREGROUND,
+            cap::CLIPBOARD_HOST => CAP_CLIPBOARD_HOST,
             _ => 0,
         };
     }
@@ -128,6 +130,8 @@ struct Outbox {
 pub struct ClientChannel {
     /// Stable id, used to deregister and to track the active (sizing) client.
     pub id: u64,
+    /// The process on the other end, when the kernel says.
+    peer: Option<i32>,
     caps: AtomicU16,
     /// Whether this client is subscribed to the output stream (`attach`).
     attached: std::sync::atomic::AtomicBool,
@@ -138,9 +142,10 @@ pub struct ClientChannel {
 }
 
 impl ClientChannel {
-    fn new(id: u64) -> Self {
+    pub(crate) fn new(id: u64, peer: Option<i32>) -> Self {
         Self {
             id,
+            peer,
             caps: AtomicU16::new(0),
             attached: std::sync::atomic::AtomicBool::new(false),
             foreground_due: std::sync::atomic::AtomicBool::new(false),
@@ -149,7 +154,7 @@ impl ClientChannel {
         }
     }
 
-    fn set_caps(&self, list: &[String]) {
+    pub(crate) fn set_caps(&self, list: &[String]) {
         self.caps.store(caps_from_list(list), Ordering::Relaxed);
     }
 
@@ -186,6 +191,18 @@ impl ClientChannel {
         if let Ok(bytes) = ExtFrame::EventForeground(event).encode() {
             self.enqueue_priority(&bytes);
         }
+    }
+
+    /// Whether this client can reach a clipboard and ask its user about it.
+    pub(crate) fn is_clipboard_host(&self) -> bool {
+        self.has(CAP_CLIPBOARD_HOST)
+    }
+
+    /// The frames queued for it, decoded.
+    #[cfg(test)]
+    pub(crate) fn take_queued(&self) -> Vec<AnyFrame> {
+        let queued = std::mem::take(&mut self.out.lock().unwrap().queue);
+        queued.iter().map(|bytes| decode_any(bytes).unwrap().0).collect()
     }
 
     /// Enqueue an output-stream frame, honoring backpressure. On overflow the
@@ -250,7 +267,19 @@ pub struct ClientRegistry {
 }
 
 impl ClientRegistry {
-    fn register(&self, ch: Arc<ClientChannel>) {
+    /// The attached client `id`.
+    pub(crate) fn get(&self, id: u64) -> Option<Arc<ClientChannel>> {
+        self.clients.lock().unwrap().iter().find(|c| c.id == id && c.is_attached()).cloned()
+    }
+
+    /// The attached client, when there is exactly one.
+    pub(crate) fn only_attached(&self) -> Option<Arc<ClientChannel>> {
+        let clients = self.clients.lock().unwrap();
+        let mut attached = clients.iter().filter(|c| c.is_attached());
+        attached.next().filter(|_| attached.next().is_none()).cloned()
+    }
+
+    pub(crate) fn register(&self, ch: Arc<ClientChannel>) {
         self.clients.lock().unwrap().push(ch);
     }
 
@@ -388,7 +417,8 @@ impl ClientRegistry {
 /// disconnects). Registers the client, spawns its writer thread, and handles
 /// request frames on this thread.
 pub fn serve_client(stream: UnixStream, shared: Arc<Shared>) {
-    let ch = Arc::new(ClientChannel::new(shared.clients.next_id()));
+    let peer = crate::procinfo::peer_pid(&stream);
+    let ch = Arc::new(ClientChannel::new(shared.clients.next_id(), peer));
     shared.clients.register(ch.clone());
 
     let write_half = match stream.try_clone() {
@@ -591,7 +621,7 @@ fn handle_frame(frame: AnyFrame, shared: &Arc<Shared>, ch: &Arc<ClientChannel>) 
         }
         AnyFrame::Core(Frame::Attach(_)) => shared.attach(ch),
         AnyFrame::Core(Frame::Input(input)) => {
-            shared.on_input(ch.id);
+            took_control(shared, ch);
             shared.write_to_child(&input.data);
         }
         AnyFrame::Core(Frame::Resize(r)) => shared.on_resize(ch.id, r.cols, r.rows),
@@ -614,12 +644,23 @@ fn handle_frame(frame: AnyFrame, shared: &Arc<Shared>, ch: &Arc<ClientChannel>) 
             }
         }
         AnyFrame::Ext(ExtFrame::Paste(p)) => {
-            shared.on_input(ch.id);
+            took_control(shared, ch);
             shared.paste(&p.text);
         }
         AnyFrame::Ext(ExtFrame::SetMeta(m)) => shared.set_meta(m.name, m.task),
         AnyFrame::Ext(ExtFrame::Detach) => shared.detach(ch),
         AnyFrame::Ext(ExtFrame::Colors(colors)) => shared.report_colors(ch.id, colors),
+        AnyFrame::Ext(ExtFrame::ClipboardRequest(request)) => {
+            if shared.runs_here(ch.peer) {
+                shared.clipboard.ask(&shared.clients, Some((ch.clone(), request.id)), request.op);
+            } else {
+                let refused = ClipboardReply::new(request.id, ClipboardOutcome::NotThisPane);
+                if let Ok(bytes) = ExtFrame::ClipboardReply(refused).encode() {
+                    ch.enqueue_priority(&bytes);
+                }
+            }
+        }
+        AnyFrame::Ext(ExtFrame::ClipboardReply(reply)) => shared.clipboard.answer(ch.id, reply),
         AnyFrame::Ext(ExtFrame::Ping) => {
             if let Ok(bytes) = ExtFrame::Pong.encode() {
                 ch.enqueue_priority(&bytes);
@@ -628,6 +669,15 @@ fn handle_frame(frame: AnyFrame, shared: &Arc<Shared>, ch: &Arc<ClientChannel>) 
         // Everything else is a reply/event/pong the server never receives, or a
         // frame it does not act on: ignore.
         _ => {}
+    }
+}
+
+/// `ch` sent input: the PTY follows its size, and a clipboard request from the
+/// pane goes to it.
+fn took_control(shared: &Shared, ch: &ClientChannel) {
+    shared.on_input(ch.id);
+    if ch.is_attached() {
+        shared.clipboard.took_control(&shared.clients, ch.id);
     }
 }
 
@@ -726,7 +776,7 @@ mod tests {
         // without a reader: the write is forced to block on the silent peer.
         shrink_buffer(&session_side, SEND_BUFFER);
         shrink_buffer(&client_side, RECV_BUFFER);
-        let ch = Arc::new(ClientChannel::new(1));
+        let ch = Arc::new(ClientChannel::new(1, None));
         ch.mark_attached(true);
 
         // Queue well past the (now tiny) socket buffer, so the writer is
@@ -770,7 +820,7 @@ mod tests {
         // condvar with nothing to send, must wake and return as soon as the
         // channel is closed — never wait out the write timeout.
         let (session_side, client_side) = UnixStream::pair().unwrap();
-        let ch = Arc::new(ClientChannel::new(2));
+        let ch = Arc::new(ClientChannel::new(2, None));
         let shutdown_half = session_side.try_clone().ok();
         let writer = {
             let ch = ch.clone();

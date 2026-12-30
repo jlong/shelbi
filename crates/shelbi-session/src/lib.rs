@@ -26,6 +26,8 @@
 //!   thing that answers cursor/DA/color queries, with no client attached).
 //! - [`emulator`] — the headless `alacritty_terminal` emulator, kitty keyboard
 //!   protocol enabled, 10,000 lines of scrollback.
+//! - [`clipboard`]: the clipboard of the device showing the pane, for the
+//!   programs in it (`shelbi clipboard`, OSC 52).
 //! - [`history`] — the bounded recent-bytes ring and the optional raw output log.
 //! - [`capture`] — the opt-in, timestamped PTY capture (output, input,
 //!   resizes, attaches) for finding a rendering glitch after the fact; on
@@ -57,6 +59,7 @@ pub mod capture;
 pub mod capture_show;
 #[cfg(windows)]
 pub mod conhost;
+pub mod clipboard;
 pub mod cwd;
 pub mod daemon_watchdog;
 pub mod emulator;

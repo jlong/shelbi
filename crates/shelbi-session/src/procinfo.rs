@@ -293,6 +293,92 @@ fn cwd_lookup(_pid: i32) -> Option<std::path::PathBuf> {
     None
 }
 
+/// The process on the other end of a local socket, `None` when the kernel
+/// doesn't say. Always `None` on Windows.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn peer_pid(stream: &shelbi_core::platform::ipc::UnixStream) -> Option<i32> {
+    use std::os::unix::io::AsRawFd;
+
+    #[cfg(target_os = "linux")]
+    let (level, option, mut value) =
+        (libc::SOL_SOCKET, libc::SO_PEERCRED, libc::ucred { pid: 0, uid: 0, gid: 0 });
+    #[cfg(target_os = "macos")]
+    let (level, option, mut value) = (libc::SOL_LOCAL, libc::LOCAL_PEERPID, 0 as libc::pid_t);
+    let size = std::mem::size_of_val(&value) as libc::socklen_t;
+    let mut len = size;
+    // SAFETY: the descriptor is open for as long as `stream` is borrowed, and
+    // the kernel writes at most `len` bytes into `value`, which is ours.
+    let ok = unsafe {
+        libc::getsockopt(stream.as_raw_fd(), level, option, std::ptr::from_mut(&mut value).cast(), &mut len)
+    };
+    #[cfg(target_os = "linux")]
+    let pid = value.pid;
+    #[cfg(target_os = "macos")]
+    let pid = value;
+    (ok == 0 && len == size && pid > 0).then_some(pid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn peer_pid(_stream: &shelbi_core::platform::ipc::UnixStream) -> Option<i32> {
+    None
+}
+
+/// How far up from a process [`runs_under`] looks.
+#[cfg(unix)]
+const MAX_ANCESTORS: usize = 64;
+
+/// Whether process `pid` belongs to the terminal whose child is `root` (the
+/// leader of its session): it is in that session, or descends from `root` (an
+/// agent starts its commands in sessions of their own). A `pid` nobody could
+/// tell doesn't.
+#[cfg(unix)]
+pub fn runs_under(pid: Option<i32>, root: i32) -> bool {
+    let Some(pid) = pid.filter(|pid| *pid > 0 && root > 1) else {
+        return false;
+    };
+    // SAFETY: `getsid` takes a plain pid and returns -1 for one that is gone.
+    if unsafe { libc::getsid(pid) } == root {
+        return true;
+    }
+    std::iter::successors(Some(pid), |pid| parent_pid(*pid).filter(|parent| *parent > 1))
+        .take(MAX_ANCESTORS)
+        .any(|pid| pid == root)
+}
+
+/// Windows doesn't say who is on the other end of a socket: whoever can open
+/// this one (it is in the user's own folder) is taken at their word.
+#[cfg(windows)]
+pub fn runs_under(_pid: Option<i32>, _root: i32) -> bool {
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn parent_pid(pid: i32) -> Option<i32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // `pid (command) state ppid ...`, and the command can hold anything.
+    stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[cfg(target_os = "macos")]
+fn parent_pid(pid: i32) -> Option<i32> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `proc_pidinfo` writes at most `size` bytes into the zeroed buffer
+    // we own and returns how many it wrote; anything short of a whole struct is
+    // treated as failure before the buffer is read.
+    let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size) };
+    if n != size {
+        return None;
+    }
+    // SAFETY: fully written above (and zeroed before that).
+    i32::try_from(unsafe { info.assume_init() }.pbi_ppid).ok()
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn parent_pid(_pid: i32) -> Option<i32> {
+    None
+}
+
 /// Cut `s` to at most `max` bytes on a char boundary, marking the cut.
 fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
@@ -375,6 +461,34 @@ mod tests {
         use std::os::unix::io::AsRawFd;
         assert_eq!(foreground_pgrp(file.as_raw_fd()), None);
         assert_eq!(foreground_pgrp(-1), None);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn a_process_belongs_to_the_terminal_it_descends_from() {
+        use std::os::unix::process::CommandExt;
+        let ours = std::process::id() as i32;
+        let (one, two) = shelbi_core::platform::ipc::UnixStream::pair().unwrap();
+        assert_eq!(peer_pid(&one), Some(ours));
+        drop(two);
+        // In a session of its own, as an agent's commands are.
+        let mut command = std::process::Command::new("sleep");
+        command.arg("30");
+        // SAFETY: `setsid` is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            })
+        };
+        let mut child = command.spawn().unwrap();
+        let pid = child.id() as i32;
+        assert!(runs_under(Some(pid), ours), "a descendant");
+        assert!(runs_under(Some(pid), pid), "the child itself");
+        assert!(!runs_under(Some(ours), pid), "its parent isn't in it");
+        assert!(!runs_under(None, ours));
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]

@@ -49,7 +49,7 @@ pub use icon::{IconSetting, ProjectIcon};
 pub use integration::{CapabilityLadder, IntegrationMode};
 pub use login_env::{
     build_session_env, capture_env_bounded, current_shelbi_exe, login_shell_env,
-    pin_shelbi_binary, scrub_project_scoped, session_child_env, session_child_env_for, PROJECT_SCOPED_VARS,
+    pin_shelbi_binary, scrub_project_scoped, session_child_env, session_child_env_for, PROJECT_SCOPED_VARS, SESSION_SOCK_VAR,
     SCRUBBED_TERMINAL_VARS, SHELBI_BIN_VAR,
 };
 pub use model::{

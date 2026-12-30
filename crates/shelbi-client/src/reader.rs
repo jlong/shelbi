@@ -38,6 +38,8 @@ pub(crate) enum Reply {
     Info(shelbi_proto::InfoData),
     /// Reply to a `cwd` request.
     Cwd(shelbi_proto::CwdData),
+    /// Reply to a clipboard request this end made.
+    Clipboard(shelbi_proto::ClipboardReply),
 }
 
 /// Something the reader delivers to the client: a chunk of output, a pushed
@@ -90,6 +92,14 @@ pub enum SessionEvent {
     /// the shell itself is. Sent on attach and on every change, by a session
     /// that has the `event-foreground` capability.
     Foreground(Option<shelbi_proto::ForegroundProgram>),
+    /// A program in the pane asks something of this client's clipboard. Sent
+    /// only to a client that announced
+    /// [`CLIPBOARD_HOST`](shelbi_proto::capability::CLIPBOARD_HOST), which
+    /// answers every one
+    /// ([`Connection::answer_clipboard`](crate::Connection::answer_clipboard)).
+    ClipboardRequest(shelbi_proto::ClipboardRequest),
+    /// The clipboard request with this id is off: whoever asked is gone.
+    ClipboardCancel(u64),
     /// The child exited; the stream is finished and the reader thread ends.
     Exited(shelbi_proto::Exited),
 }
@@ -222,6 +232,21 @@ fn route(
         }
         AnyFrame::Ext(ExtFrame::CwdData(c)) => {
             if replies.send(Reply::Cwd(c)).is_err() {
+                return Break(());
+            }
+        }
+        AnyFrame::Ext(ExtFrame::ClipboardReply(r)) => {
+            if replies.send(Reply::Clipboard(r)).is_err() {
+                return Break(());
+            }
+        }
+        AnyFrame::Ext(ExtFrame::ClipboardRequest(r)) => {
+            if events.send(SessionEvent::ClipboardRequest(r)).is_err() {
+                return Break(());
+            }
+        }
+        AnyFrame::Ext(ExtFrame::ClipboardCancel(c)) => {
+            if events.send(SessionEvent::ClipboardCancel(c.id)).is_err() {
                 return Break(());
             }
         }

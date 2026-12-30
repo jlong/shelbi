@@ -33,7 +33,7 @@ use std::time::Duration;
 use shelbi_core::platform::ipc::UnixStream;
 
 use shelbi_proto::{
-    capability, ClientColors, Cwd, CwdData, ExtFrame, Frame, Hello, Info, Input, Kill, Resize,
+    capability, ClientColors, ClipboardOp, ClipboardReply, ClipboardRequest, Cwd, CwdData, ExtFrame, Frame, Hello, Info, Input, Kill, Resize,
     SetMeta, Snapshot, SnapshotData, PROTOCOL_VERSION,
 };
 
@@ -290,15 +290,20 @@ impl Connection {
 
     /// Send a request and wait for its reply ([`REPLY_TIMEOUT`]), serialized against other requests.
     fn request(&self, bytes: &[u8]) -> Result<Reply, ClientError> {
+        self.request_within(bytes, self.reply_timeout)
+    }
+
+    /// [`request`](Self::request), waiting `timeout`.
+    fn request_within(&self, bytes: &[u8], timeout: Duration) -> Result<Reply, ClientError> {
         let mut replies = self.replies.lock().map_err(|_| ClientError::ReaderGone)?;
         let rx = replies.as_ref().ok_or(ClientError::ReaderGone)?;
         self.send(bytes)?;
-        match rx.recv_timeout(self.reply_timeout) {
+        match rx.recv_timeout(timeout) {
             Ok(reply) => Ok(reply),
             Err(RecvTimeoutError::Disconnected) => Err(ClientError::ReaderGone),
             Err(RecvTimeoutError::Timeout) => {
                 *replies = None;
-                Err(ClientError::NoReply(self.reply_timeout))
+                Err(ClientError::NoReply(timeout))
             }
         }
     }
@@ -351,6 +356,30 @@ impl Connection {
         }
     }
 
+    /// Ask for the clipboard of the device this pane is shown on, as a program
+    /// that runs in it: copy a text there, or read it once its user agrees.
+    /// Blocks until the client that controls the pane has answered, or
+    /// `timeout`, which it may take a user to. Dropping the connection takes the
+    /// request back.
+    ///
+    /// Requires the `clipboard` capability: an older session has nobody to
+    /// pass the request to.
+    pub fn clipboard(&self, op: ClipboardOp, timeout: Duration) -> Result<ClipboardReply, ClientError> {
+        if !self.supports(capability::CLIPBOARD) {
+            return Err(ClientError::Unsupported(capability::CLIPBOARD));
+        }
+        let request = ClipboardRequest { id: 1, op };
+        match self.request_within(&ExtFrame::ClipboardRequest(request).encode()?, timeout)? {
+            Reply::Clipboard(reply) => Ok(reply),
+            Reply::Snapshot(_) | Reply::Info(_) | Reply::Cwd(_) => Err(ClientError::UnexpectedEof),
+        }
+    }
+
+    /// Answer a [`SessionEvent::ClipboardRequest`].
+    pub fn answer_clipboard(&self, reply: ClipboardReply) -> Result<(), ClientError> {
+        self.send(&ExtFrame::ClipboardReply(reply).encode()?)
+    }
+
     /// Make this client the session's active (sizing) client, so the PTY
     /// follows the viewport it last reported, without sending a key: an empty
     /// [`Input`], which the session counts as activity and writes nothing for.
@@ -371,7 +400,7 @@ impl Connection {
     pub fn snapshot(&self, history_lines: Option<u32>) -> Result<SnapshotData, ClientError> {
         match self.request(&Frame::Snapshot(Snapshot { history_lines }).encode()?)? {
             Reply::Snapshot(s) => Ok(s),
-            Reply::Info(_) | Reply::Cwd(_) => Err(ClientError::UnexpectedEof),
+            Reply::Info(_) | Reply::Cwd(_) | Reply::Clipboard(_) => Err(ClientError::UnexpectedEof),
         }
     }
 
@@ -383,7 +412,7 @@ impl Connection {
         }
         match self.request(&ExtFrame::Info(Info::default()).encode()?)? {
             Reply::Info(i) => Ok(i),
-            Reply::Snapshot(_) | Reply::Cwd(_) => Err(ClientError::UnexpectedEof),
+            Reply::Snapshot(_) | Reply::Cwd(_) | Reply::Clipboard(_) => Err(ClientError::UnexpectedEof),
         }
     }
 
@@ -396,7 +425,7 @@ impl Connection {
         }
         match self.request(&ExtFrame::Cwd(Cwd::default()).encode()?)? {
             Reply::Cwd(c) => Ok(c),
-            Reply::Snapshot(_) | Reply::Info(_) => Err(ClientError::UnexpectedEof),
+            Reply::Snapshot(_) | Reply::Info(_) | Reply::Clipboard(_) => Err(ClientError::UnexpectedEof),
         }
     }
 

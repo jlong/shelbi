@@ -243,7 +243,7 @@ impl Connector for TerminalConnector {
         };
         let deadline = Instant::now() + BIND_DEADLINE;
         let (conn, events) = loop {
-            match Connection::open(&sock, None, capability::ALL) {
+            match Connection::open(&sock, None, capability::VIEWER) {
                 Ok(opened) => break opened,
                 Err(ClientError::Io(e))
                     if matches!(

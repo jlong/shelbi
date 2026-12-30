@@ -39,6 +39,7 @@
 //! [`shelbi-term`]: https://docs.rs/shelbi-term
 
 pub mod capability;
+pub mod clipboard;
 pub mod control;
 pub mod error;
 pub mod ext;
@@ -46,6 +47,10 @@ pub mod frame;
 pub mod message;
 pub mod relay;
 
+pub use clipboard::{
+    ClipboardCancel, ClipboardOp, ClipboardOutcome, ClipboardReply, ClipboardRequest, ClipboardText, Osc52Refusal,
+    MAX_CLIPBOARD_BYTES,
+};
 pub use error::ProtoError;
 pub use ext::{
     decode_any, AnyFrame, Cwd, CwdData, CwdSource, EventForeground, EventResized, EventTitle, ExtFrame,
