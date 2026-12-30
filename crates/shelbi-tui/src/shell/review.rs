@@ -48,12 +48,14 @@ use ratatui::Frame;
 use shelbi_app::review::diff_load::{
     DiffLoad, DiffLoadView, DiffSeen, DIFF_FAILED_TITLE, DIFF_RETRY_LABEL, LOADING_DIFF,
 };
+use shelbi_app::toast::Toast;
 use shelbi_app::{ReviewRole, ReviewSessionOp};
 use shelbi_state::IssueFile;
 use shelbi_term::Size;
 
 use crate::review_panel::{render_full, PanelEffect, ReviewPanel};
 
+use super::clipboard::OuterClipboard;
 use super::diff_view::{DiffOpener, DiffOut, DiffSetup, DiffView};
 use super::session::{Connector, MainState, SessionManager, SessionRef};
 use crate::theme::palette;
@@ -609,6 +611,14 @@ impl ReviewInterface {
         self.content.pump_output(ring)
     }
 
+    /// Settle what programs in the content view asked of the clipboard.
+    /// `in_front`: the user is in this review.
+    pub fn settle_clipboard(&mut self, in_front: bool, outer: &OuterClipboard, toasts: &mut Vec<Toast>) -> bool {
+        let in_front =
+            in_front && self.content_focused() && self.showing_builtin().is_none() && !self.diff_covered();
+        self.content.settle_clipboard(in_front, outer, toasts)
+    }
+
     /// Report the content `area` so the content view reflows to fill it. The
     /// panel now occupies the sidebar column, so the content view fills the whole
     /// main area (`rt-review-screen-hangs-on-connecting`: review panel replaces
@@ -753,6 +763,10 @@ impl ReviewInterface {
             if let Some(text) = self.content.live_pane_mut().and_then(|p| p.selection_copy()) {
                 super::copy_to_clipboard(&text);
             }
+            return ReviewAction::None;
+        }
+        // Esc turns down a program waiting to read the clipboard.
+        if k.code == KeyCode::Esc && k.modifiers.is_empty() && self.content.deny_clipboard() {
             return ReviewAction::None;
         }
         if let Some(p) = self.content.live_pane_mut() {

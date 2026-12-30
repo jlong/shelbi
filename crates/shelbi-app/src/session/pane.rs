@@ -283,7 +283,7 @@ impl Connector for PaneConnector {
         // caller's retry to ride out, never a reason to spawn over it.
         let deadline = Instant::now() + if just_spawned { BIND_DEADLINE } else { Duration::ZERO };
         let (conn, events) = loop {
-            match Connection::open(&sock, None, capability::ALL) {
+            match Connection::open(&sock, None, capability::VIEWER) {
                 Ok(opened) => break opened,
                 Err(ClientError::Io(e))
                     if matches!(

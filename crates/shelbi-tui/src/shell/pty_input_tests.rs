@@ -71,7 +71,7 @@ impl Connector for DirectConnector {
         _target: &SessionRef,
     ) -> Result<Connected, super::session::ConnectFailure> {
         use super::session::ConnectFailure;
-        let (conn, events) = Connection::open(&self.sock, None, capability::ALL)
+        let (conn, events) = Connection::open(&self.sock, None, capability::VIEWER)
             .map_err(|e| ConnectFailure::Message(e.to_string()))?;
         let size = match conn.info() {
             Ok(info) => shelbi_app::session::GridSize::new(info.cols.max(1), info.rows.max(1)),
@@ -879,4 +879,103 @@ fn a_theme_change_in_settings_leaves_the_live_session_running() {
     assert!(saw.is_some(), "typing reaches the agent after the change: {out:?}");
     crate::theme::uninstall_for_test();
     std::env::remove_var("SHELBI_HOME");
+}
+
+/// What the stand-in for the outer terminal's clipboard was given.
+static COPIED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The frame's rows, as text.
+fn screen(st: &mut ShellState) -> String {
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
+    super::draw_frame(&mut term, st).unwrap();
+    let buf = term.backend().buffer().clone();
+    (0..buf.area.height)
+        .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n")
+        .collect()
+}
+
+#[test]
+fn a_program_copies_and_asks_to_read_only_in_the_terminal_the_user_is_in() {
+    use shelbi_proto::{ClipboardOp, ClipboardRequest};
+    let _lock = crate::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("SHELBI_HOME", home.path());
+    let sock = spawn_cat(home.path(), "tuiclip/orch");
+    let _cleanup = Cleanup { sock: sock.clone() };
+    let (_observer, obs_events) = attach_observer(&sock);
+    let mut out: Vec<u8> = Vec::new();
+
+    let caps = Caps { kitty: true, truecolor: true, nested: None, emoji: true };
+    let mut st = ShellState::new("tuiclip", Arc::new(DirectConnector { sock: sock.clone() }), caps);
+    st.clipboard = super::clipboard::OuterClipboard::recording(|text| COPIED.lock().unwrap().push(text.into()));
+    st.show(RowTarget::Session(SessionRef::Orchestrator));
+    st.client.focus_main();
+    wait_for(crate::TEST_WAIT, || {
+        pump(&mut st);
+        matches!(st.sessions.state(), MainState::Live(_)).then_some(())
+    })
+    .expect("the shell's main area should bind the session live");
+
+    // `cat` prints an OSC 52: the program's copy, from the real session. The
+    // shell has typed, so it controls the pane.
+    let osc52 = "\x1b]52;c;aMOpbGxvCvCfpoA=\x07";
+    st.sessions.send_input(osc52.as_bytes());
+    wait_for(crate::TEST_WAIT, || {
+        pump(&mut st);
+        st.settle_clipboard(Instant::now()).then_some(())
+    })
+    .expect("the copy reaches the shell");
+    assert_eq!(*COPIED.lock().unwrap(), ["héllo\n🦀"]);
+    assert!(screen(&mut st).contains("A program copied 7 characters to your clipboard"));
+
+    // The window lost the focus: refused, and said.
+    st.handle_event(Event::FocusLost);
+    st.sessions.send_input(osc52.as_bytes());
+    wait_for(crate::TEST_WAIT, || {
+        pump(&mut st);
+        st.settle_clipboard(Instant::now()).then_some(())
+    })
+    .expect("the copy reaches the shell");
+    assert_eq!(COPIED.lock().unwrap().len(), 1, "not copied");
+    assert!(screen(&mut st).contains("in a pane you're not in"));
+    st.handle_event(Event::FocusGained);
+
+    let ask = |st: &mut ShellState, id| {
+        let request = ClipboardRequest { id, op: ClipboardOp::Read };
+        st.sessions.live_pane_mut().unwrap().apply_event(SessionEvent::ClipboardRequest(request));
+        st.settle_clipboard(Instant::now());
+    };
+    // In a menu, not in the terminal.
+    st.handle_key(KeyEvent::new(KeyCode::Char(' '), CTRL));
+    assert!(st.overlay.is_some());
+    ask(&mut st, 901);
+    assert!(!st.sessions.asking_clipboard());
+    st.overlay = None;
+
+    // The paste that allows a read is the program's alone; the next one is
+    // typed as ever.
+    ask(&mut st, 902);
+    assert!(screen(&mut st).contains("wants to read your clipboard. Paste here to allow it, Esc to deny."));
+    st.handle_event(Event::Paste("SECRET".into()));
+    assert!(!st.sessions.asking_clipboard());
+    assert!(!screen(&mut st).contains("wants to read"));
+    // Esc turns one down and stays out of the terminal too.
+    ask(&mut st, 903);
+    st.handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, NONE)));
+    assert!(!st.sessions.asking_clipboard());
+    st.handle_event(Event::Paste("TYPED".into()));
+    wait_for(crate::TEST_WAIT, || {
+        pump(&mut st);
+        drain(&obs_events, &mut out);
+        contains(&out, b"TYPED").then_some(())
+    })
+    .expect("an ordinary paste reaches the terminal");
+    assert!(!contains(&out, b"SECRET"), "{out:?}");
+    let typed = &out[out.windows(5).position(|w| w == b"TYPED").unwrap().saturating_sub(12)..];
+    assert!(!contains(typed, b"\x1b\x1b"), "the Esc that denied wasn't typed: {typed:?}");
+    // The other attached client saw no clipboard text go by.
+    assert!(!contains(&out, b"]52;"), "{out:?}");
 }

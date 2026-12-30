@@ -363,9 +363,14 @@ pub const PROJECT_SCOPED_VARS: &[&str] = &[
     "SHELBI_REVIEW_PGID_FILE",
     "SHELBI_WORKSPACE_DIR",
     "SHELBI_HUB_IDENTITY",
+    SESSION_SOCK_VAR,
     "TASK_ID",
     "PROJECT",
 ];
+
+/// The socket of the session a program runs in, which the session sets for its
+/// child: how `shelbi clipboard` finds the pane it was typed in.
+pub const SESSION_SOCK_VAR: &str = "SHELBI_SESSION_SOCK";
 
 /// Remove every [`PROJECT_SCOPED_VARS`] entry from `env`, returning the names
 /// that were present (for a caller that discloses what it dropped).

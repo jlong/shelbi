@@ -51,6 +51,10 @@
 //! - [`COLORS`]: `colors`, the client's default colors, sent when it attaches
 //!   and again whenever they change (a light/dark switch, another theme), so
 //!   the program in the session can follow them.
+//! - [`CLIPBOARD`] and [`CLIPBOARD_HOST`]: a program in the pane copies to, or
+//!   asks to read, the clipboard of the device showing it. The session
+//!   announces the first; only a client that can reach a clipboard and ask its
+//!   user announces the second ([`VIEWER`]).
 
 /// `info`: request current title, size, mode flags, metadata, and child state.
 pub const INFO: &str = "info";
@@ -99,6 +103,17 @@ pub const CWD: &str = "cwd";
 /// session without this keeps answering color queries with those.
 pub const COLORS: &str = "colors";
 
+/// `clipboard-request` / `clipboard-reply`: the session takes a clipboard
+/// request from a program in its pane and passes it to the client that
+/// controls the pane.
+pub const CLIPBOARD: &str = "clipboard";
+
+/// Announced by a **client** that can write its device's clipboard and ask its
+/// user before giving any of it out. Deliberately not in [`ALL`]: a probe or a
+/// viewer without a user in front of it must not be handed a request it would
+/// never answer. A client that shows sessions connects with [`VIEWER`].
+pub const CLIPBOARD_HOST: &str = "clipboard-host";
+
 /// Every additive capability name this build knows about, for use in a
 /// [`Hello`](crate::Hello)'s capability list. NOT FROZEN.
 pub const ALL: &[&str] = &[
@@ -115,4 +130,35 @@ pub const ALL: &[&str] = &[
     KEEPALIVE,
     CWD,
     COLORS,
+    CLIPBOARD,
 ];
+
+/// What a client showing a session to its user announces: [`ALL`], and
+/// [`CLIPBOARD_HOST`].
+pub const VIEWER: &[&str] = &[
+    INFO,
+    PASTE,
+    SET_META,
+    DETACH,
+    EVENT_TITLE,
+    EVENT_BELL,
+    EVENT_RESIZED,
+    EVENT_FOREGROUND,
+    OUTPUT_RESIZED,
+    RESYNC,
+    KEEPALIVE,
+    CWD,
+    COLORS,
+    CLIPBOARD,
+    CLIPBOARD_HOST,
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_viewer_announces_everything_and_its_clipboard() {
+        assert_eq!(VIEWER.split_last(), Some((&CLIPBOARD_HOST, ALL)));
+    }
+}

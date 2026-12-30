@@ -56,6 +56,7 @@ use shelbi_app::panes::{
     PaneContent, PaneId, PaneLaunch, Solved, SplitDir, Step,
 };
 use shelbi_app::session::pane::EXIT_WAIT;
+use shelbi_app::toast::Toast;
 use shelbi_app::session::{
     exit_line, pane_activity, pane_session_name, probe_pane, ConnectFailure, Connected, Connector, GridSize,
     PaneActivity, PaneConnector, PaneEnded, PaneProbe, SessionRef, Shown, ShownSessions,
@@ -64,6 +65,7 @@ use shelbi_app::source::ProjectKey;
 use shelbi_app::view::SidebarModel;
 use shelbi_term::Size;
 
+use super::clipboard::OuterClipboard;
 use super::session::{MainState, SessionManager};
 use super::terminal_view::{self, MouseOutcome, TerminalPane};
 use crate::theme::palette;
@@ -1052,6 +1054,17 @@ impl PaneHost {
         changed
     }
 
+    /// Settle what programs in the session panes asked of the clipboard. With
+    /// `in_front` the user is in the focused pane, else in none of them.
+    pub fn settle_clipboard(&mut self, in_front: bool, outer: &OuterClipboard, toasts: &mut Vec<Toast>) -> bool {
+        let focused = self.layout.focused();
+        let mut settled = false;
+        for (id, s) in &mut self.sessions {
+            settled |= s.manager.settle_clipboard(in_front && id == focused, outer, toasts);
+        }
+        settled
+    }
+
     /// Advance connects, the facts read and exits. A shell or editor that
     /// exits with status 0, after [`panes::QUICK_EXIT`], closes its pane
     /// (catalog row 1); any other exit keeps the pane with its ended card
@@ -1152,7 +1165,7 @@ impl PaneHost {
     /// Paste into the focused session pane. False when it isn't one.
     pub fn paste(&mut self, text: &str) -> bool {
         let Some(s) = self.focused_session_mut() else { return false };
-        if let Some(q) = s.search.as_mut() {
+        if let Some(q) = s.search.as_mut().filter(|_| !s.manager.asking_clipboard()) {
             q.push_str(text);
         } else {
             s.manager.send_paste(text);
@@ -1223,6 +1236,10 @@ impl PaneHost {
             if let Some(text) = s.manager.live_pane_mut().and_then(|p| p.selection_copy()) {
                 super::copy_to_clipboard(&text);
             }
+            return KeyStep::Handled;
+        }
+        // Esc turns down a program waiting to read the clipboard.
+        if k.code == KeyCode::Esc && k.modifiers.is_empty() && s.manager.deny_clipboard() {
             return KeyStep::Handled;
         }
         // The scrollback search prompt, on this pane's bottom row.
@@ -1467,7 +1484,7 @@ impl PaneHost {
                                     cursor = cur;
                                 }
                             }
-                            if let Some(q) = &s.search {
+                            if let Some(q) = s.search.as_ref().filter(|_| !s.manager.asking_clipboard()) {
                                 search_prompt(buf, r, q);
                             }
                         }

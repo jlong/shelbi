@@ -719,6 +719,14 @@ paths on every `cargo test`.
   a note over the pane says why and nothing is pasted. The TUI can't do this:
   its terminal hands it a dropped file as pasted text, the same as a path the
   user copied, so it pastes this machine's path.
+- **A program's clipboard requests** (`shelbi clipboard`, OSC 52) follow the same
+  rules and wording in both clients (`shelbi_app::clipboard`): only the pane in
+  front gets anything, a copy says so, and a read waits for the user to paste in
+  the pane (Esc denies it). The TUI copies through its own terminal (OSC 52, and
+  `pbcopy` when it isn't over SSH) and reads what that terminal pastes
+  (`shell/clipboard.rs`), so it warns where the terminal may not take a copy. The
+  desktop app has the clipboard itself, and adds Allow and Deny buttons to the
+  prompt (`elements/terminal/mod.rs` `render_read_prompt`).
 
 ### On Linux (Omarchy)
 

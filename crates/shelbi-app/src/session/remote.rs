@@ -338,7 +338,7 @@ fn connect_stream(
     want: &str,
 ) -> Result<Connected, ConnectFailure> {
     let (conn, events) =
-        Connection::connect(Box::new(stream), None, capability::ALL).map_err(|e| relay_failure(link, want, e))?;
+        Connection::connect(Box::new(stream), None, capability::VIEWER).map_err(|e| relay_failure(link, want, e))?;
     let size = match conn.info() {
         Ok(info) => GridSize::new(info.cols.max(1), info.rows.max(1)),
         Err(_) => GridSize::new(80, 24),

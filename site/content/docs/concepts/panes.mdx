@@ -255,6 +255,22 @@ opens: it runs where the workspace is. If that machine can't be reached, the
 pane says so and opens the shell when it answers; no shell opens anywhere else.
 To work on another machine from any other pane, run `ssh` in a shell pane.
 
+## Copy and paste
+
+Copying and pasting use the clipboard of the device you are looking at, whatever
+machine the pane runs on.
+
+- **Copy**: select with the mouse. Letting go copies, and so does Cmd+C on a Mac
+  or Ctrl+Shift+C. The TUI copies through the terminal it runs in.
+- **Paste**: use your terminal's or the app's usual paste key. The text goes to
+  the pane you are in.
+- **From a command**: pipe into `shelbi clipboard copy`. A command can also ask
+  for your clipboard with `shelbi clipboard paste`, and gets it once you allow
+  it in the pane.
+
+[`shelbi clipboard`](/docs/cli/clipboard) covers the commands, which terminals
+support them, and what a program in a pane can't do.
+
 ## The TUI inside tmux
 
 Shelbi never uses a prefix key, so it can't clash with tmux's. tmux's **root
@@ -281,4 +297,5 @@ tab by what it runs, where, and its state: "Shell, ~/src/api, focused",
 - [Workspaces](/docs/concepts/workspaces)
 - [Remote sessions](/docs/concepts/remote-sessions)
 - [`keys.yaml`](/docs/configuration/global#keysyaml)
+- [`shelbi clipboard`](/docs/cli/clipboard)
 - [`shelbi session`](/docs/cli/session)

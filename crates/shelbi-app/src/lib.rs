@@ -89,6 +89,7 @@ pub mod changelog;
 pub mod changelog_files;
 pub mod changelog_storage;
 pub mod changes;
+pub mod clipboard;
 pub mod close_others;
 pub mod daemon_link;
 pub mod command;

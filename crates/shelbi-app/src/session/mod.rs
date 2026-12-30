@@ -427,7 +427,7 @@ pub fn connect(
             return Err(ConnectFailure::Message(msg));
         }
     };
-    let (conn, events) = match Connection::open(&sess.sock, None, capability::ALL) {
+    let (conn, events) = match Connection::open(&sess.sock, None, capability::VIEWER) {
         Ok(ce) => ce,
         // The session dir (with `meta.json`) appears before its `sock` is
         // bound, so a connect in that window fails with ENOENT (socket file

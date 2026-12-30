@@ -274,6 +274,8 @@ pub struct Shared {
     job: Option<platform::ProcessJob>,
     /// Connected clients the reader broadcasts output to.
     pub clients: ClientRegistry,
+    /// Clipboard requests on their way to the client that controls the pane.
+    pub clipboard: crate::clipboard::Desk,
     /// The opt-in PTY capture (see [`crate::capture`]).
     pub capture: crate::capture::Capture,
     /// Keeps a resize from costing the child its next key (Windows).
@@ -429,6 +431,12 @@ impl Shared {
         ch.mark_attached(false);
         ch.clear();
         self.forget_colors(ch.id);
+        self.clipboard.left(&self.clients, ch.id);
+    }
+
+    /// Whether process `pid` runs in this pane.
+    pub(crate) fn runs_here(&self, pid: Option<i32>) -> bool {
+        crate::procinfo::runs_under(pid, self.child_pgid)
     }
 
     /// Record a client sending input: it becomes the active (sizing) client, and
@@ -471,6 +479,7 @@ impl Shared {
     /// Forget a disconnected client's colors and sizing state.
     pub fn forget_client(&self, client_id: u64) {
         self.forget_colors(client_id);
+        self.clipboard.left(&self.clients, client_id);
         let mut st = self.sizing.lock().unwrap();
         st.per_client.remove(&client_id);
         if st.active == Some(client_id) {
@@ -704,6 +713,8 @@ pub fn run(args: RunArgs) -> Result<()> {
     for (k, v) in &args.env {
         cmd.env(k, v);
     }
+    // Where `shelbi clipboard` finds the pane it runs in.
+    cmd.env(shelbi_core::SESSION_SOCK_VAR, paths.sock());
     // Windows: name this process as the parent a detached spawn from inside
     // the child's job is created under, so a session or hub daemon an agent
     // starts outlives this one (see `platform::spawn_detached`).
@@ -801,6 +812,7 @@ pub fn run(args: RunArgs) -> Result<()> {
         #[cfg(windows)]
         job,
         clients: ClientRegistry::default(),
+        clipboard: Default::default(),
         capture,
         #[cfg(windows)]
         resize_spacer: Default::default(),
@@ -1017,20 +1029,30 @@ fn spawn_reader_thread(
         // output frame edge (and the replay/live split a client resumes at)
         // falls at Ground, never inside a sequence or a UTF-8 char.
         let mut splitter = crate::output_split::RestSplitter::new();
+        // Before anything keeps, logs or forwards the output.
+        let mut osc52 = crate::clipboard::Osc52Filter::default();
+        let mut found = Vec::new();
         let mut chunk = [0u8; 8192];
         loop {
             let n = match reader.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => n,
             };
-            let piece = splitter.push(&chunk[..n]);
+            let piece = splitter.push(&osc52.push(&chunk[..n], &mut found));
             if !piece.is_empty() {
                 process_output(&shared, &mut responder, &mut raw_log, &piece);
+            }
+            for found in found.drain(..) {
+                if let crate::clipboard::Osc52::Query(names) = &found {
+                    shared.write_to_child(&crate::clipboard::empty_answer(names));
+                }
+                shared.clipboard.ask(&shared.clients, None, crate::clipboard::osc52_op(found));
             }
         }
         // EOF: release any held trailing partial so no bytes are dropped (the
         // child is gone, nothing more can complete the sequence).
-        let tail = splitter.flush();
+        let mut tail = splitter.push(osc52.flush());
+        tail.extend(splitter.flush());
         if !tail.is_empty() {
             process_output(&shared, &mut responder, &mut raw_log, &tail);
         }
@@ -1576,6 +1598,7 @@ mod tests {
             child_pgid: -1,
             live_dir: crate::cwd::LiveDir::new(-1, 0, dir.to_path_buf()),
             clients: ClientRegistry::default(),
+            clipboard: Default::default(),
             capture: crate::capture::Capture::disabled(),
         });
         spawn_color_notifier(shared.clone());
