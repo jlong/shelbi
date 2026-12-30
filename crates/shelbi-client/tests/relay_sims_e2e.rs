@@ -44,9 +44,10 @@ fn start_relay(services: RelayServices) -> (RelayChannel, tempfile::TempDir) {
 /// What the fake host heard, in order.
 type Heard = Arc<Mutex<Vec<ClientMessage>>>;
 
-/// A host that says hello, answers each input, and on the first watch sends
-/// `pictures` pictures of `size` bytes as fast as it can, the first a
-/// keyframe.
+/// A host that says hello, answers each input, and on each watch starts its
+/// video over, as a real one does (`sim/src/live.rs`): the run of pictures it
+/// was sending ends, and a new one begins with a keyframe. A run is `pictures`
+/// pictures of `size` bytes, sent as fast as they go.
 fn fake_host(pictures: usize, size: usize) -> (SimServices, Heard) {
     let heard: Heard = Arc::default();
     let keep = heard.clone();
@@ -65,11 +66,35 @@ fn fake_host(pictures: usize, size: usize) -> (SimServices, Heard) {
     (SimServices { answer, host, route: None }, heard)
 }
 
+/// The fake host's way out. Behind a lock, so frames go whole and none of an
+/// ended run follows the keyframe of the next.
+struct HostOut {
+    write: StdUnixStream,
+    /// Which run of pictures is being sent.
+    run: u64,
+}
+
+impl HostOut {
+    fn send(&mut self, frame: SimFrame) -> bool {
+        self.write.write_all(&frame.encode().unwrap()).is_ok()
+    }
+}
+
+/// Send one run of pictures, until it is over or a newer one began.
+fn send_run(out: &Mutex<HostOut>, run: u64, pictures: usize, size: usize) {
+    for n in 0..pictures {
+        let picture = Picture { codec: Codec::H264, keyframe: n == 0, millis: n as u64, bytes: vec![7; size] };
+        let mut out = out.lock().unwrap();
+        if out.run != run || !out.send(SimFrame::Picture(picture)) {
+            return;
+        }
+    }
+}
+
 fn serve_host(conn: StdUnixStream, heard: Heard, pictures: usize, size: usize) {
-    let mut write = conn.try_clone().unwrap();
+    let out = Arc::new(Mutex::new(HostOut { write: conn.try_clone().unwrap(), run: 0 }));
     let mut read = conn;
-    let (mut buf, mut more, mut sent) = (Vec::new(), vec![0u8; 64 * 1024], false);
-    let send = |w: &mut StdUnixStream, f: SimFrame| w.write_all(&f.encode().unwrap()).is_ok();
+    let (mut buf, mut more) = (Vec::new(), vec![0u8; 64 * 1024]);
     loop {
         let n = match read.read(&mut more) {
             Ok(0) | Err(_) => return,
@@ -83,23 +108,19 @@ fn serve_host(conn: StdUnixStream, heard: Heard, pictures: usize, size: usize) {
             match message {
                 ClientMessage::Hello { .. } => {
                     let status = SimStatus { id: "s3".into(), ..Default::default() };
-                    send(&mut write, SimFrame::Host(HostMessage::Hello { version: SIM_PROTOCOL_VERSION, status }));
+                    out.lock().unwrap().send(SimFrame::Host(HostMessage::Hello { version: SIM_PROTOCOL_VERSION, status }));
                 }
                 ClientMessage::Input { seq, .. } => {
-                    send(&mut write, SimFrame::Host(HostMessage::Done { seq, skipped: String::new() }));
+                    out.lock().unwrap().send(SimFrame::Host(HostMessage::Done { seq, skipped: String::new() }));
                 }
-                ClientMessage::Watch { .. } if !sent => {
-                    sent = true;
-                    let mut w = write.try_clone().unwrap();
-                    std::thread::spawn(move || {
-                        for n in 0..pictures {
-                            let picture =
-                                Picture { codec: Codec::H264, keyframe: n == 0, millis: n as u64, bytes: vec![7; size] };
-                            if !send(&mut w, SimFrame::Picture(picture)) {
-                                return;
-                            }
-                        }
-                    });
+                ClientMessage::Watch { .. } => {
+                    let run = {
+                        let mut out = out.lock().unwrap();
+                        out.run += 1;
+                        out.run
+                    };
+                    let out = out.clone();
+                    std::thread::spawn(move || send_run(&out, run, pictures, size));
                 }
                 _ => {}
             }
@@ -148,6 +169,20 @@ impl Client {
     fn next(&self) -> SimFrame {
         self.frames.recv_timeout(DEADLINE).expect("a frame from the host")
     }
+
+    /// The sizes of the pictures that come until they stop. The first may
+    /// take a while on a busy machine.
+    fn pictures_until_quiet(&self) -> Vec<usize> {
+        let mut sizes = Vec::new();
+        loop {
+            let wait = if sizes.is_empty() { DEADLINE } else { Duration::from_millis(500) };
+            match self.frames.recv_timeout(wait) {
+                Ok(SimFrame::Picture(p)) => sizes.push(p.bytes.len()),
+                Ok(_) => {}
+                Err(_) => return sizes,
+            }
+        }
+    }
 }
 
 fn attach(relay: &RelayChannel) -> RelayStream {
@@ -177,14 +212,7 @@ fn an_attach_reaches_the_host_and_input_passes_held_back_video() {
     c.send(ClientMessage::Hello { version: SIM_PROTOCOL_VERSION, client: "test".into() });
     assert!(matches!(c.next(), SimFrame::Host(HostMessage::Hello { .. })));
     c.send(ClientMessage::Watch { scale: 1.0 });
-    // Let the host send everything it has.
-    std::thread::sleep(Duration::from_millis(500));
-    let mut video = 0usize;
-    while let Ok(frame) = c.frames.recv_timeout(Duration::from_millis(200)) {
-        if let SimFrame::Picture(p) = frame {
-            video += p.bytes.len();
-        }
-    }
+    let video: usize = c.pictures_until_quiet().iter().sum();
     assert!(video > 0, "the first pictures come");
     assert!(video <= 256 * 1024, "unacknowledged video is held to a window: {video} bytes came");
     let asked = Instant::now();
@@ -207,10 +235,16 @@ fn video_keeps_coming_while_the_client_says_what_it_had() {
     let mut c = client(attach(&relay));
     c.send(ClientMessage::Hello { version: SIM_PROTOCOL_VERSION, client: "test".into() });
     c.send(ClientMessage::Watch { scale: 1.0 });
-    let mut pictures = 0u64;
-    let until = Instant::now() + DEADLINE;
-    while Instant::now() < until {
-        let Ok(frame) = c.frames.recv_timeout(Duration::from_millis(500)) else { break };
+    // Say nothing until the pictures stop: the window is full, and the relay
+    // is skipping, however fast this machine is.
+    let mut pictures = c.pictures_until_quiet().len() as u64;
+    assert!(pictures > 0 && pictures < 30, "the window filled: {pictures}");
+    // Then answer each. From here on the video only goes on if the relay asks
+    // for a keyframe after a skip, and after each one that follows.
+    c.send(ClientMessage::Seen { pictures });
+    let started = Instant::now();
+    while pictures <= 30 && started.elapsed() < 3 * DEADLINE {
+        let Ok(frame) = c.frames.recv_timeout(DEADLINE) else { break };
         if let SimFrame::Picture(_) = frame {
             pictures += 1;
             c.send(ClientMessage::Seen { pictures });

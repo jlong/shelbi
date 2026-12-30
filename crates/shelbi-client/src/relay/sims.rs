@@ -39,7 +39,7 @@
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -162,11 +162,28 @@ fn say_to_host(write: &HostWrite, message: ClientMessage) -> bool {
     }
 }
 
-/// What the client sends, to the host: the relay keeps what is for it.
+/// What the client sends, to the host: the relay keeps what is for it. Also
+/// asks for a keyframe that came due after the client's last answer, as
+/// nothing else would.
 fn up(chunks: Receiver<Vec<u8>>, write: &HostWrite, pacer: &Mutex<Pacer>) {
     let mut buf = Vec::new();
-    while let Ok(bytes) = chunks.recv() {
-        buf.extend_from_slice(&bytes);
+    loop {
+        let owed = pacer.lock().unwrap().keyframe_owed_in(Instant::now());
+        let got = match owed {
+            Some(wait) => chunks.recv_timeout(wait),
+            None => chunks.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match got {
+            Ok(bytes) => buf.extend_from_slice(&bytes),
+            Err(RecvTimeoutError::Timeout) => {
+                let ask = pacer.lock().unwrap().ask_keyframe(Instant::now());
+                if ask.is_some_and(|scale| !say_to_host(write, ClientMessage::Watch { scale })) {
+                    return;
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
         loop {
             let (frame, taken) = match decode(&buf) {
                 Ok(Some(found)) => found,
@@ -307,6 +324,8 @@ pub struct Pacer {
     limited: bool,
     /// Pictures are being skipped up to the next keyframe.
     skipping: bool,
+    /// A picture was skipped since a keyframe was last asked for.
+    owed: bool,
     asked_keyframe: Option<Instant>,
     /// The size the client watches at; `None` while it doesn't.
     wanted: Option<f64>,
@@ -333,6 +352,7 @@ impl Pacer {
             recent: VecDeque::new(),
             limited: false,
             skipping: false,
+            owed: false,
             asked_keyframe: None,
             wanted: None,
             level: 0,
@@ -390,10 +410,12 @@ impl Pacer {
         // beats one skipped picture after another.
         if self.in_flight > 0 && self.in_flight + bytes > self.window {
             self.skipping = true;
+            self.owed = true;
             return (false, self.congested(now));
         }
         if keyframe {
             self.skipping = false;
+            self.owed = false;
         }
         self.record(now, bytes);
         (true, self.maybe_step_up(now))
@@ -422,13 +444,36 @@ impl Pacer {
                 self.window = (self.window + acked / 4).min(MAX_WINDOW);
             }
         }
-        let room = self.in_flight <= self.window / 2;
-        let due = self.asked_keyframe.is_none_or(|at| now.saturating_duration_since(at) >= KEYFRAME_EVERY);
-        if self.skipping && room && due && self.wanted.is_some() {
-            self.asked_keyframe = Some(now);
-            return Some(self.scale());
+        self.ask_keyframe(now).or(ask)
+    }
+
+    /// A size to ask the host for, when a keyframe is wanted and may be asked
+    /// for now.
+    fn ask_keyframe(&mut self, now: Instant) -> Option<f64> {
+        if !self.wants_keyframe() || !self.keyframe_wait(now).is_zero() {
+            return None;
         }
-        ask
+        self.asked_keyframe = Some(now);
+        self.owed = false;
+        Some(self.scale())
+    }
+
+    /// How long until a keyframe that is still to be asked for may be. The
+    /// answers that made room for it can all come too soon after the last ask,
+    /// and then no other answer comes to ask on. `None` once it was asked for:
+    /// each ask starts the host's capture over, so asking again while the host
+    /// is still starting would keep it from ever sending one.
+    fn keyframe_owed_in(&self, now: Instant) -> Option<Duration> {
+        (self.owed && self.wants_keyframe()).then(|| self.keyframe_wait(now))
+    }
+
+    /// Pictures are being skipped, and the link has room again.
+    fn wants_keyframe(&self) -> bool {
+        self.skipping && self.wanted.is_some() && self.in_flight <= self.window / 2
+    }
+
+    fn keyframe_wait(&self, now: Instant) -> Duration {
+        self.asked_keyframe.map_or(Duration::ZERO, |at| KEYFRAME_EVERY.saturating_sub(now.saturating_duration_since(at)))
     }
 
     fn record(&mut self, now: Instant, bytes: usize) {
@@ -602,6 +647,30 @@ mod tests {
         assert!(!pacer.picture(later, false, KB).0);
         assert_eq!(pacer.picture(later, true, 50 * KB), (true, None));
         assert_eq!(pacer.picture(later, false, KB), (true, None), "and on from it");
+    }
+
+    #[test]
+    fn a_keyframe_wanted_too_soon_after_the_last_is_asked_for_later_and_once() {
+        let ms = Duration::from_millis;
+        let now = Instant::now();
+        let mut pacer = Pacer::new(now);
+        pacer.watch(1.0);
+        pacer.picture(now, true, 100 * KB);
+        assert!(!pacer.picture(now, false, 100 * KB).0);
+        assert_eq!(pacer.keyframe_owed_in(now), None, "no room yet: an answer is still to come");
+        assert!(pacer.seen(now + ms(10), 1).is_some());
+        assert_eq!(pacer.keyframe_owed_in(now + ms(10)), None, "asked for");
+        // The keyframe goes, the next doesn't fit, and the last answer there
+        // will be comes before another may be asked for.
+        assert!(pacer.picture(now + ms(20), true, 100 * KB).0);
+        assert!(!pacer.picture(now + ms(20), false, 100 * KB).0);
+        assert_eq!(pacer.seen(now + ms(30), 2), None);
+        assert_eq!(pacer.keyframe_owed_in(now + ms(30)), Some(ms(280)));
+        assert_eq!(pacer.ask_keyframe(now + ms(309)), None);
+        assert!(pacer.ask_keyframe(now + ms(310)).is_some());
+        // A host slow to start isn't asked over and over.
+        assert_eq!(pacer.keyframe_owed_in(now + ms(310)), None);
+        assert_eq!(pacer.keyframe_owed_in(now + ms(2000)), None);
     }
 
     #[test]
