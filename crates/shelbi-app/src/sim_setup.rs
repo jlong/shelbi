@@ -8,7 +8,6 @@
 //!
 //!   ✓ Xcode 27.2
 //!   ✓ iOS 27.2, iOS 26.3
-//!   – Android tools not found      How to install
 //!   ! idb_companion is needed for iOS   [ Install ]
 //!
 //!   How many may run at once on this Mac?
@@ -41,7 +40,7 @@ pub const OPEN_AGAIN: &str = "Set Up Simulators…";
 pub const CANCEL: &str = "Cancel";
 pub const CONTINUE: &str = "Continue";
 /// While the tools are asked, which can take seconds.
-pub const LOOKING: &str = "Looking for Xcode and Android tools…";
+pub const LOOKING: &str = "Looking for Xcode…";
 pub const INSTALL: &str = "Install";
 pub const TRY_AGAIN: &str = "Try Again";
 pub const REMOVE: &str = "Remove";
@@ -63,7 +62,6 @@ pub const SCOPE_NOTE: &str = if cfg!(target_os = "macos") {
 const XCODE_URL: &str = "https://apps.apple.com/app/xcode/id497799835";
 const IOS_URL: &str =
     "https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components";
-const ANDROID_URL: &str = "https://developer.android.com/studio";
 
 /// The question.
 pub fn question() -> &'static str {
@@ -132,7 +130,7 @@ impl LineAction {
 /// One line of what was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Line {
-    /// Stable for a test or a selector: `xcode`, `ios`, `android`, `companion`,
+    /// Stable for a test or a selector: `xcode`, `ios`, `companion`,
     /// `tools`.
     pub id: &'static str,
     pub mark: Mark,
@@ -404,13 +402,8 @@ pub fn lines(facts: &SimSetupFacts, install: &Install, home: Option<&Path>, sett
         }
         _ => {}
     }
-    if !settings {
-        lines.push(match &facts.android {
-            Some(_) => Line::new("android", Mark::Found, "Android tools").detail("Android emulators come in a later version."),
-            None => Line::new("android", Mark::Missing, "Android tools not found")
-                .action(LineAction::Link { label: HOW_TO_INSTALL, url: ANDROID_URL }),
-        });
-    }
+    // No line for Android's tools until its emulators run (`sim-android`):
+    // it would only send people to install something that does nothing yet.
     if let Some(line) = ios.and_then(|ios| companion_line(facts, ios, install, home, settings)) {
         lines.push(line);
     }
@@ -539,11 +532,10 @@ mod tests {
             [
                 "✓ Xcode 27.2",
                 "✓ iOS 27.2, iOS 26.3",
-                "– Android tools not found  [How to install]",
                 "! idb_companion is needed for iOS  [Install]",
             ]
         );
-        let detail = lines[3].detail.as_deref().unwrap();
+        let detail = lines[2].detail.as_deref().unwrap();
         assert!(detail.contains("1.8.0 (32 MB)") && detail.contains("~/.shelbi/tools/idb_companion-1.8.0"), "{detail}");
         assert!(detail.contains("remove it in Settings"), "{detail}");
         assert!(setup.memory_note().contains("3 to 5 GB"));
@@ -578,11 +570,11 @@ mod tests {
         assert_eq!(setup.press(Press::Continue, None), Effect::None, "not while it installs");
         assert_eq!(setup.press(Press::Line("companion"), None), Effect::None, "one at a time");
         setup.install_step(Install::Unpacking);
-        assert_eq!(said(&setup.lines(None))[3], "… Unpacking idb_companion…");
+        assert_eq!(said(&setup.lines(None))[2], "… Unpacking idb_companion…");
         setup.installed(Err("can't download it: timed out".into()));
         let lines = setup.lines(None);
-        assert_eq!(said(&lines)[3], "! Couldn't install idb_companion  [Install]");
-        assert_eq!(lines[3].detail.as_deref(), Some("Can't download it: timed out."));
+        assert_eq!(said(&lines)[2], "! Couldn't install idb_companion  [Install]");
+        assert_eq!(lines[2].detail.as_deref(), Some("Can't download it: timed out."));
         assert_eq!(setup.press(Press::Continue, None), Effect::Save(1), "setup can finish without it");
         assert_eq!(setup.press(Press::Cancel, None), Effect::Close);
     }
@@ -613,7 +605,7 @@ mod tests {
         assert_eq!(lines_in_settings[0].detail.as_deref(), Some("~/.shelbi/tools/idb_companion-1.8.0"));
         let own = SimSetupFacts { companion_is_shelbis: false, ..live.clone() };
         assert_eq!(said(&lines(&own, &Install::Idle, home, true)), ["✓ idb_companion"]);
-        assert_eq!(said(&lines(&live, &Install::Idle, home, false))[3], "✓ idb_companion 1.8.0", "the setup has no Remove");
+        assert_eq!(said(&lines(&live, &Install::Idle, home, false))[2], "✓ idb_companion 1.8.0", "the setup has no Remove");
     }
 
     #[test]
@@ -624,7 +616,7 @@ mod tests {
         };
         let said_lines = said(&lines(&none, &Install::Idle, None, false));
         if cfg!(target_os = "macos") {
-            assert_eq!(said_lines, ["– Xcode not found  [How to install]", "– Android tools not found  [How to install]"]);
+            assert_eq!(said_lines, ["– Xcode not found  [How to install]"]);
         }
         let broken = SimSetupFacts {
             problem: Some("simulators can't run on this machine: this Shelbi was installed without `shelbi-sim`".into()),
@@ -641,7 +633,7 @@ mod tests {
         setup.load(needs_companion());
         assert_eq!(setup.focus(), &Focus::Continue);
         setup.key(Key::Tab, None);
-        assert_eq!(setup.focus(), &Focus::Line("android"), "round to the first button");
+        assert_eq!(setup.focus(), &Focus::Line("companion"), "round to the first button");
         setup.key(Key::BackTab, None);
         setup.key(Key::BackTab, None);
         assert_eq!(setup.focus(), &Focus::Cancel);

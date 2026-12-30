@@ -131,6 +131,25 @@ pub fn running_jobs(project: &str) -> Vec<RunningJob> {
     jobs.iter().map(RunningJob::from_job).collect()
 }
 
+/// The simulators Shelbi runs on this machine for `project`, oldest first,
+/// as their pills show them: the machine's store, less the ones being stopped,
+/// which a pill no longer shows. None when the store can't be read. The
+/// sidebar carries them ([`crate::view::SidebarModel::running_sims`]). Reads
+/// one small file, so call it off the UI thread.
+pub fn running_sims(project: &str) -> Vec<crate::view::RunningSim> {
+    let Ok(store) = shelbi_state::simulators::read_simulators() else {
+        return Vec::new();
+    };
+    let mut sims: Vec<_> = store.simulators.iter().filter(|s| s.project == project && !s.stopping).collect();
+    sims.sort_by_key(|s| (s.started_at, sim_number(&s.id)));
+    sims.into_iter().map(crate::view::RunningSim::from_sim).collect()
+}
+
+/// `s3`'s 3, to keep two started in the same instant in the order they came.
+fn sim_number(id: &str) -> u64 {
+    id.trim_start_matches('s').parse().unwrap_or(u64::MAX)
+}
+
 /// The last line of the log at `path` that has something on it, as a row
 /// shows it: escape sequences dropped, a line a carriage return redrew (a
 /// progress bar) as its last drawing, trimmed and cut to a few hundred

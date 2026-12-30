@@ -2248,7 +2248,9 @@ pub struct ShelbiWindow {
     /// Set Up Simulators saves (`app_sim_panes.rs`).
     pub(crate) sim_waiting_setup: Option<sim_panes_host::WaitingSim>,
     /// Simulators…' Open in Pane, for the split it asked for.
-    pub(crate) sim_waiting_split: Option<shelbi_app::panes::sim_menu::SimChoice>,
+    pub(crate) sim_waiting_split: Option<sim_panes_host::SimSplit>,
+    /// A simulator pill's menu (a right-click on it, `app_sim_pills.rs`).
+    pub(crate) sim_pill_menu: Option<crate::views::sim_pill_menu::SimPillMenu>,
     /// New task, over the whole window, with the focus to hand back when it
     /// closes.
     new_task: Option<(Entity<NewTaskDialog>, Subscription, Option<FocusHandle>)>,
@@ -3970,6 +3972,7 @@ impl ShelbiWindow {
             sim_setup: None,
             sim_waiting_setup: None,
             sim_waiting_split: None,
+            sim_pill_menu: None,
             new_task: None,
             connect: None,
             #[cfg(test)]
@@ -5106,6 +5109,7 @@ impl ShelbiWindow {
         // A Changelog image's menu names the old project's image: it closes.
         // (A download already asked for still saves where it was told.)
         self.image_menu = None;
+        self.sim_pill_menu = None;
         // Settings opened over the old project's review returns to nothing.
         self.settings_over_review = false;
         // Detach the sessions now (the daemon's stay), then drop the views.
@@ -9872,6 +9876,10 @@ impl ShelbiWindow {
             cx.stop_propagation();
             return;
         }
+        if event.keystroke.key == "escape" && self.close_sim_pill_menu(cx) {
+            cx.stop_propagation();
+            return;
+        }
         if !self.chat_focused(window, cx) {
             return;
         }
@@ -11576,6 +11584,21 @@ impl ShelbiWindow {
                 }),
             )
         });
+        let sim_pill_menu = self.sim_pill_menu.as_ref().map(|menu| {
+            crate::views::sim_pill_menu::render(
+                menu,
+                &theme,
+                {
+                    let weak = weak.clone();
+                    move |action, window, cx| {
+                        let _ = weak.update(cx, |this, cx| this.sim_pill_menu_pick(action, window, cx));
+                    }
+                },
+                cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                    this.close_sim_pill_menu(cx);
+                }),
+            )
+        });
         let layer = self.overlay.as_ref().map(|o| {
             let entering = if reduce_motion {
                 None
@@ -11673,6 +11696,7 @@ impl ShelbiWindow {
             .children(connect)
             .children(layer)
             .children(image_menu)
+            .children(sim_pill_menu)
             .children(probe)
             .children(self.render_pane_drag(reduce_motion, &theme, window))
             .child(self.sidebar_edge(cx))
@@ -12153,6 +12177,9 @@ mod pane_menu_host;
 
 #[path = "app_job_pills.rs"]
 pub(crate) mod job_pills;
+
+#[path = "app_sim_pills.rs"]
+mod sim_pills_host;
 
 #[path = "app_pane_drag.rs"]
 mod pane_drag_host;

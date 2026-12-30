@@ -55,6 +55,7 @@ pub mod layout;
 pub mod remote;
 pub mod menu;
 pub mod sim_menu;
+pub mod sim_pills;
 pub mod pages;
 pub mod program;
 pub mod solve;

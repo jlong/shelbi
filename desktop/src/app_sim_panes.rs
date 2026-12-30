@@ -8,12 +8,16 @@
 //!   points the pane at the simulator it made.
 //! - **Closing the pane** leaves the simulator running: the view goes, and its
 //!   link with it. Stop (its header's) and Simulators…' Stop end it.
+//! - **Its pill** goes on the pane it was opened from, when it has none
+//!   ([`shelbi_app::panes::sim_pills::adopt`]): one started here, or one
+//!   started in someone's own terminal. The pill is `app_sim_pills.rs`'s.
 
 use gpui::{Context, Window};
 use shelbi_app::panes::sim_menu::{self, SimChoice};
 use shelbi_app::panes::{PaneContent, PaneId, SimPane};
 use shelbi_app::toast::Toast;
 use shelbi_proto::sim::SimTextSize;
+use shelbi_state::awareness::JobPlace;
 
 use super::*;
 use crate::panes::set::SimPaneView;
@@ -29,6 +33,18 @@ pub(crate) struct WaitingSim {
     /// which splits.
     pane: Option<PaneId>,
     choice: SimChoice,
+    /// Where its pill goes ([`shelbi_app::panes::sim_pills::opened_from`]).
+    from: Option<JobPlace>,
+}
+
+/// A simulator waiting for the split it opens in.
+pub(crate) struct SimSplit {
+    pub choice: SimChoice,
+    /// Whether its pill goes on the pane split, when it has none: false for
+    /// one opened from its pill, which has one.
+    pub pill_there: bool,
+    /// The pane to split, when it isn't the focused one: a pill's own.
+    pub beside: Option<PaneId>,
 }
 
 impl ShelbiWindow {
@@ -39,41 +55,75 @@ impl ShelbiWindow {
             return;
         };
         let pane = self.panes_of(&at).and_then(|set| set.menu_for.take());
+        // The load menu's pane was split from another. Open in Pane's pill
+        // goes on the pane it splits, known once the page has its panes.
+        let from = pane.as_ref().and_then(|pane| self.sim_opened_from(&at, Some(pane)));
         if crate::sims::sims(cx).needs_setup() {
-            self.sim_waiting_setup = Some(WaitingSim { at, pane, choice });
+            self.sim_waiting_setup = Some(WaitingSim { at, pane, choice, from });
             self.open_sim_setup(window, cx);
             return;
         }
-        self.place_simulator(&at, pane, choice, window, cx);
+        self.place_simulator(&at, pane, choice, from, window, cx);
+    }
+
+    /// Where the pill of a simulator opened in pane `showing` of `at` (or in
+    /// a split of its focused pane) goes: the pane it was opened from. `None`
+    /// before the page has panes.
+    pub(crate) fn sim_opened_from(&self, at: &PaneHome, showing: Option<&PaneId>) -> Option<JobPlace> {
+        let set = self.panes.get(at)?;
+        shelbi_app::panes::sim_pills::opened_from(at.page.as_ref(), &set.layout, showing)
+    }
+
+    /// Every pane of tab `tab` in this window, on any of its pages.
+    pub(crate) fn tab_pane_ids(&self, tab: &str) -> Vec<String> {
+        let sets = self.panes.iter().filter(|(at, _)| at.tab == tab);
+        sets.flat_map(|(_, set)| set.layout.panes().map(|(id, _)| id.to_string())).collect()
     }
 
     /// Set Up Simulators saved: the simulator picked before it opens.
     pub(crate) fn sim_setup_done(&mut self, waiting: WaitingSim, window: &mut Window, cx: &mut Context<Self>) {
-        let WaitingSim { at, pane, choice } = waiting;
+        let WaitingSim { at, pane, choice, from } = waiting;
         if !self.panes.contains_key(&at) && pane.is_some() {
             return;
         }
-        self.place_simulator(&at, pane, choice, window, cx);
+        self.place_simulator(&at, pane, choice, from, window, cx);
     }
 
     /// Show `choice` in pane `pane`, or in a new one split beside the page.
-    fn place_simulator(&mut self, at: &PaneHome, pane: Option<PaneId>, choice: SimChoice, window: &mut Window, cx: &mut Context<Self>) {
+    fn place_simulator(
+        &mut self,
+        at: &PaneHome,
+        pane: Option<PaneId>,
+        choice: SimChoice,
+        from: Option<JobPlace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match pane {
             Some(id) => {
-                self.sim_into(at, &id, choice, window, cx);
+                self.sim_into(at, &id, choice, from, window, cx);
                 self.client.focus_main();
                 self.focus_main_view(window, cx);
             }
             None => {
-                self.sim_waiting_split = Some(choice);
+                self.sim_waiting_split = Some(SimSplit { choice, pill_there: true, beside: None });
                 self.run_pane_command(shelbi_app::panes::PaneCommand::SplitRight, window, cx);
             }
         }
     }
 
     /// Pane `id`, still choosing (or a simulator pane starting again), shows
-    /// `choice`.
-    pub(crate) fn sim_into(&mut self, at: &PaneHome, id: &PaneId, choice: SimChoice, window: &mut Window, cx: &mut Context<Self>) {
+    /// `choice`. `from` is where its pill goes, when it has none: one it
+    /// starts always does.
+    pub(crate) fn sim_into(
+        &mut self,
+        at: &PaneHome,
+        id: &PaneId,
+        choice: SimChoice,
+        from: Option<JobPlace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(set) = self.panes_of(at) else {
             return;
         };
@@ -87,7 +137,11 @@ impl ShelbiWindow {
                     return;
                 }
                 set.choosing.remove(id);
+                let project = set.project.clone();
                 self.show_sim_view(at, id, pane, None, window, cx);
+                if let Some(from) = from {
+                    self.sim_pill_on(project, sim.clone(), from, &at.tab, cx);
+                }
             }
             SimChoice::Start { ref start, .. } => {
                 // It has no id until it starts: the pane says it is starting.
@@ -98,10 +152,25 @@ impl ShelbiWindow {
                 set.choosing.remove(id);
                 let project = set.project.clone();
                 self.show_sim_view(at, id, pane.clone(), Some(Starting), window, cx);
-                self.start_simulator(at, id, project, start.clone(), pane, window, cx);
+                let place = from.unwrap_or_else(|| JobPlace::Pane(id.to_string()));
+                self.start_simulator(at, id, project, start.clone(), place, pane, window, cx);
             }
         }
         cx.notify();
+    }
+
+    /// Give simulator `sim`, opened from `from`, its pill there when it has
+    /// none, off the UI thread. The next read of the sidebar shows it.
+    fn sim_pill_on(&mut self, project: String, sim: String, from: JobPlace, tab: &str, cx: &mut Context<Self>) {
+        let sims = crate::sims::sims(cx);
+        let known = self.tab_pane_ids(tab);
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(why) = sims.pill_on(&project, &sim, from, known) {
+                    tracing::info!(simulator = %sim, %why, "the simulator's pill stays where it was");
+                }
+            })
+            .detach();
     }
 
     /// Pane `id`'s view, for `pane`: connecting to it, or with `starting`
@@ -149,13 +218,13 @@ impl ShelbiWindow {
         id: &PaneId,
         project: String,
         device: String,
+        place: JobPlace,
         pane: SimPane,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let sims = crate::sims::sims(cx);
-        let pane_id = id.to_string();
-        let work = cx.background_executor().spawn(async move { sims.start(&project, &device, &pane_id) });
+        let work = cx.background_executor().spawn(async move { sims.start(&project, &device, place) });
         let (at, id) = (at.clone(), id.clone());
         cx.spawn_in(window, async move |this, cx| {
             let started = work.await;
@@ -209,12 +278,13 @@ impl ShelbiWindow {
             return;
         };
         let choice = SimChoice::Start { start: sim.start_again(), device: sim.device.clone(), os: sim.os.clone() };
+        let from = self.sim_opened_from(at, Some(id));
         if crate::sims::sims(cx).needs_setup() {
-            self.sim_waiting_setup = Some(WaitingSim { at: at.clone(), pane: Some(id.clone()), choice });
+            self.sim_waiting_setup = Some(WaitingSim { at: at.clone(), pane: Some(id.clone()), choice, from });
             self.open_sim_setup(window, cx);
             return;
         }
-        self.sim_into(at, id, choice, window, cx);
+        self.sim_into(at, id, choice, from, window, cx);
     }
 
     /// Simulators…' Stop.

@@ -13,6 +13,10 @@ use shelbi_app::panes::sim_menu::{SimChoice, SimMenuFacts, SimRow};
 use shelbi_proto::sim::{
     decode, ClientMessage, HostMessage, SimButton, SimFrame, SimInput, SimPhase, SimScreen, SimStatus, SimView as Can,
 };
+use gpui::size;
+use shelbi_app::panes::pages::Page;
+use shelbi_app::refresh::Snapshot;
+use shelbi_state::awareness::JobPlace;
 use shelbi_state::simulators::Simulator;
 
 use super::*;
@@ -25,6 +29,17 @@ struct Sims {
     found: Mutex<HashMap<String, Found>>,
     started: Mutex<Vec<(String, String, String)>>,
     stopped: Mutex<Vec<String>>,
+    /// Each pill given: the simulator, where, and the panes known then.
+    pills: Mutex<Vec<(String, JobPlace, Vec<String>)>>,
+    screenshots: Mutex<Vec<String>>,
+}
+
+/// A place as the fakes record it.
+fn said(place: &JobPlace) -> String {
+    match place {
+        JobPlace::Orchestrator => "orchestrator".into(),
+        JobPlace::Pane(pane) => pane.clone(),
+    }
 }
 
 struct FakeSims(Arc<Sims>);
@@ -48,8 +63,8 @@ impl Simulators for FakeSims {
     fn list(&self) -> Result<Vec<Simulator>, String> {
         Ok(Vec::new())
     }
-    fn start(&self, project: &str, device: &str, pane: &str) -> Result<Simulator, StartRefused> {
-        self.0.started.lock().unwrap().push((project.into(), device.into(), pane.into()));
+    fn start(&self, project: &str, device: &str, place: JobPlace) -> Result<Simulator, StartRefused> {
+        self.0.started.lock().unwrap().push((project.into(), device.into(), said(&place)));
         use shelbi_state::simulators::{SimDevice, SimPlatform, SimState};
         Ok(Simulator {
             id: "s7".into(),
@@ -78,6 +93,14 @@ impl Simulators for FakeSims {
     }
     fn open_in_simulator(&self, _: &str) -> Result<(), String> {
         Ok(())
+    }
+    fn pill_on(&self, _: &str, id: &str, place: JobPlace, known: Vec<String>) -> Result<(), String> {
+        self.0.pills.lock().unwrap().push((id.into(), place, known));
+        Ok(())
+    }
+    fn screenshot(&self, id: &str) -> Result<(Vec<u8>, u16), String> {
+        self.0.screenshots.lock().unwrap().push(id.into());
+        Err("not in a test".into())
     }
 }
 
@@ -224,7 +247,12 @@ fn starting_one_shows_it_starting_then_the_simulator_it_made(cx: &mut TestAppCon
     pick(cx, h, SimChoice::Start { start: "iPhone 17 (iOS 26.3)".into(), device: "iPhone 17".into(), os: "iOS 26.3".into() });
     until(cx, h, "it started", |cx| sim_of(cx, h, &id).is_some_and(|s| s.id == "s7"));
     let started = sims.started.lock().unwrap().clone();
-    assert_eq!(started, [("alpha".to_string(), "iPhone 17 (iOS 26.3)".to_string(), id.to_string())]);
+    // Its pill goes on the pane it was split from: the page's own.
+    let from = read(cx, h, |w, _| w.shown_panes().unwrap().layout.main_pane().cloned()).unwrap();
+    let page = read(cx, h, |w, _| w.pane_home().unwrap().page.unwrap());
+    let place = if page == Page::Orchestrator { "orchestrator".to_string() } else { from.to_string() };
+    assert_eq!(started, [("alpha".to_string(), "iPhone 17 (iOS 26.3)".to_string(), place)]);
+    assert_ne!(started[0].2, id.to_string(), "never on its own pane, which may close");
     let heard = host.heard.clone();
     until(cx, h, "the pane links", |_| !heard.lock().unwrap().is_empty());
 }
@@ -269,4 +297,205 @@ fn simulators_stop_stops_it(cx: &mut TestAppContext) {
     update(cx, h, |w, window, cx| w.apply_overlay_event(OverlayEvent::StopSimulator("s2".into()), window, cx));
     until(cx, h, "it stops", |_| !sims.stopped.lock().unwrap().is_empty());
     assert_eq!(*sims.stopped.lock().unwrap(), ["s2"]);
+}
+
+// ----- pills (`sim-pills`) -----------------------------------------------------
+
+/// Simulator `id`, an iPhone 17, its pill on `place`.
+fn pill_sim(id: &str, place: JobPlace, state: shelbi_state::simulators::SimState) -> shelbi_app::view::RunningSim {
+    shelbi_app::view::RunningSim {
+        id: id.into(),
+        device: "iPhone 17".into(),
+        os: "iOS 26.3".into(),
+        state,
+        started_by: None,
+        started_in: Some(place),
+    }
+}
+
+fn running_pill(id: &str) -> shelbi_app::view::RunningSim {
+    pill_sim(id, JobPlace::Orchestrator, shelbi_state::simulators::SimState::Running)
+}
+
+/// The hub's next sidebar has `sims` running.
+fn sims_running(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, sims: &[shelbi_app::view::RunningSim]) {
+    update(cx, h, |w, window, cx| {
+        let mut model = w.model.clone();
+        model.running_sims = sims.to_vec();
+        w.apply_feed(FeedEvent::Snapshot(Box::new(Snapshot { sidebar: Some(model), ..Default::default() })), window, cx);
+    });
+    draw(cx, h);
+}
+
+fn pill_drawn(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, id: &str) -> bool {
+    bounds_in(cx, h, leak(format!("sim-pill-{id}"))).is_some()
+}
+
+fn click_on(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, selector: &str) {
+    let at = bounds_in(cx, h, leak(selector.to_string())).unwrap_or_else(|| panic!("{selector} is drawn")).center();
+    vcx(cx, h).simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    draw(cx, h);
+    draw(cx, h);
+}
+
+fn right_click_on(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, selector: &str) {
+    let at = bounds_in(cx, h, leak(selector.to_string())).unwrap_or_else(|| panic!("{selector} is drawn")).center();
+    let mut v = vcx(cx, h);
+    v.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+    v.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+    cx.run_until_parked();
+    draw(cx, h);
+}
+
+fn toast_of(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) -> Option<String> {
+    read(cx, h, |w, cx| w.toast_showing(cx).map(|t| t.text))
+}
+
+/// Show the Orchestrator's page, whose own pane the pills here are on.
+fn on_orchestrator(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) {
+    update(cx, h, |w, window, cx| w.perform(HostCall::ShowView(View::Session("orch".into())), window, cx));
+    draw(cx, h);
+    draw(cx, h);
+    assert_eq!(read(cx, h, |w, _| w.pane_home().unwrap().page), Some(Page::Orchestrator));
+}
+
+/// The pane showing simulator `id`.
+fn showing(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, id: &str) -> Option<PaneId> {
+    shelbi_app::panes::sim_pills::showing(&layout(cx, h), id)
+}
+
+#[gpui::test]
+fn a_pill_opens_its_simulator_right_of_its_pane_then_focuses_it(cx: &mut TestAppContext) {
+    let (_f, h, sims) = setup_sims(cx);
+    let host = host();
+    sims.found.lock().unwrap().insert("s3".into(), Found::Here { sock: host.sock.clone() });
+    on_orchestrator(cx, h);
+    sims_running(cx, h, &[running_pill("s3")]);
+    assert!(pill_drawn(cx, h, "s3"), "the orchestrator's simulator is on its pane");
+
+    click_on(cx, h, "sim-pill-s3");
+    until(cx, h, "it opens", |cx| showing(cx, h, "s3").is_some());
+    let main = main_id(cx, h);
+    let pane = showing(cx, h, "s3").unwrap();
+    assert_eq!(layout(cx, h).leaves(), [main.clone(), pane.clone()], "on the right of its pane");
+    assert_eq!(focused(cx, h), pane);
+    assert!(sims.pills.lock().unwrap().is_empty(), "it has its pill already");
+
+    // Open already: its pane takes the focus, and nothing more opens.
+    update(cx, h, |w, _, cx| {
+        w.shown_panes_mut().unwrap().layout.focus_pane(&main);
+        cx.notify();
+    });
+    draw(cx, h);
+    click_on(cx, h, "sim-pill-s3");
+    assert_eq!(layout(cx, h).len(), 2);
+    assert_eq!(focused(cx, h), pane);
+
+    // Closing its pane leaves the pill.
+    update(cx, h, |w, window, cx| {
+        let at = w.pane_home().unwrap();
+        w.pane_close(&at, &pane, window, cx)
+    });
+    draw(cx, h);
+    assert!(showing(cx, h, "s3").is_none());
+    assert!(pill_drawn(cx, h, "s3"), "the pill stays");
+    assert!(sims.stopped.lock().unwrap().is_empty(), "and so does the simulator");
+}
+
+#[gpui::test]
+fn a_pill_in_a_split_pane_opens_beside_that_pane(cx: &mut TestAppContext) {
+    let (_f, h, sims) = setup_sims(cx);
+    let host = host();
+    sims.found.lock().unwrap().insert("s3".into(), Found::Here { sock: host.sock.clone() });
+    let shell = split_with(cx, h, PaneCommand::SplitRight, LaunchKind::Shell);
+    let main = main_id(cx, h);
+    update(cx, h, |w, _, cx| {
+        w.shown_panes_mut().unwrap().layout.focus_pane(&main);
+        cx.notify();
+    });
+    let place = JobPlace::Pane(shell.to_string());
+    sims_running(cx, h, &[pill_sim("s3", place, shelbi_state::simulators::SimState::Running)]);
+    assert!(bounds_in(cx, h, "job-pills").is_none(), "not the main pane's");
+    assert!(bounds_in(cx, h, leak(format!("job-pills-{shell}"))).is_some(), "the shell's");
+    click_on(cx, h, "sim-pill-s3");
+    until(cx, h, "it opens", |cx| showing(cx, h, "s3").is_some());
+    let pane = showing(cx, h, "s3").unwrap();
+    assert_eq!(layout(cx, h).leaves(), [main, shell, pane], "right of the shell, though the main pane had focus");
+}
+
+#[gpui::test]
+fn with_no_room_a_pill_says_so_and_nothing_else_changes(cx: &mut TestAppContext) {
+    let (_f, h, sims) = setup_sims(cx);
+    on_orchestrator(cx, h);
+    vcx(cx, h).simulate_resize(size(px(700.0), px(600.0)));
+    draw(cx, h);
+    sims_running(cx, h, &[running_pill("s3")]);
+    assert_eq!(layout(cx, h).len(), 1);
+    click_on(cx, h, "sim-pill-s3");
+    assert_eq!(toast_of(cx, h).as_deref(), Some("No room to split: make the window bigger or close a pane"));
+    // Still the main pane alone, with the focus.
+    let after = layout(cx, h);
+    assert_eq!(after.len(), 1);
+    assert_eq!(Some(after.focused()), after.main_pane());
+    assert!(read(cx, h, |w, _| w.sim_waiting_split.is_none()), "a later split opens no simulator");
+    assert!(sims.started.lock().unwrap().is_empty());
+}
+
+#[gpui::test]
+fn a_failed_pill_says_why_and_its_menu_only_stops_it(cx: &mut TestAppContext) {
+    use shelbi_state::simulators::SimState;
+    let (_f, h, sims) = setup_sims(cx);
+    on_orchestrator(cx, h);
+    let failed = SimState::Failed { reason: "the device didn't boot".into() };
+    sims_running(cx, h, &[pill_sim("s4", JobPlace::Orchestrator, failed), pill_sim("s5", JobPlace::Orchestrator, SimState::Starting)]);
+    click_on(cx, h, "sim-pill-s4");
+    assert_eq!(
+        toast_of(cx, h).as_deref(),
+        Some("iPhone 17 (s4) failed: the device didn't boot. Stop it to clear it away.")
+    );
+    assert_eq!(layout(cx, h).len(), 1, "nothing opens");
+
+    right_click_on(cx, h, "sim-pill-s4");
+    assert!(bounds_in(cx, h, crate::views::sim_pill_menu::MENU).is_some(), "its menu opens");
+    // Open and Take Screenshot are dimmed: a click on them does nothing.
+    click_on(cx, h, "sim-pill-menu-open");
+    assert_eq!(layout(cx, h).len(), 1);
+    click_on(cx, h, "sim-pill-menu-stop");
+    until(cx, h, "it stops", |_| !sims.stopped.lock().unwrap().is_empty());
+    assert_eq!(*sims.stopped.lock().unwrap(), ["s4"]);
+    assert!(!pill_drawn(cx, h, "s4"), "stopped, its pill goes");
+    assert!(pill_drawn(cx, h, "s5"), "the other stays");
+}
+
+#[gpui::test]
+fn the_menu_takes_a_screenshot_without_opening_it_and_esc_closes_it(cx: &mut TestAppContext) {
+    let (_f, h, sims) = setup_sims(cx);
+    on_orchestrator(cx, h);
+    sims_running(cx, h, &[running_pill("s3")]);
+    right_click_on(cx, h, "sim-pill-s3");
+    keys(cx, h, "escape");
+    assert!(bounds_in(cx, h, crate::views::sim_pill_menu::MENU).is_none(), "Esc closes it");
+    right_click_on(cx, h, "sim-pill-s3");
+    click_on(cx, h, "sim-pill-menu-screenshot");
+    until(cx, h, "it asks for one", |_| !sims.screenshots.lock().unwrap().is_empty());
+    until(cx, h, "the toast says why not", |cx| toast_of(cx, h).is_some());
+    assert_eq!(toast_of(cx, h).as_deref(), Some("Couldn't take a screenshot of iPhone 17: not in a test"));
+    assert_eq!(layout(cx, h).len(), 1, "nothing opens");
+}
+
+/// One opened by hand takes the pane it was opened from, if it has no pill.
+#[gpui::test]
+fn a_simulator_opened_by_hand_gets_its_pill_where_it_was_opened_from(cx: &mut TestAppContext) {
+    let (_f, h, sims) = setup_sims(cx);
+    let host = host();
+    sims.found.lock().unwrap().insert("s2".into(), Found::Here { sock: host.sock.clone() });
+    on_orchestrator(cx, h);
+    let id = split_for_sim(cx, h);
+    pick(cx, h, running_s2());
+    until(cx, h, "its pill is asked for", |_| !sims.pills.lock().unwrap().is_empty());
+    let (sim, place, known) = sims.pills.lock().unwrap()[0].clone();
+    assert_eq!((sim.as_str(), place), ("s2", JobPlace::Orchestrator), "the Orchestrator's own pane");
+    let main = main_id(cx, h);
+    assert!(known.contains(&main.to_string()) && known.contains(&id.to_string()), "{known:?}");
 }

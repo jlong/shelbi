@@ -474,7 +474,9 @@ fn pane_content(
             // cover: a first click on one opens it. A press on their row
             // focuses the pane as well. A shell tab's pane has no project's
             // jobs.
-            let jobs = at.page.as_ref().and_then(|_| job_pills::split_pane_row(sidebar, id, theme, cx)).map(|row| {
+            // Simulators run on this machine: a tab on another has none of them.
+            let sims = matches!(set.machine, super::set::PaneMachine::Local);
+            let jobs = at.page.as_ref().and_then(|_| job_pills::split_pane_row(sidebar, id, sims, theme, cx)).map(|row| {
                 let (at, id) = (at.clone(), id.clone());
                 row.when(!focused, |d| {
                     d.on_mouse_down(MouseButton::Left, cx.listener(move |w, _, window, cx| w.pane_clicked(&at, &id, window, cx)))

@@ -446,7 +446,7 @@ impl SimView {
     }
 
     fn save_screenshot(&mut self, png: Vec<u8>, cx: &mut Context<Self>) {
-        let name = format!("{} {}.png", self.pane.device, chrono::Local::now().format("%Y-%m-%d at %H.%M.%S"));
+        let name = screenshot_name(&self.pane.device);
         let work = cx.background_executor().spawn(async move {
             let dir = screenshot_dir();
             let path = dir.join(&name);
@@ -744,7 +744,7 @@ impl Render for SimView {
 /// Link to the host at `sock`. Pictures are decoded here, on the link's
 /// thread; the UI is woken for what's left in `inbox`.
 fn link_to(sock: &std::path::Path, inbox: Arc<Mutex<Inbox>>, wake: async_channel::Sender<()>) -> Result<SimLink, String> {
-    let decoder = Mutex::new(Decoder::default());
+    let decoder = Mutex::new(Decoder::new());
     let turn = Mutex::new(Turn::default());
     let on = move |event: LinkEvent| {
         let event = match event {
@@ -797,7 +797,7 @@ fn p3(status: &SimStatus) -> bool {
 }
 
 /// A PNG turned `turn` degrees clockwise, as shown, and its size then.
-fn upright_png(png: Vec<u8>, turn: u16) -> Option<(Vec<u8>, (u32, u32))> {
+pub(crate) fn upright_png(png: Vec<u8>, turn: u16) -> Option<(Vec<u8>, (u32, u32))> {
     let read = image::ImageReader::new(std::io::Cursor::new(&png)).with_guessed_format().ok()?;
     if turn.is_multiple_of(360) {
         let size = read.into_dimensions().ok()?;
@@ -814,9 +814,15 @@ fn upright_png(png: Vec<u8>, turn: u16) -> Option<(Vec<u8>, (u32, u32))> {
     Some((out.into_inner(), (picture.width(), picture.height())))
 }
 
+/// What a screenshot of `device` is called: `iPhone 17 2026-12-29 at
+/// 21.40.03.png`, as Apple's Simulator names them.
+pub(crate) fn screenshot_name(device: &str) -> String {
+    format!("{device} {}.png", chrono::Local::now().format("%Y-%m-%d at %H.%M.%S"))
+}
+
 /// Where screenshots go: the Desktop, as Apple's Simulator saves them, else
 /// home.
-fn screenshot_dir() -> PathBuf {
+pub(crate) fn screenshot_dir() -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     let desktop = home.join("Desktop");
     if desktop.is_dir() { desktop } else { home }
