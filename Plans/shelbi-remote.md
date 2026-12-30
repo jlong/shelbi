@@ -183,6 +183,12 @@ Today a session takes the size of whoever typed last. Typing one line from a pho
 - With nobody else attached, it fits the phone by itself.
 
 This needs one additive session capability: input that doesn't claim the size.
+Built in `rm-session-size` (#3158), as the session capability `size-claim`. What the phone has to do:
+
+- Call `release_size()` first thing after connecting, before it reports its size and attaches. From then on its typing doesn't take the size. `hold_size()` is Fit to Phone.
+- Check `supports("size-claim")`. A session started by an older Shelbi doesn't have it, so warn that typing there resizes the session.
+- Someone typing at a desktop ends Fit to Phone. The phone sees a `resized` event with a size that isn't its own, and can offer the button again.
+- A phone that drops off the network gives the size back only once its connection closes, which depends on how soon SSH notices.
 
 ## Phases
 
@@ -200,7 +206,7 @@ Each phase ends with something usable. Issues are filed once this plan is approv
 - [ ] `rm-client-split`: the parts of `shelbi-client` a phone needs, without `shelbi-session`
 - [ ] `rm-api`: `shelbi-remote-api`, the `remote` relay service, compatibility tests
 - [ ] `rm-pairing`: `shelbi remote pair` and `phones`, Settings ▸ Phones, removal
-- [ ] `rm-session-size`: input that doesn't claim the size
+- [x] `rm-session-size`: input that doesn't claim the size
 
 ### 2. iPhone, watch and answer
 
