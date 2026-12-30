@@ -300,6 +300,10 @@ impl Link for FakeLink {
         Ok(b"\x89PNG\r\n\x1a\npretend".to_vec())
     }
 
+    async fn set_ui(&self, ui: super::Ui) -> Result<()> {
+        self.fake.op("ui", &format!("{} {ui:?}", self.udid))
+    }
+
     async fn ended(&self) -> String {
         while std::fs::remove_file(self.fake.dir.join("drop-link")).is_err() {
             tokio::time::sleep(Duration::from_millis(20)).await;

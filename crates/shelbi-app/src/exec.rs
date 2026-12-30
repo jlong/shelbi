@@ -88,6 +88,10 @@ pub enum Effect {
     /// between machines only, [`crate::CommandModel::switch_machine`]; the
     /// TUI's model never lists it). Nothing reaches a daemon.
     SwitchMachine,
+    /// List this machine's simulators in the palette, to open one in a pane
+    /// (a client that draws them) or stop one. Nothing reaches a daemon: the
+    /// store is read, and a stop marks it there.
+    ListSimulators,
     /// Open `project`, a project on another machine shown in a native
     /// window, in its terminal view: that machine's own Shelbi over `ssh -t`
     /// (the registry lists it only in a remote window,

@@ -26,6 +26,8 @@ use super::store::Found;
 use super::{EndSession, PaneEnv, PaneFacts, PaneLink};
 use crate::theme::card;
 use crate::views::session_view::SessionView;
+use crate::views::sim_view::SimView;
+use shelbi_app::panes::sim_menu::SimMenuFacts;
 
 /// Where a tab's pane sessions run. A workspace's shell may run on another of
 /// the project's machines, which its launch names (`on`): it is reached from
@@ -109,6 +111,10 @@ pub struct PaneSet {
     pub(crate) sessions: HashMap<PaneId, PaneSession>,
     /// Each pane still choosing: its placeholder's keyboard focus.
     pub(crate) choosing: HashMap<PaneId, FocusHandle>,
+    /// Each simulator pane's view.
+    pub(crate) sims: HashMap<PaneId, SimPaneView>,
+    /// Simulator › in the load menu, read off the UI thread at each split.
+    pub(crate) sim_facts: Option<SimMenuFacts>,
     /// One session in one pane at most (catalog row 25).
     pub(crate) shown: ShownSessions,
     /// The load menu's facts, read once off the UI thread.
@@ -174,6 +180,14 @@ impl PaneSession {
     }
 }
 
+/// A simulator pane's view, and what the window hears from it.
+pub struct SimPaneView {
+    /// The simulator it shows (empty while one starts).
+    pub(crate) id: String,
+    pub(crate) view: Entity<SimView>,
+    pub(crate) _events: Subscription,
+}
+
 /// An ended card's facts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ended {
@@ -217,6 +231,8 @@ impl PaneSet {
             layout,
             sessions: HashMap::new(),
             choosing: HashMap::new(),
+            sims: HashMap::new(),
+            sim_facts: None,
             shown: ShownSessions::default(),
             facts: None,
             area: None,
@@ -362,11 +378,19 @@ impl PaneSet {
         if let Some(handle) = self.choosing.get(id) {
             return Some(handle.clone());
         }
+        if let Some(sim) = self.sims.get(id) {
+            return Some(sim.view.read(cx).focus_handle().clone());
+        }
         let session = self.sessions.get(id)?;
         if session.ended.is_some() {
             return Some(session.card_focus.clone());
         }
         Some(session.view.read(cx).focus_target(cx))
+    }
+
+    /// The pane showing simulator `sim`.
+    pub fn sim_pane(&self, sim: &str) -> Option<&SimPaneView> {
+        self.sims.values().find(|p| p.id == sim)
     }
 
     /// Whether a pane other than the main one has the keyboard.

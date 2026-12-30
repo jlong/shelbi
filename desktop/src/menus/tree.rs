@@ -571,6 +571,8 @@ pub fn place(kind: &CommandKind) -> Placement {
         CommandKind::NewWindow => Placement::File,
         // View ▸ Switch Machine…, live while the machine switcher shows.
         CommandKind::SwitchMachine => Placement::View,
+        // View ▸ Simulators…, beside the machine's other things.
+        CommandKind::ListSimulators => Placement::View,
         // Window ▸ Panes, where iTerm's and Ghostty's split commands are.
         CommandKind::Pane(_) => Placement::Window,
         CommandKind::OpenEditor { .. } => Placement::File,
@@ -846,6 +848,8 @@ fn view_menu(
             // A native remote window's project in the far TUI (`ssh -t`);
             // gray in a window on this machine.
             slot("action:open-terminal-view", "Open in Terminal View", None),
+            // This Mac's simulators, to open in a pane or stop.
+            slot(shelbi_app::command::SIMULATORS, "Simulators\u{2026}", None),
         ]
         .into_iter()
         // The machine switcher's menu (⇧⌘M): in the menu only while the
@@ -1553,6 +1557,7 @@ mod tests {
                 "Switch Orchestrator Provider…",
                 "-",
                 "Open in Terminal View",
+                "Simulators…",
                 // A remote is held in the fixture: the switcher shows.
                 "Switch Machine…",
             ]

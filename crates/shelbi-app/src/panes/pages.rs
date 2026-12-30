@@ -192,7 +192,8 @@ pub enum Leaving {
 /// said it is doing ([`needs_asking`] says when to ask).
 pub fn leaving(content: &PaneContent, over: bool, activity: PaneActivity) -> Leaving {
     match content {
-        PaneContent::Main | PaneContent::Choosing { .. } => Leaving::Drop,
+        // A simulator pane only shows it: the simulator runs on without it.
+        PaneContent::Main | PaneContent::Choosing { .. } | PaneContent::Simulator(_) => Leaving::Drop,
         PaneContent::Session(_) if over || activity == PaneActivity::Ended => Leaving::Drop,
         PaneContent::Session(launch) if launch.kind.is_shell() && activity == PaneActivity::AtPrompt => {
             Leaving::Close

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use shelbi_proto::sim::{Picture, SimButton, SimOrientation, SimScreen, SimView, TouchPhase};
+use shelbi_proto::sim::{Picture, SimButton, SimOrientation, SimScreen, SimTextSize, SimView, TouchPhase};
 use shelbi_state::simulators::{SimDevice, SimInventory, SimPlatform, SimSupport};
 
 pub mod fake;
@@ -121,11 +121,22 @@ pub trait Link: Send + Sync {
     /// The screen now, as a PNG.
     async fn screenshot(&self) -> Result<Vec<u8>>;
 
+    /// Change one of the device's settings. Needs no touch: a device shown as
+    /// screenshots takes it too.
+    async fn set_ui(&self, ui: Ui) -> Result<()>;
+
     /// Returns when the connection is gone, with why.
     async fn ended(&self) -> String;
 
     /// Close it. Everything opened from it has been closed before.
     async fn close(&self);
+}
+
+/// A setting of the device's own, as Settings has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ui {
+    Appearance { dark: bool },
+    TextSize(SimTextSize),
 }
 
 /// The live screen, while it is being captured.

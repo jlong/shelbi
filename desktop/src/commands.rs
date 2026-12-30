@@ -35,6 +35,9 @@ pub trait CommandHost {
     /// Open the machine switcher's menu, the keyboard on the window's
     /// machine.
     fn switch_machine(&mut self);
+    /// List this machine's simulators in the palette, to open one in a
+    /// pane or stop it.
+    fn list_simulators(&mut self);
     /// Run a split-pane command in the shown tab, as its chord does (the
     /// tab's `PaneSet`: a split and its load menu, Close Pane, the shared
     /// arrange).
@@ -176,6 +179,8 @@ pub fn dispatch_command(kind: &CommandKind, host: &mut impl CommandHost) {
         // View ▸ Switch Machine… (⇧⌘M): the switcher's menu at the tab
         // bar's left (`CommandModel::switch_machine`, while it shows).
         CommandKind::SwitchMachine => host.switch_machine(),
+        // View ▸ Simulators…: the palette, on this Mac's simulators.
+        CommandKind::ListSimulators => host.list_simulators(),
         // Window ▸ Panes and the palette's pane rows (Split Right, Close
         // Pane, Focus Pane Left ...): the shown tab's pane host, as the
         // pane chords reach it.
@@ -262,6 +267,8 @@ pub fn sends_to_daemon(kind: &CommandKind) -> bool {
         CommandKind::NewWindow => false,
         // Opens a menu; a pick connects over SSH, not to this daemon.
         CommandKind::SwitchMachine => false,
+        // Reads the simulators' store; Stop marks it there, not the daemon.
+        CommandKind::ListSimulators => false,
         // The window's own panes: a new pane's session is spawned by this
         // client (or on a remote tab's machine by its relay), never by the
         // daemon.
@@ -359,6 +366,9 @@ mod tests {
         }
         fn switch_machine(&mut self) {
             self.0.push("switch-machine".into());
+        }
+        fn list_simulators(&mut self) {
+            self.0.push("list-simulators".into());
         }
         fn pane(&mut self, command: PaneCommand) {
             self.0.push(command.id());
@@ -518,6 +528,7 @@ mod tests {
             ),
             (CommandKind::NewWindow, "new-window"),
             (CommandKind::SwitchMachine, "switch-machine"),
+            (CommandKind::ListSimulators, "list-simulators"),
             (CommandKind::Pane(PaneCommand::SplitRight), "pane:split-right"),
             (CommandKind::Pane(PaneCommand::Close), "pane:close"),
             (
@@ -665,6 +676,7 @@ mod tests {
                 "open-shell:Workspace(\"alpha\")",
                 "new-window",
                 "switch-machine",
+                "list-simulators",
                 "pane:split-right",
                 "pane:close",
                 "pane:swap-up",

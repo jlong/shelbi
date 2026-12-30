@@ -266,6 +266,15 @@ fn log_predicate(bundle: &str, program: &str) -> String {
     )
 }
 
+/// Change a setting of the device's: `simctl ui <udid> appearance dark`.
+pub async fn ui(udid: &str, ui: crate::backend::Ui) -> Result<()> {
+    let (what, value) = match ui {
+        crate::backend::Ui::Appearance { dark } => ("appearance", if dark { "dark" } else { "light" }),
+        crate::backend::Ui::TextSize(size) => ("content_size", size.simctl()),
+    };
+    simctl(&["ui", udid, what, value], COMMAND).await.map(drop)
+}
+
 pub async fn screenshot(udid: &str) -> Result<Vec<u8>> {
     simctl(&["io", udid, "screenshot", "--type=png", "-"], COMMAND).await
 }

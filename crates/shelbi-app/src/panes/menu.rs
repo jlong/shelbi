@@ -19,11 +19,14 @@
 //!   shipped ones first, each with its runner; one whose runner is missing
 //!   is dimmed with the runner named (row 18). In a tab with no project the
 //!   whole row is dimmed.
+//! - **Simulator ›** lists this machine's simulators ([`super::sim_menu`]), in
+//!   a client that draws them.
 //! - **Esc** at the top loads a Shell (open question 2).
 
 use std::path::Path;
 
 use super::facts::{AgentFact, MenuFacts, RunnerFact};
+use super::sim_menu::SimMenuFacts;
 use super::launch::{Availability, LaunchRefused};
 use super::LaunchKind;
 use crate::overlay::palette_menu::{Menu, MenuAction, MenuCancel, MenuRow};
@@ -46,8 +49,10 @@ fn ordered(agents: &[AgentFact]) -> Vec<&AgentFact> {
 }
 
 /// The load menu for a pane starting in `dir` on the machine `facts`
-/// describe; `home` is that machine's home, for `~` in the title.
-pub fn load_menu(facts: &MenuFacts, dir: &Path, home: Option<&Path>) -> Menu {
+/// describe; `home` is that machine's home, for `~` in the title. `sims` is
+/// what Simulator › offers; `None` leaves the row out, for a client that
+/// doesn't draw simulators (the TUI).
+pub fn load_menu(facts: &MenuFacts, dir: &Path, home: Option<&Path>, sims: Option<&SimMenuFacts>) -> Menu {
     let load = |kind| MenuAction::LoadPane(kind);
     let mut shell = MenuRow::action("Shell", load(LaunchKind::Shell));
     if let Some(name) = &facts.shell {
@@ -65,7 +70,7 @@ pub fn load_menu(facts: &MenuFacts, dir: &Path, home: Option<&Path>) -> Menu {
     Menu {
         title: LOAD_MENU_TITLE.to_string(),
         context: Some(crate::add_project_wizard::tilde(dir, home)),
-        rows: vec![shell, editor, runner, agent],
+        rows: [shell, editor, runner, agent].into_iter().chain(sims.map(SimMenuFacts::row)).collect(),
         on_cancel: Some(MenuCancel { label: "shell".to_string(), action: load(LaunchKind::Shell) }),
     }
 }

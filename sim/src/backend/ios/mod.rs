@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use shelbi_proto::sim::{Codec, Picture, SimOrientation, SimScreen, SimView};
 use shelbi_state::simulators::{SimDevice, SimInventory, SimPlatform, SimSupport, SupportLevel};
 
-use super::{Backend, Boot, InputStream, Link, LogAsk, Pictures};
+use super::{Backend, Boot, InputStream, Link, LogAsk, Pictures, Ui};
 use crate::turn;
 
 mod companion;
@@ -191,7 +191,7 @@ impl Backend for Ios {
             Ok((companion, idb, described)) => {
                 let held = idb.orientation().await.unwrap_or_default();
                 let turns_itself = facts.xcode_major() >= TURNS_ITSELF;
-                Ok(Arc::new(Live { companion, idb, turns_itself, described, held: Mutex::new(held) }))
+                Ok(Arc::new(Live { udid: udid.to_string(), companion, idb, turns_itself, described, held: Mutex::new(held) }))
             }
             // The device itself is fine, and can still be looked at.
             Err(e) => {
@@ -226,6 +226,7 @@ impl Backend for Ios {
 // Live, through idb_companion
 
 struct Live {
+    udid: String,
     companion: Companion,
     idb: Idb,
     turns_itself: bool,
@@ -266,6 +267,10 @@ impl Link for Live {
 
     async fn screenshot(&self) -> Result<Vec<u8>> {
         self.idb.screenshot().await
+    }
+
+    async fn set_ui(&self, ui: Ui) -> Result<()> {
+        simctl::ui(&self.udid, ui).await
     }
 
     async fn ended(&self) -> String {
@@ -311,6 +316,10 @@ impl Link for Screenshots {
 
     async fn screenshot(&self) -> Result<Vec<u8>> {
         simctl::screenshot(&self.udid).await
+    }
+
+    async fn set_ui(&self, ui: Ui) -> Result<()> {
+        simctl::ui(&self.udid, ui).await
     }
 
     /// Nothing is open that could end. The host notices the device going.

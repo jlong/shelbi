@@ -217,6 +217,7 @@ pub fn command_unavailable(kind: &CommandKind, host: &str) -> Option<String> {
         CommandKind::DetachOtherClients => {
             format!("Detaching {host}'s other clients isn't available in a remote window.")
         }
+        CommandKind::ListSimulators => format!("Simulators on {host} aren't shown in a remote window yet."),
         CommandKind::OpenEditor { .. }
         | CommandKind::ShowView(_)
         | CommandKind::ToggleZen

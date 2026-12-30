@@ -16,7 +16,7 @@ use shelbi_proto::sim::{SimInput, SimScreen, TouchPhase};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use crate::backend::{Event, InputStream, Link, Untypeable};
+use crate::backend::{Event, InputStream, Link, Ui, Untypeable};
 use crate::screen::Screen;
 use crate::{turn, LinkNow};
 
@@ -160,6 +160,17 @@ impl Queue {
             }
             return type_text(&*link, text).await;
         }
+        let ui = match input {
+            SimInput::Appearance { dark } => Some(Ui::Appearance { dark }),
+            SimInput::TextSize { size } => Some(Ui::TextSize(size)),
+            _ => None,
+        };
+        if let Some(ui) = ui {
+            // A setting, not a gesture: no touch needed, and no finger in the way.
+            let link = self.link.borrow().clone();
+            let Some(link) = link else { bail!("the simulator isn't ready yet") };
+            return link.set_ui(ui).await.map(|()| String::new());
+        }
         self.act_on_screen(client, input).await.map(|()| String::new())
     }
 
@@ -202,6 +213,7 @@ impl Queue {
                 held(&*link, vec![Event::Button { button, down: true }], vec![Event::Button { button, down: false }]).await
             }
             SimInput::Rotate { to } => self.screen.turn(&*link, to).await,
+            SimInput::Appearance { .. } | SimInput::TextSize { .. } => unreachable!("set before"),
             SimInput::Unknown => bail!("this simulator's host is older than its client and can't do that"),
         }
     }

@@ -381,6 +381,8 @@ pub(crate) enum PaneView {
     Ended(Ended),
     /// It couldn't start or attach.
     Failed(String),
+    /// A simulator: the desktop app draws it, this one says so.
+    Simulator,
 }
 
 /// What [`PaneHost::close_focused`] did.
@@ -603,6 +605,7 @@ impl PaneHost {
         match self.layout.pane(id)? {
             PaneContent::Main => None,
             PaneContent::Choosing { .. } => Some(PaneView::Choosing),
+            PaneContent::Simulator(_) => Some(PaneView::Simulator),
             PaneContent::Session(_) => {
                 // Restored and still looking for its session.
                 let Some(s) = self.sessions.get(id) else { return Some(PaneView::Starting) };
@@ -729,7 +732,7 @@ impl PaneHost {
         match self.facts.clone() {
             Some(facts) => {
                 self.menu_wanted = None;
-                Some(shelbi_app::panes::menu::load_menu(&facts.menu, &dir, Some(&facts.home)))
+                Some(shelbi_app::panes::menu::load_menu(&facts.menu, &dir, Some(&facts.home), None))
             }
             None => {
                 self.menu_wanted = Some(id.clone());
@@ -1140,6 +1143,7 @@ impl PaneHost {
         match self.layout.pane(id)? {
             PaneContent::Main => None,
             PaneContent::Choosing { dir } => Some(dir.clone()),
+            PaneContent::Simulator(sim) => Some(sim.dir.clone()),
             PaneContent::Session(launch) => Some(
                 self.sessions
                     .get(id)
@@ -1214,7 +1218,7 @@ impl PaneHost {
                 }
                 return KeyStep::Handled;
             }
-            Some(PaneView::Starting) => return KeyStep::Handled,
+            Some(PaneView::Starting | PaneView::Simulator) => return KeyStep::Handled,
             Some(PaneView::Live) => {}
         }
         let Some(s) = self.sessions.get_mut(&id) else { return KeyStep::Ignored };
@@ -1454,6 +1458,14 @@ impl PaneHost {
                 PaneContent::Choosing { .. } => {
                     clear(buf, r);
                     render_centered(buf, r, &[(CHOOSING_TEXT.to_string(), dim())]);
+                }
+                PaneContent::Simulator(sim) => {
+                    clear(buf, r);
+                    let lines = [
+                        (format!("{} simulator ({})", sim.device, sim.id), dim()),
+                        ("The desktop app shows simulators. Here they are listed: Simulators… in the palette.".to_string(), dim()),
+                    ];
+                    render_centered(buf, r, &lines);
                 }
                 PaneContent::Session(launch) => {
                     let what = describe(launch, &home);
