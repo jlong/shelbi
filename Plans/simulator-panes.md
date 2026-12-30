@@ -153,26 +153,28 @@ Issues are filed once this plan is approved.
 ### 1. Simulators without a picture
 
 - [ ] `simulator-panes` (the parent issue): `shelbi-sim`, its store, owners, limits, cleanup
-- [ ] `sim-cli`: `shelbi sim …` and the worker instructions
-- [ ] `sim-setup`: first-use setup and the Settings choices
+- [x] `sim-cli`: `shelbi sim …` and the worker instructions
+- [x] `sim-setup`: first-use setup and the Settings choices
 
 Useful alone: agents can already run and check an app.
 
 ### 2. Panes and pills, on this Mac
 
-- [ ] `sim-pane`: the pane, video, mouse and keys, header controls, restore
+- [x] `sim-pane`: the pane, video, mouse and keys, header controls, restore
 - [ ] `sim-pills`: pills beside jobs, click to open on the right, the Simulator menu entry
 
-### 3. Android
+### 3. Other machines
+
+- [ ] `sim-relay`: start, show and use a simulator on another machine
+- [ ] `sim-remote-window`: the same in a remote project's window
+
+### 4. Android
+
+Its own issue, not part of `simulator-panes`. It starts after the iOS work is on `main`, so iOS ships first.
 
 - [x] `sim-android-spike`: measure both ways of showing an Android emulator on a Mac
 - [ ] `sim-android`: the same through the emulator, on macOS
 - [ ] Android on Linux: measure first, then build
-
-### 4. Other machines
-
-- [ ] `sim-relay`: start, show and use a simulator on another machine
-- [ ] `sim-remote-window`: the same in a remote project's window
 
 ### 5. Later
 
@@ -218,6 +220,7 @@ Useful alone: agents can already run and check an app.
 3. **An issue in review keeps its simulator running** until it is accepted or sent back.
 4. **The limit is asked for when the user sets the feature up**, with 2 suggested. It can be changed later in Settings.
 5. **Clicking a pill whose simulator is already open focuses its pane.**
+6. **Android ships separately from iOS.** `sim-android` is its own issue against `main`, and until it lands the setup doesn't mention Android tools.
 
 ## Sources
 
