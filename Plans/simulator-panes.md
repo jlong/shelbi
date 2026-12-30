@@ -161,7 +161,7 @@ Useful alone: agents can already run and check an app.
 ### 2. Panes and pills, on this Mac
 
 - [x] `sim-pane`: the pane, video, mouse and keys, header controls, restore
-- [ ] `sim-pills`: pills beside jobs, click to open on the right, the Simulator menu entry
+- [x] `sim-pills`: pills beside jobs, click to open on the right, the Simulator menu entry
 
 ### 3. Other machines
 
