@@ -165,7 +165,7 @@ Useful alone: agents can already run and check an app.
 
 ### 3. Other machines
 
-- [ ] `sim-relay`: start, show and use a simulator on another machine
+- [x] `sim-relay`: start, show and use a simulator on another machine
 - [ ] `sim-remote-window`: the same in a remote project's window
 
 ### 4. Android
