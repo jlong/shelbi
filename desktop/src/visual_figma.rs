@@ -3460,6 +3460,7 @@ impl Run {
             state,
             started_by: by.map(|ws| JobStarter { workspace: ws.into(), agent: None, task: charlies.clone() }),
             started_in: by.is_none().then_some(JobPlace::Orchestrator),
+            machine: None,
         };
         self.sidebar.running_sims = vec![
             sim("s1", "iPhone 17", SimState::Running, None),

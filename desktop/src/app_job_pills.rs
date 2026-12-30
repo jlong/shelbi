@@ -96,6 +96,7 @@ impl ShelbiWindow {
             state: SimState::Running,
             started_by: None,
             started_in: Some(shelbi_state::awareness::JobPlace::Pane(pane)),
+            machine: None,
         });
         cx.notify();
     }
