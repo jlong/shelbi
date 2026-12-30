@@ -656,6 +656,60 @@ fn a_drop_that_fails_leaves_nothing_there() {
     }
 }
 
+/// A drop saved under `dir/drops` that nobody used for 8 days.
+#[cfg(unix)]
+fn old_drop(dir: &Path) -> PathBuf {
+    let drop = shelbi_client::relay::services::fresh_private_dir(&dir.join("drops"), "").unwrap();
+    std::fs::create_dir(drop.join("0")).unwrap();
+    std::fs::write(drop.join("0/old"), "old").unwrap();
+    let then = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
+    let times = std::fs::FileTimes::new().set_accessed(then).set_modified(then);
+    // What is in it first: a directory's own time is set last.
+    for path in [drop.join("0/old"), drop.join("0"), drop.clone()] {
+        std::fs::File::open(path).unwrap().set_times(times).unwrap();
+    }
+    drop
+}
+
+// Setting a directory's times takes special flags on Windows.
+#[cfg(unix)]
+#[test]
+fn a_new_drop_removes_old_ones_and_one_that_cant_be_is_logged() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (old, stuck) = (old_drop(dir.path()), old_drop(dir.path()));
+    let mode = |mode| std::fs::set_permissions(stuck.join("0"), std::fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o500);
+    let (told, logged) = channel::<String>();
+    let told = Mutex::new(told);
+    let relay = start_relay(
+        dir.path(),
+        RelayServices {
+            drop_dir: Some(dir.path().join("drops")),
+            drop_log: Some(Arc::new(move |why| told.lock().unwrap().send(why.to_string()).unwrap())),
+            ..RelayServices::default()
+        },
+    );
+    let small = dir.path().join("small");
+    std::fs::write(&small, "small").unwrap();
+    let items = [DropItem { name: "new".into(), entries: vec![file("", &small)] }];
+
+    let saved = send_drop(relay.open_service(drop_here()).unwrap(), &items).unwrap();
+    // Root can remove anything.
+    if !shelbi_core::platform::is_root() {
+        let why = logged.recv_timeout(DEADLINE).unwrap();
+        assert!(why.contains(stuck.to_str().unwrap()), "{why}");
+        assert!(stuck.join("0/old").exists());
+        mode(0o700);
+    }
+    let since = std::time::Instant::now();
+    while old.exists() {
+        assert!(since.elapsed() < DEADLINE, "the old drop was never removed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(std::fs::read_to_string(&saved[0]).unwrap(), "small");
+}
+
 #[test]
 fn a_drop_for_a_session_elsewhere_is_passed_on_to_its_machine() {
     let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

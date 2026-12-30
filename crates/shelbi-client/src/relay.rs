@@ -67,6 +67,7 @@ use shelbi_proto::{
     RELAY_SERVICES_VERSION,
 };
 
+pub mod drop_cleanup;
 pub mod drops;
 pub mod services;
 
@@ -924,8 +925,11 @@ pub struct RelayServices {
     /// Only the relay's own `subscribe` frame is ever written to it.
     pub hub_socket: Option<PathBuf>,
     /// Where the `drop` service saves what is dropped on a terminal of this
-    /// machine (each item in a fresh directory under it). `None`: it takes none.
+    /// machine (each drop in a fresh directory under it, removed again once
+    /// it's old: [`drop_cleanup`]). `None`: it takes none.
     pub drop_dir: Option<PathBuf>,
+    /// Told why old drops couldn't be removed. The drop that came in goes on.
+    pub drop_log: Option<drop_cleanup::DropLog>,
     /// Finds the machine a `drop` for one of a project's sessions goes to. The
     /// far CLI injects one backed by `shelbi_orchestrator::session_connect`.
     /// `None`: only a `drop` for this machine itself is taken.
@@ -947,6 +951,7 @@ impl std::fmt::Debug for RelayServices {
             .field("control_socket", &self.control_socket)
             .field("hub_socket", &self.hub_socket)
             .field("drop_dir", &self.drop_dir)
+            .field("drop_log", &self.drop_log.is_some())
             .field("drop", &self.drop.is_some())
             .field("session", &self.session.is_some())
             .field("pane", &self.pane.is_some())

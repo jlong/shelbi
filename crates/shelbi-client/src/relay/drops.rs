@@ -7,13 +7,15 @@
 //! is one tag byte, then a [`Step`] in JSON or a piece of the file the last
 //! step opened. The relay's payloads are [`Reply`]s in JSON.
 //!
-//! **What is saved.** Each dropped item gets a fresh private directory, under
-//! its own name, so two items of one name never meet. A folder's contents keep
-//! their names and places in it. A path is a list of names, each checked to be
-//! one plain name, so nothing lands outside the item's directory. A link's
-//! target is named from the item's own top, so it can't lead out of it, and
-//! links are made last, so nothing is ever written through one. A drop that
-//! fails, or whose sender goes away, is removed whole.
+//! **What is saved.** Each drop gets a fresh private directory, and each item
+//! in it one of its own (`<drop>/<number>/<name>`), so two items of one name
+//! never meet. A folder's contents keep their names and places in it. A path is
+//! a list of names, each checked to be one plain name, so nothing lands outside
+//! the item's directory. A link's target is named from the item's own top, so it
+//! can't lead out of it, and links are made last, so nothing is ever written
+//! through one. A drop that fails, or whose sender goes away, is removed whole.
+//! One that was saved goes once nobody has used it for a while
+//! ([`super::drop_cleanup`]).
 //!
 //! **Pace.** The channel also carries every terminal on that machine, and its
 //! keepalive counts what comes back. So a sender has at most [`WINDOW`] bytes
@@ -28,7 +30,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use shelbi_proto::RelayFrame;
 
-use super::services::{fresh_private_dir, frame_message, read_message, take_message};
+use super::drop_cleanup::CopyLock;
+use super::services::{fresh_private_dir, frame_message, private_dir_builder, read_message, take_message};
 use super::{send_out, RelayStream, SharedOut};
 use crate::error::ClientError;
 use crate::transport::{ReadTimeout, Transport};
@@ -283,9 +286,10 @@ pub(super) fn receive(stream: u32, root: &Path, chunks: Receiver<Vec<u8>>, out: 
 /// A drop being saved. Removed again when dropped, unless `kept`.
 struct Incoming {
     root: PathBuf,
-    /// Each item's own directory.
-    dirs: Vec<PathBuf>,
-    /// Where each item is, in its directory.
+    /// The drop's own directory, once its first item came, and what keeps it
+    /// from being cleaned up until all is saved.
+    dir: Option<(PathBuf, Option<CopyLock>)>,
+    /// Where each item is, in a directory of its own in `dir`.
     items: Vec<PathBuf>,
     /// The links still to be made, and what each holds.
     links: Vec<(PathBuf, PathBuf)>,
@@ -303,7 +307,8 @@ impl Drop for Incoming {
         }
         // Closed first: Windows doesn't remove an open file.
         self.file = None;
-        for dir in &self.dirs {
+        if let Some((dir, lock)) = self.dir.take() {
+            drop(lock);
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -313,7 +318,7 @@ impl Incoming {
     fn new(root: &Path) -> Self {
         Incoming {
             root: root.to_path_buf(),
-            dirs: Vec::new(),
+            dir: None,
             items: Vec::new(),
             links: Vec::new(),
             file: None,
@@ -356,9 +361,8 @@ impl Incoming {
         match step {
             Step::Item { name } => {
                 self.count()?;
-                let dir = fresh_private_dir(&self.root, "").map_err(|e| unsaved(&self.root, e))?;
+                let dir = self.item_dir().map_err(|e| unsaved(&self.root, e))?;
                 self.items.push(dir.join(item_name(&name)));
-                self.dirs.push(dir);
             }
             Step::Dir { path } => {
                 self.count()?;
@@ -396,6 +400,9 @@ impl Incoming {
                 for (path, target) in std::mem::take(&mut self.links) {
                     make_link(&target, &path).map_err(|e| unsaved(&path, e))?;
                 }
+                if let Some((_, lock)) = &mut self.dir {
+                    *lock = None;
+                }
                 let paths = self.items.iter().map(|p| p.to_str().map(str::to_string));
                 return match paths.collect::<Option<Vec<_>>>() {
                     Some(paths) => Ok(Some(paths)),
@@ -404,6 +411,21 @@ impl Incoming {
             }
         }
         Ok(None)
+    }
+
+    /// A new private directory for the next item, in the drop's own.
+    fn item_dir(&mut self) -> io::Result<PathBuf> {
+        let drop = match &self.dir {
+            Some((dir, _)) => dir,
+            None => {
+                let dir = fresh_private_dir(&self.root, "")?;
+                let lock = CopyLock::take(&dir);
+                &self.dir.insert((dir, Some(lock))).0
+            }
+        };
+        let dir = drop.join(self.items.len().to_string());
+        private_dir_builder().create(&dir)?;
+        Ok(dir)
     }
 
     fn count(&mut self) -> Result<(), String> {
@@ -520,6 +542,24 @@ mod tests {
         incoming.take(&[BYTES, 1, 2]).unwrap();
         assert!(incoming.take(&[BYTES, 3]).is_err(), "bytes past its end");
         assert!(step(&mut incoming, file(0)).is_err(), "the name is taken");
+    }
+
+    #[test]
+    fn a_drop_is_safe_from_the_cleanup_until_all_of_it_arrived() {
+        use super::super::drop_cleanup::{remove_old_drops, KEEP_DROPS};
+        let root = tempfile::tempdir().unwrap();
+        let much_later = std::time::SystemTime::now() + 10 * KEEP_DROPS;
+        let clean = || remove_old_drops(root.path(), much_later, &|why| panic!("{why}"));
+        let mut incoming = folder(root.path());
+        step(&mut incoming, Step::File { path: names(&["a"]), len: 2 }).unwrap();
+        incoming.take(&[BYTES, 1]).unwrap();
+        clean();
+        incoming.take(&[BYTES, 2]).unwrap();
+        let paths = step(&mut incoming, Step::Done).unwrap().unwrap();
+        incoming.kept = true;
+        assert_eq!(std::fs::read(Path::new(&paths[0]).join("a")).unwrap(), [1, 2]);
+        clean();
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
 
     #[test]
