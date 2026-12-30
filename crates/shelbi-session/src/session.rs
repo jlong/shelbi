@@ -27,10 +27,10 @@
 //! Every output chunk and every in-band `resized` marker is assigned a sequence
 //! number under one gate ([`Shared::output`]) and enqueued to clients while the
 //! gate is held, so the two travel in one totally ordered stream. The PTY takes
-//! the size of the most recently active client (last to send input), debounced
-//! by [`RESIZE_DEBOUNCE`] so a drag of the window does not thrash the child.
+//! the size of the most recently active client (last to send input, or to claim
+//! it: see [`crate::sizing`]), debounced by [`RESIZE_DEBOUNCE`] so a drag of the
+//! window does not thrash the child.
 
-use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -49,6 +49,7 @@ use crate::layout::SessionPaths;
 use crate::lock::SessionLock;
 use crate::meta::{ExitRecord, Meta};
 use crate::responder::{ColorState, CursorSource, FixedCursor, KittyFlags, Responder};
+use crate::sizing::{Size, Sizing};
 use crate::transport::{info_data, serve_client, ClientRegistry};
 
 /// Lines of scrollback included (above the last screen) in `final.txt`.
@@ -159,24 +160,6 @@ pub struct RunArgs {
 #[derive(Default)]
 struct OutputGate {
     next_seq: u64,
-}
-
-/// Which client's size the PTY should take, and the debounce bookkeeping.
-#[derive(Default)]
-struct Sizing {
-    /// The last client to send input; the PTY follows its viewport.
-    active: Option<u64>,
-    /// Each connected client's last reported viewport.
-    per_client: HashMap<u64, (u16, u16)>,
-    /// The size the debouncer should settle on, if different from `applied`.
-    target: Option<(u16, u16)>,
-    /// Bumped on every resize request so the debouncer can tell a burst from a
-    /// settled value.
-    generation: u64,
-    /// The size currently applied to the PTY.
-    applied: (u16, u16),
-    /// Set on teardown so the debounce thread exits.
-    closed: bool,
 }
 
 /// The clients showing this session and the colors each draws it in, in the
@@ -423,6 +406,7 @@ impl Shared {
         }
         ch.mark_attached(true);
         drop(gate);
+        self.update_sizing(|s| s.attached(ch.id));
         ch.want_foreground_told();
     }
 
@@ -431,6 +415,7 @@ impl Shared {
         ch.mark_attached(false);
         ch.clear();
         self.forget_colors(ch.id);
+        self.update_sizing(|s| s.detached(ch.id));
         self.clipboard.left(&self.clients, ch.id);
     }
 
@@ -439,25 +424,30 @@ impl Shared {
         crate::procinfo::runs_under(pid, self.child_pgid)
     }
 
-    /// Record a client sending input: it becomes the active (sizing) client, and
-    /// the PTY is asked to follow its viewport.
+    /// Record a client sending input. That takes the PTY's size, unless the
+    /// client says itself when it wants it.
     pub fn on_input(&self, client_id: u64) {
-        let mut st = self.sizing.lock().unwrap();
-        if st.active != Some(client_id) {
-            st.active = Some(client_id);
-            if let Some(&size) = st.per_client.get(&client_id) {
-                self.request_resize(&mut st, size);
-            }
-        }
+        self.update_sizing(|s| s.typed(client_id));
     }
 
-    /// Record a client's reported viewport. If it is (or becomes, when none is)
-    /// the active client, the PTY is asked to follow it.
+    /// Record a client's reported viewport. If it is the client the PTY
+    /// follows (or there is none), the PTY is asked to follow it.
     pub fn on_resize(&self, client_id: u64, cols: u16, rows: u16) {
+        self.update_sizing(|s| s.resized(client_id, (cols, rows)));
+    }
+
+    /// A client claimed the PTY's size (`claim`), or gave it back. Either way
+    /// its typing doesn't take the size from here on.
+    pub fn on_size_claim(&self, client_id: u64, claim: bool) {
+        self.update_sizing(|s| if claim { s.claimed(client_id) } else { s.released(client_id) });
+    }
+
+    /// Change what is known of the clients' sizes ([`Sizing`]), and have the
+    /// PTY follow what comes of it.
+    fn update_sizing(&self, change: impl FnOnce(&mut Sizing) -> Option<Size>) {
         let mut st = self.sizing.lock().unwrap();
-        st.per_client.insert(client_id, (cols, rows));
-        if st.active.is_none() || st.active == Some(client_id) {
-            self.request_resize(&mut st, (cols, rows));
+        if let Some(size) = change(&mut st) {
+            self.request_resize(&mut st, size);
         }
     }
 
@@ -480,11 +470,7 @@ impl Shared {
     pub fn forget_client(&self, client_id: u64) {
         self.forget_colors(client_id);
         self.clipboard.left(&self.clients, client_id);
-        let mut st = self.sizing.lock().unwrap();
-        st.per_client.remove(&client_id);
-        if st.active == Some(client_id) {
-            st.active = None;
-        }
+        self.update_sizing(|s| s.left(client_id));
     }
 
     /// Resize the PTY and emulator, then announce the new size: an in-band
@@ -796,10 +782,7 @@ pub fn run(args: RunArgs) -> Result<()> {
         kitty: KittyFlags::default(),
         ring: Mutex::new(RawRing::default()),
         output: Mutex::new(OutputGate::default()),
-        sizing: Mutex::new(Sizing {
-            applied: (args.cols, args.rows),
-            ..Sizing::default()
-        }),
+        sizing: Mutex::new(Sizing::new((args.cols, args.rows))),
         sizing_cv: Condvar::new(),
         meta: Mutex::new(meta),
         paths: paths.clone(),
@@ -1639,7 +1622,7 @@ mod tests {
             client.write_all(&frame.encode().unwrap()).unwrap();
         }
         let deadline = std::time::Instant::now() + WAIT;
-        while shared.sizing.lock().unwrap().per_client.is_empty() {
+        while !shared.sizing.lock().unwrap().has_clients() {
             assert!(std::time::Instant::now() < deadline, "its resize is handled");
             thread::sleep(Duration::from_millis(5));
         }
@@ -1649,8 +1632,8 @@ mod tests {
         drop(client);
         served.recv_timeout(WAIT).expect("the client's thread ends");
         let sizing = shared.sizing.lock().unwrap();
-        assert_eq!(sizing.active, None, "its hold on the size is released");
-        assert!(sizing.per_client.is_empty());
+        assert_eq!(sizing.active(), None, "its hold on the size is released");
+        assert!(!sizing.has_clients());
         drop(sizing);
         assert!(shared.viewers.lock().unwrap().0.is_empty(), "and its colors");
         input.let_go();

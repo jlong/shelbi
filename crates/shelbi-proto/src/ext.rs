@@ -70,6 +70,8 @@ pub enum ExtType {
     ClipboardReply = 0x91,
     /// [`ClipboardCancel`] — the session takes one back.
     ClipboardCancel = 0x92,
+    /// [`SizeClaim`] — the client claims the size, or gives it back.
+    SizeClaim = 0x93,
 }
 
 impl ExtType {
@@ -95,6 +97,7 @@ impl ExtType {
             0x90 => Self::ClipboardRequest,
             0x91 => Self::ClipboardReply,
             0x92 => Self::ClipboardCancel,
+            0x93 => Self::SizeClaim,
             _ => return None,
         })
     }
@@ -270,6 +273,25 @@ pub struct CwdData {
     pub source: CwdSource,
 }
 
+/// Claim the session's size, or give it back.
+///
+/// Sending either one also changes how the session treats this connection from
+/// then on: its [`Input`](crate::Input) and [`Paste`] no longer take the size
+/// (nor does an empty input), only a claim does. So a client that wants to type
+/// without resizing the session for everyone sends `claim: false` first,
+/// before its [`Resize`](crate::Resize) and `attach`.
+///
+/// A claim lasts until the client releases it, detaches or disconnects, and the
+/// size then goes back to the last client that had it and is still attached.
+/// It also ends when another client takes the size, by typing or claiming.
+/// While no client of the other kind is attached, the size this one reports is
+/// used without a claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SizeClaim {
+    /// Take the size (`true`), or give it back (`false`).
+    pub claim: bool,
+}
+
 /// A decoded additive-capability frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtFrame {
@@ -315,6 +337,9 @@ pub enum ExtFrame {
     ClipboardReply(ClipboardReply),
     /// `clipboard-cancel`.
     ClipboardCancel(ClipboardCancel),
+    /// `size-claim`. Sent only to a session that announced
+    /// [`SIZE_CLAIM`](crate::capability::SIZE_CLAIM).
+    SizeClaim(SizeClaim),
 }
 
 impl ExtFrame {
@@ -340,6 +365,7 @@ impl ExtFrame {
             ExtFrame::ClipboardRequest(_) => ExtType::ClipboardRequest,
             ExtFrame::ClipboardReply(_) => ExtType::ClipboardReply,
             ExtFrame::ClipboardCancel(_) => ExtType::ClipboardCancel,
+            ExtFrame::SizeClaim(_) => ExtType::SizeClaim,
         }
     }
 
@@ -359,6 +385,7 @@ impl ExtFrame {
             ExtFrame::ClipboardRequest(m) => serde_json::to_vec(m)?,
             ExtFrame::ClipboardReply(m) => serde_json::to_vec(m)?,
             ExtFrame::ClipboardCancel(m) => serde_json::to_vec(m)?,
+            ExtFrame::SizeClaim(m) => serde_json::to_vec(m)?,
             // Binary, not JSON: `[seq: u64 BE][replay bytes]` (see [`Resync`]).
             ExtFrame::Resync(m) => {
                 let mut buf = Vec::with_capacity(8 + m.replay.len());
@@ -441,6 +468,7 @@ impl ExtFrame {
             ExtType::ClipboardRequest => ExtFrame::ClipboardRequest(serde_json::from_slice(payload)?),
             ExtType::ClipboardReply => ExtFrame::ClipboardReply(serde_json::from_slice(payload)?),
             ExtType::ClipboardCancel => ExtFrame::ClipboardCancel(serde_json::from_slice(payload)?),
+            ExtType::SizeClaim => ExtFrame::SizeClaim(serde_json::from_slice(payload)?),
         };
         Ok((frame, total))
     }
@@ -580,6 +608,9 @@ mod tests {
             ClipboardReply::read(9, text().into_string()).with_note(Some("a note".into())),
         ));
         roundtrip(ExtFrame::ClipboardCancel(ClipboardCancel { id: 9 }));
+        for claim in [true, false] {
+            roundtrip(ExtFrame::SizeClaim(SizeClaim { claim }));
+        }
     }
 
     /// A newer session may answer with a source this client has never heard
@@ -624,12 +655,12 @@ mod tests {
 
     #[test]
     fn ext_type_bytes_are_all_in_the_capability_range() {
-        for b in 0x80u8..=0x92 {
+        for b in 0x80u8..=0x93 {
             let ty = ExtType::from_u8(b).unwrap();
             assert_eq!(ty as u8, b);
             assert!(ty as u8 >= FrameType::CAPABILITY_BASE);
         }
-        assert!(ExtType::from_u8(0x93).is_none());
+        assert!(ExtType::from_u8(0x94).is_none());
     }
 
     #[test]

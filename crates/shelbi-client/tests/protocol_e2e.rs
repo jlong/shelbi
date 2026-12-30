@@ -562,6 +562,114 @@ fn most_recently_active_client_size_wins_debounced() {
     sess.kill_and_join();
 }
 
+/// Wait for the session to be `cols`x`rows`.
+fn wait_for_size(conn: &Connection, cols: u16, rows: u16, why: &str) {
+    let mut last = None;
+    let got = wait_for(DEADLINE, || {
+        let info = conn.info().ok()?;
+        last = Some((info.cols, info.rows));
+        (last == Some((cols, rows))).then_some(())
+    });
+    assert!(got.is_some(), "{why}: want {cols}x{rows}, the session is {last:?}");
+}
+
+/// The session stays `cols`x`rows` for well over the resize debounce.
+fn assert_size_stays(conn: &Connection, cols: u16, rows: u16, why: &str) {
+    let until = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < until {
+        let info = conn.info().unwrap();
+        assert_eq!((info.cols, info.rows), (cols, rows), "{why}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A phone beside a desktop: it types without resizing the session, takes the
+/// size when asked to, and gives it back by releasing it or by going away. A
+/// client that knows nothing of this (the desktop) works as it always has.
+#[test]
+fn a_client_that_claims_the_size_itself_types_without_taking_it() {
+    let _g = serial();
+    let mut sess = Session::start("demo/ws/phone", 80, 24, sh_c("exec cat"));
+    let (desktop, _de) = sess.client();
+    desktop.resize(160, 50).unwrap();
+    desktop.attach(None).unwrap();
+    desktop.input(b"d").unwrap();
+    wait_for_size(&desktop, 160, 50, "the desktop typed");
+
+    let (phone, phone_events) = sess.client();
+    phone.release_size().unwrap();
+    phone.resize(45, 39).unwrap();
+    phone.attach(None).unwrap();
+    phone.input(b"typed-on-the-phone").unwrap();
+    phone.paste("and-pasted").unwrap();
+    recv_output_contains(&phone_events, DEADLINE, b"and-pasted").expect("the program gets both");
+    assert_size_stays(&desktop, 160, 50, "the phone typed");
+
+    phone.hold_size().unwrap();
+    wait_for_size(&desktop, 45, 39, "the phone claimed the size");
+    phone.release_size().unwrap();
+    wait_for_size(&desktop, 160, 50, "the phone gave it back");
+
+    phone.hold_size().unwrap();
+    wait_for_size(&desktop, 45, 39, "the phone claimed it again");
+    drop(phone);
+    wait_for_size(&desktop, 160, 50, "the phone is gone");
+    sess.kill_and_join();
+}
+
+#[test]
+fn a_client_that_claims_the_size_itself_needs_no_claim_when_alone() {
+    let _g = serial();
+    let mut sess = Session::start("demo/ws/phone-alone", 80, 24, sh_c("exec cat"));
+    let (phone, _pe) = sess.client();
+    phone.release_size().unwrap();
+    phone.resize(45, 39).unwrap();
+    phone.attach(None).unwrap();
+    wait_for_size(&phone, 45, 39, "nobody else is attached");
+
+    let (desktop, _de) = sess.client();
+    desktop.resize(160, 50).unwrap();
+    desktop.attach(None).unwrap();
+    wait_for_size(&phone, 160, 50, "a desktop came");
+    drop(desktop);
+    wait_for_size(&phone, 45, 39, "and went");
+    sess.kill_and_join();
+}
+
+/// A session built before `size-claim` would drop a client that sent it the
+/// frame. It is never sent: a claim is the empty input that session knows, and
+/// a client can tell that there is no typing without taking the size.
+#[test]
+fn an_old_session_without_size_claims_is_sent_only_what_it_knows() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("old.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let server = std::thread::spawn(move || {
+        let mut stream = accept_within(&listener, TEST_WAIT).unwrap();
+        stream.set_read_timeout(Some(DEADLINE)).unwrap();
+        let mut buf = Vec::new();
+        assert!(matches!(read_any(&mut stream, &mut buf), Some(AnyFrame::Core(Frame::Hello(_)))));
+        let known = capability::ALL.iter().filter(|c| **c != capability::SIZE_CLAIM);
+        let hello = Hello {
+            protocol_version: PROTOCOL_VERSION,
+            colors: None,
+            capabilities: known.map(|c| c.to_string()).collect(),
+        };
+        stream.write_all(&Frame::Hello(hello).encode().unwrap()).unwrap();
+        [read_any(&mut stream, &mut buf), read_any(&mut stream, &mut buf)]
+    });
+
+    let (conn, _events) = Connection::open(&sock, None, capability::ALL).unwrap();
+    assert!(matches!(
+        conn.release_size(),
+        Err(shelbi_client::ClientError::Unsupported(capability::SIZE_CLAIM))
+    ));
+    conn.hold_size().unwrap();
+    conn.input(b"x").unwrap();
+    let input = |data: &[u8]| Some(AnyFrame::Core(Frame::Input(shelbi_proto::Input { data: data.to_vec() })));
+    assert_eq!(server.join().unwrap(), [input(b""), input(b"x")]);
+}
+
 #[test]
 fn pushed_events_are_gated_by_announced_capabilities() {
     let _g = serial();

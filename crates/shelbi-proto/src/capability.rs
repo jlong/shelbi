@@ -19,7 +19,7 @@
 //!
 //! Each name gates one or more [`ExtFrame`](crate::ExtFrame) kinds, defined in
 //! [`crate::ext`]. A **request** capability ([`INFO`], [`PASTE`], [`SET_META`],
-//! [`DETACH`], [`CWD`], [`COLORS`]) is used by a client only when the *session*
+//! [`DETACH`], [`CWD`], [`COLORS`], [`SIZE_CLAIM`]) is used by a client only when the *session*
 //! announced it, falling back to the frozen core otherwise. A **pushed** capability ([`EVENT_TITLE`],
 //! [`EVENT_BELL`], [`EVENT_RESIZED`], [`EVENT_FOREGROUND`], [`OUTPUT_RESIZED`], [`RESYNC`]) is sent by
 //! the session only to clients that announced understanding it, so an unknown
@@ -55,6 +55,8 @@
 //!   asks to read, the clipboard of the device showing it. The session
 //!   announces the first; only a client that can reach a clipboard and ask its
 //!   user announces the second ([`VIEWER`]).
+//! - [`SIZE_CLAIM`]: `size-claim`, a client claims the session's size or gives
+//!   it back. Once it has sent either, what it types no longer takes the size.
 
 /// `info`: request current title, size, mode flags, metadata, and child state.
 pub const INFO: &str = "info";
@@ -108,6 +110,13 @@ pub const COLORS: &str = "colors";
 /// controls the pane.
 pub const CLIPBOARD: &str = "clipboard";
 
+/// `size-claim`: the client says when it wants the session's size, instead of
+/// taking it by typing ([`SizeClaim`](crate::SizeClaim)). For one much smaller
+/// than the others, such as a phone. A client opts in by sending the frame:
+/// announcing the name does nothing, since every client announces [`ALL`]. A
+/// session without it gives its size to whoever types.
+pub const SIZE_CLAIM: &str = "size-claim";
+
 /// Announced by a **client** that can write its device's clipboard and ask its
 /// user before giving any of it out. Deliberately not in [`ALL`]: a probe or a
 /// viewer without a user in front of it must not be handed a request it would
@@ -131,6 +140,7 @@ pub const ALL: &[&str] = &[
     CWD,
     COLORS,
     CLIPBOARD,
+    SIZE_CLAIM,
 ];
 
 /// What a client showing a session to its user announces: [`ALL`], and
@@ -150,6 +160,7 @@ pub const VIEWER: &[&str] = &[
     CWD,
     COLORS,
     CLIPBOARD,
+    SIZE_CLAIM,
     CLIPBOARD_HOST,
 ];
 

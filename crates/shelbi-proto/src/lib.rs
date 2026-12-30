@@ -58,7 +58,7 @@ pub use clipboard::{
 pub use error::ProtoError;
 pub use ext::{
     decode_any, AnyFrame, Cwd, CwdData, CwdSource, EventForeground, EventResized, EventTitle, ExtFrame,
-    ExtType, ForegroundProgram, Info, InfoData, Paste, Resized, Resync, SetMeta,
+    ExtType, ForegroundProgram, Info, InfoData, Paste, Resized, Resync, SetMeta, SizeClaim,
 };
 pub use frame::{frame_boundary, Frame, FrameType, MAX_FRAME_LEN};
 pub use relay::{
