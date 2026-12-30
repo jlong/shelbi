@@ -104,12 +104,31 @@ fn a_device_that_was_there_is_shut_down_and_kept_and_a_copy_is_deleted() {
     for sim in [&first, &second] {
         sims::stop(&sim.id).unwrap();
         m.wait_gone(&sim.id);
-        // Its folder goes right after its entry does.
+        // Its folder goes after its entry, so it can still be there for a moment.
         let dir = sim.paths().unwrap().dir;
-        m.wait("its folder to go", || !dir.exists());
+        m.wait("its folder to go too", || !dir.exists());
     }
     assert_eq!(m.devices(), [("iPhone 17".into(), false)]);
     assert_eq!(m.done("delete"), [format!("delete {}", second.device.udid)]);
+}
+
+/// Whoever stops a simulator, or finds its host dead, launches `shelbi-sim` for
+/// it by what the store said a moment ago, and that makes its folder again.
+#[test]
+fn a_process_launched_for_a_simulator_that_has_ended_leaves_no_folder() {
+    let m = Machine::new(1);
+    let sim = started(&ask("iPhone 17"));
+    sims::stop(&sim.id).unwrap();
+    m.wait_gone(&sim.id);
+    let dir = sim.paths().unwrap().dir;
+    m.wait("its folder to go too", || !dir.exists());
+    for args in [&["host", "s1"][..], &["cleanup", "s1"], &["cleanup", "s1", "--failed", "it kept ending"]] {
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("host.log"), "").unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_shelbi-sim-fake")).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(!dir.exists(), "{args:?} left {:?}", std::fs::read_dir(&dir).unwrap().collect::<Vec<_>>());
+    }
 }
 
 /// The devices of whoever uses this machine: on, off, and started after Shelbi
