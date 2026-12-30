@@ -281,6 +281,7 @@ impl Far {
                 drop_dir: Some(drops.clone()),
                 drop: Some(shelbi_orchestrator::session_connect::relay_drops()),
                 hub_socket: None,
+                simulator: None,
             };
             let channel = relay(root.clone(), services, &channels, &midway);
             Ok(Arc::new(ChannelLink::new(host, channel)) as Arc<dyn RelayLink>)

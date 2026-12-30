@@ -135,7 +135,8 @@ impl Server {
                     });
                 });
             }
-            ClientMessage::Unknown => {}
+            // Only a relay reads it.
+            ClientMessage::Seen { .. } | ClientMessage::Unknown => {}
         }
     }
 }

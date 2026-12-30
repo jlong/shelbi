@@ -370,7 +370,7 @@ fn scenario_for(kind: &CommandKind) -> &'static str {
         CommandKind::AddProject => "add_project_collects_the_form_then_mutates",
         CommandKind::NewWindow => "new_window_reaches_the_host_on_a_multi_window_client",
         CommandKind::SwitchMachine => "switch_machine_opens_the_switcher_only_on_the_desktop",
-        CommandKind::ListSimulators => "simulators_reach_the_host_with_or_without_a_project_but_not_remote",
+        CommandKind::ListSimulators => "simulators_reach_the_host_with_or_without_a_project_here_or_remote",
         CommandKind::OpenTerminalView => "open_in_terminal_view_reaches_the_host_only_in_a_remote_window",
         CommandKind::OpenShell { .. } => "open_shell_reaches_the_host_with_its_place",
         CommandKind::Pane(PaneCommand::SplitRight) => "split_right_reaches_both_clients_pane_hosts",
@@ -1082,7 +1082,7 @@ fn new_window_reaches_the_host_on_a_multi_window_client() {
 }
 
 #[test]
-fn simulators_reach_the_host_with_or_without_a_project_but_not_remote() {
+fn simulators_reach_the_host_with_or_without_a_project_here_or_remote() {
     // Simulators… lists the machine's simulators in each client's palette:
     // the store is read there, and nothing reaches a daemon.
     let mut s = Scenario::new();
@@ -1094,10 +1094,10 @@ fn simulators_reach_the_host_with_or_without_a_project_but_not_remote() {
     let mut m = fixture();
     m.project = None;
     assert!(reg.resolve("action:simulators", &m).is_some(), "they are the machine's, not a project's");
-    // A remote window's simulators are on its machine: not yet.
+    // A remote window's are its machine's, asked through its relay.
     m.remote_host = Some("jlong@devbox".into());
     let command = reg.resolve("action:simulators", &m).unwrap();
-    assert!(m.unavailable(command.kind()).unwrap().contains("devbox"));
+    assert_eq!(m.unavailable(command.kind()), None);
 }
 
 #[test]

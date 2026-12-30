@@ -36,6 +36,13 @@
 //!   (`shelbi_app::panes::remote::FarPanes::live`). The window then attaches
 //!   to it through `session` with the pane target.
 //!
+//! - `simulator` (relay protocol v4): this machine's simulators
+//!   (`shelbi_orchestrator::sim_far`). Requests (list, start, stop, ...) are
+//!   answered from this machine's store, an attach is bridged to a simulator's
+//!   host here, its video paced by what the window says it has had, and a
+//!   stream for another of the project's machines goes on through that
+//!   machine's relay (a remote window's second hop).
+//!
 //! It never starts the daemon: `control` and `changes` fail to open while it
 //! is stopped. Not intended for direct use by hand.
 
@@ -77,6 +84,8 @@ fn services() -> RelayServices {
             shelbi_app::panes::remote::FarPanes::live(std::sync::Arc::new(shelbi_orchestrator::machine_panes::answer))
                 .handler(),
         ),
+        // This machine's simulators, for a window on another.
+        simulator: Some(shelbi_orchestrator::sim_far::services()),
     }
 }
 

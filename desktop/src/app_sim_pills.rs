@@ -24,10 +24,18 @@ use crate::app::sim_panes_host::SimSplit;
 use crate::views::sim_pill_menu::SimPillMenu;
 
 impl ShelbiWindow {
-    /// A click on simulator `id`'s pill, under pane `pane` (`None`: the main
-    /// pane of a page that isn't split).
-    pub(crate) fn sim_pill_clicked(&mut self, id: &str, pane: Option<PaneId>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(sim) = self.model.running_sims.iter().find(|s| s.id == id).cloned() else {
+    /// Where the pill's simulator `sim` is: this window's project, and its
+    /// machine.
+    pub(crate) fn sim_ref(&self, sim: &RunningSim) -> shelbi_app::sim_remote::SimRef {
+        let project = self.project_handle.key().name.clone();
+        shelbi_app::sim_remote::SimOn::new(project, sim.machine.clone()).sim(&sim.id)
+    }
+
+    /// A click on the pill of the simulator whose key is `key` (`s3`, or
+    /// `mac2:s3`), under pane `pane` (`None`: the main pane of a page that
+    /// isn't split).
+    pub(crate) fn sim_pill_clicked(&mut self, key: &str, pane: Option<PaneId>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sim) = self.model.running_sims.iter().find(|s| s.key() == key).cloned() else {
             return;
         };
         let click = sim_pills::click(&sim, self.shown_panes().map(|set| &set.layout));
@@ -44,7 +52,12 @@ impl ShelbiWindow {
                 cx.notify();
             }
             Click::Open => {
-                let choice = SimChoice::Open { id: sim.id.clone(), device: sim.device.clone(), os: sim.os.clone() };
+                let choice = SimChoice::Open {
+                    id: sim.id.clone(),
+                    device: sim.device.clone(),
+                    os: sim.os.clone(),
+                    machine: sim.machine.clone(),
+                };
                 // It has its pill: this is where it is.
                 self.sim_waiting_split = Some(SimSplit { choice, pill_there: false, beside: pane });
                 self.run_pane_command(shelbi_app::panes::PaneCommand::SplitRight, window, cx);
@@ -74,12 +87,13 @@ impl ShelbiWindow {
         };
         cx.notify();
         match action {
-            MenuAction::Open => self.sim_pill_clicked(&sim.id, pane, window, cx),
+            MenuAction::Open => self.sim_pill_clicked(&sim.key(), pane, window, cx),
             MenuAction::Screenshot => self.sim_pill_screenshot(sim, cx),
             MenuAction::Stop => {
                 // Its pill goes now; the store says the same on the next read.
-                self.model.running_sims.retain(|s| s.id != sim.id);
-                self.stop_simulator(sim.id, window, cx);
+                self.model.running_sims.retain(|s| s.key() != sim.key());
+                let sim = self.sim_ref(&sim);
+                self.stop_simulator(sim, window, cx);
             }
         }
     }
@@ -87,9 +101,10 @@ impl ShelbiWindow {
     /// Take Screenshot: a picture of `sim`'s screen, upright, saved to the
     /// Desktop off the UI thread. The toast says where, or why not.
     fn sim_pill_screenshot(&mut self, sim: RunningSim, cx: &mut Context<Self>) {
-        let sims = crate::sims::sims(cx);
+        let sims = crate::sims::sims_on(cx, self.pane_machine().as_ref());
+        let at = self.sim_ref(&sim);
         let work = cx.background_executor().spawn(async move {
-            let (png, turn) = sims.screenshot(&sim.id).map_err(|why| format!("Couldn't take a screenshot of {}: {why}", sim.device))?;
+            let (png, turn) = sims.screenshot(&at).map_err(|why| format!("Couldn't take a screenshot of {}: {why}", sim.device))?;
             let png = crate::views::sim_view::upright_png(png.clone(), turn).map_or(png, |(png, _)| png);
             let path = crate::views::sim_view::screenshot_dir().join(crate::views::sim_view::screenshot_name(&sim.device));
             std::fs::write(&path, png).map_err(|e| format!("Couldn't save the screenshot: {e}"))?;

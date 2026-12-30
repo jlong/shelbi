@@ -474,8 +474,8 @@ fn pane_content(
             // cover: a first click on one opens it. A press on their row
             // focuses the pane as well. A shell tab's pane has no project's
             // jobs.
-            // Simulators run on this machine: a tab on another has none of them.
-            let sims = matches!(set.machine, super::set::PaneMachine::Local);
+            // A remote tab's are its host's, which its sidebar carries.
+            let sims = true;
             let jobs = at.page.as_ref().and_then(|_| job_pills::split_pane_row(sidebar, id, sims, theme, cx)).map(|row| {
                 let (at, id) = (at.clone(), id.clone());
                 row.when(!focused, |d| {
@@ -531,7 +531,7 @@ fn sim_header(
         })
         .refused(refused(ok))
     };
-    let (sim_id, device) = (sim.id.clone(), sim.device.clone());
+    let (sim_id, device) = (sim.key(), sim.device.clone());
     let this = cx.weak_entity();
     let text_size = MenuEntry::new("sim-menu-text-size", format!("{}…", model::TEXT_SIZE), move |window, cx| {
         let _ = this.update(cx, |w, cx| w.open_sim_text_size(&sim_id, &device, window, cx));

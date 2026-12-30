@@ -170,6 +170,11 @@ impl RunningJob {
 pub struct RunningSim {
     /// The store id (`s3`), which its pane shows it by.
     pub id: String,
+    /// The project's machine it runs on, by its name in the project, when
+    /// that isn't the hub (`sim-relay`): the hub heard of it from that
+    /// machine's relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
     /// The device's name: `iPhone 17`.
     pub device: String,
     /// Its system: `iOS 26.3`.
@@ -188,15 +193,27 @@ pub struct RunningSim {
 }
 
 impl RunningSim {
+    /// `sim`, on the hub's machine.
     pub fn from_sim(sim: &Simulator) -> Self {
+        Self::on(None, sim)
+    }
+
+    /// `sim`, on `machine` (`None`: the hub's).
+    pub fn on(machine: Option<&str>, sim: &Simulator) -> Self {
         RunningSim {
             id: sim.id.clone(),
+            machine: machine.map(str::to_string),
             device: sim.device.name.clone(),
             os: sim.device.os.clone(),
             state: sim.state.clone(),
             started_by: sim.started_by.clone(),
             started_in: sim.started_in.clone(),
         }
+    }
+
+    /// What its pane and menus go by ([`crate::sim_remote::key`]).
+    pub fn key(&self) -> String {
+        crate::sim_remote::key(self.machine.as_deref(), &self.id)
     }
 
     /// Why it failed, once it has.

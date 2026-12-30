@@ -138,6 +138,10 @@ pub enum Phase {
     Failed(String),
     /// It is gone: stopped, or its host ended. A new one can be started.
     Ended(String),
+    /// The connection to the machine it runs on dropped: what the pane says
+    /// (`Reconnecting to mac2…`) while it connects again. The simulator runs
+    /// on there, and its last picture stays.
+    Reconnecting(String),
 }
 
 /// A note under the picture: what was left out of a paste, a refusal, where a
@@ -455,6 +459,24 @@ impl SimPaneModel {
                 Heard::Nothing
             }
         }
+    }
+
+    /// The connection to `machine`, which runs it, dropped: connect again,
+    /// keeping its last picture. What was in flight is forgotten: a finger
+    /// down is lifted by its host.
+    pub fn reconnecting(&mut self, machine: &str) {
+        self.gate.reset();
+        self.gesture = None;
+        self.wheel = None;
+        self.asked.clear();
+        if !matches!(self.phase, Phase::Failed(_) | Phase::Ended(_) | Phase::Stopping) {
+            self.phase = Phase::Reconnecting(format!("Reconnecting to {machine}\u{2026}"));
+        }
+    }
+
+    /// Whether it is connecting again to the machine it runs on.
+    pub fn is_reconnecting(&self) -> bool {
+        matches!(self.phase, Phase::Reconnecting(_))
     }
 
     /// It was found to have ended before a link was made: not in the store, or

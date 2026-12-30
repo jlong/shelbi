@@ -82,4 +82,10 @@ pub enum ClientError {
     /// hello said `version`; the client asked it nothing.
     #[error("the remote relay speaks protocol {version}, which can't open panes; update Shelbi there")]
     RelayPanesUnsupported { version: u16 },
+
+    /// The relay is older than [`shelbi_proto::RELAY_SIMULATORS_VERSION`], so
+    /// it has no `simulator` service: its hello said `version`; the client
+    /// asked it nothing.
+    #[error("the remote relay speaks protocol {version}, which can't show simulators; update Shelbi there")]
+    RelaySimulatorsUnsupported { version: u16 },
 }

@@ -69,7 +69,7 @@ pub use error::ClientError;
 pub use reader::SessionEvent;
 pub use relay::{
     link_lost, serve_relay, serve_relay_with, DropRouter, PaneHandler, QueryHandler, QueryStream, RelayChannel, RelayServices,
-    RelayStream, SessionOpener,
+    RelayStream, SessionOpener, SimHandler, SimHost, SimRouter, SimServices,
 };
 pub use snapshot::{snapshot, Snapshot, SnapshotSource};
 pub use spawn::{spawn, spawn_with_exe, ExitRecord, Meta, PaneMeta, SpawnSpec, SpawnedSession};

@@ -59,6 +59,12 @@ pub enum ClientMessage {
     Input { seq: u64, input: SimInput },
     /// One picture of the screen, answered by an [`Image`] with the same `seq`.
     Screenshot { seq: u64 },
+    /// How many [`Picture`]s and [`Image`]s the client has had on this
+    /// connection, all told. A client watching through a relay sends it as
+    /// each arrives, and the relay paces what it sends to it
+    /// (`shelbi_client::relay::sims`); the relay keeps it, and a host ignores
+    /// one.
+    Seen { pictures: u64 },
     /// A message from a newer client.
     #[serde(other)]
     Unknown,
@@ -448,6 +454,7 @@ mod tests {
             SimFrame::Client(ClientMessage::Hello { version: 1, client: "cli".into() }),
             SimFrame::Client(ClientMessage::Watch { scale: 0.5 }),
             SimFrame::Client(ClientMessage::Unwatch),
+            SimFrame::Client(ClientMessage::Seen { pictures: 41 }),
             SimFrame::Client(ClientMessage::Input {
                 seq: 7,
                 input: SimInput::Swipe { from: (1.0, 2.0), to: (3.0, 4.5), millis: 300 },

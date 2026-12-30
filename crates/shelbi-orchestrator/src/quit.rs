@@ -601,7 +601,11 @@ fn quit_project_inner(
     );
 
     // 6. Its simulators, after the sessions that could have started another.
-    stop_simulators_step(report, || crate::simulators::stop_project(project));
+    stop_simulators_step(report, || {
+        let mut stopped = crate::simulators::stop_project(project);
+        stopped.extend(crate::sim_far::stop_project(project));
+        stopped
+    });
 
     QuitProjectOutcome { ended, drained }
 }
@@ -672,7 +676,11 @@ fn quit_shelbi_inner(
     let ended = end_sessions(sessions, |_| true, &remote, report, remote_until);
 
     // 6. Every simulator, after the sessions that could have started another.
-    stop_simulators_step(report, crate::simulators::stop_all);
+    stop_simulators_step(report, || {
+        let mut stopped = crate::simulators::stop_all();
+        stopped.extend(crate::sim_far::stop_all());
+        stopped
+    });
 
     QuitShelbiOutcome {
         closed: open,

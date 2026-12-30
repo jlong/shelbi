@@ -86,7 +86,7 @@ pub enum OverlayEvent {
     /// The load menu's pick, for the pane it was opened for.
     LoadPane(shelbi_app::panes::LaunchKind),
     /// Simulators…' Stop.
-    StopSimulator(String),
+    StopSimulator(shelbi_app::sim_remote::SimRef),
     /// A result review's Accept (confirmed first when the result failed).
     ResultAccept { task_id: String },
     /// A result review's Send Back…: ask for the reason.

@@ -63,9 +63,8 @@ impl ShelbiWindow {
             return body;
         };
         let main = self.shown_panes().and_then(|set| set.layout.main_pane().cloned());
-        // Simulators run on this machine: a tab on another has none of them.
-        let here = matches!(self.pane_machine(), Some(crate::panes::set::PaneMachine::Local));
-        let sims = if here { page.sims(&self.model, main.as_ref()) } else { Vec::new() };
+        // A remote tab's are its host's, which its sidebar carries.
+        let sims = page.sims(&self.model, main.as_ref());
         match row(&page.key(), "job-pills", page.jobs(&self.model), sims, main, theme, cx) {
             Some(row) => over(body, row).into_any_element(),
             None => body,
@@ -213,14 +212,14 @@ fn pill(job: &RunningJob, theme: &Theme, cx: &mut Context<ShelbiWindow>) -> impl
 /// once it failed. A click opens it beside `pane`, focuses its pane, or says
 /// why it failed; a right-click opens its menu at the pointer.
 fn sim_pill(sim: &RunningSim, pane: Option<PaneId>, theme: &Theme, cx: &mut Context<ShelbiWindow>) -> AnyElement {
-    let id = SharedString::from(format!("sim-pill-{}", sim.id));
+    let id = SharedString::from(format!("sim-pill-{}", sim.key()));
     let selector = id.clone();
     let failed = sim.failed().is_some();
     let ink = if failed { theme.error } else { theme.text_loud };
     let phone = heroicon(crate::assets::icons::DEVICE_PHONE_MOBILE).size(px(PHONE)).text_color(ink);
     let phone = if sim.state == SimState::Starting {
         let theme = *theme;
-        looping(phone, SharedString::from(format!("sim-pill-pulse-{}", sim.id)), "sim-pill-pulse", shelbi_app::theme::PROJECT_PULSE_PERIOD, PULSE_FPS, move |d, t| {
+        looping(phone, SharedString::from(format!("sim-pill-pulse-{}", sim.key())), "sim-pill-pulse", shelbi_app::theme::PROJECT_PULSE_PERIOD, PULSE_FPS, move |d, t| {
             d.text_color(theme.text_loud.opacity(shelbi_app::theme::project_pulse_alpha(t + 0.5).max(0.25)))
         })
         .into_any_element()
@@ -232,13 +231,14 @@ fn sim_pill(sim: &RunningSim, pane: Option<PaneId>, theme: &Theme, cx: &mut Cont
         SimState::Running => "running".to_string(),
         SimState::Failed { reason } => format!("failed: {reason}"),
     };
-    let tip = [sim.device.as_str(), sim.os.as_str(), sim.id.as_str(), state.as_str()]
+    let named = sim.machine.as_deref().map_or_else(|| sim.id.clone(), |m| format!("{} on {m}", sim.id));
+    let tip = [sim.device.as_str(), sim.os.as_str(), named.as_str(), state.as_str()]
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" \u{b7} ");
     let what = if failed { "Simulator failed" } else { "Open simulator" };
-    let (open, menu_sim, menu_pane) = (sim.id.clone(), sim.clone(), pane.clone());
+    let (open, menu_sim, menu_pane) = (sim.key(), sim.clone(), pane.clone());
     let el = div()
         .id(id.clone())
         .debug_selector(move || selector.to_string())

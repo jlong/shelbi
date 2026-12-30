@@ -33,8 +33,8 @@ pub enum MenuAction {
     /// Show a simulator in the pane the load menu was opened for, starting
     /// one first when it is a device's row.
     OpenSimulator(SimChoice),
-    /// Stop simulator `id` (Simulators…' Stop).
-    StopSimulator(String),
+    /// Stop this simulator (Simulators…' Stop).
+    StopSimulator(crate::sim_remote::SimRef),
     /// Set simulator `id`'s text size (its pane's Text Size…).
     SimTextSize { id: String, size: shelbi_proto::sim::SimTextSize },
 }

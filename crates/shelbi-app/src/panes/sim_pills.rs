@@ -83,11 +83,12 @@ pub fn adopt(sim: &mut Simulator, project: &str, place: JobPlace, known: &dyn Fn
     true
 }
 
-/// The pane of `layout` showing simulator `id`.
-pub fn showing(layout: &Layout, id: &str) -> Option<PaneId> {
+/// The pane of `layout` showing the simulator whose key is `key` (`s3`, or
+/// `mac2:s3`).
+pub fn showing(layout: &Layout, key: &str) -> Option<PaneId> {
     layout
         .panes()
-        .find(|(_, content)| matches!(content, PaneContent::Simulator(sim) if sim.id == id))
+        .find(|(_, content)| matches!(content, PaneContent::Simulator(sim) if sim.key() == key))
         .map(|(pane, _)| pane.clone())
 }
 
@@ -108,7 +109,7 @@ pub fn click(sim: &RunningSim, layout: Option<&Layout>) -> Click {
     if let Some(reason) = sim.failed() {
         return Click::Why(failed(sim, reason));
     }
-    match layout.and_then(|layout| showing(layout, &sim.id)) {
+    match layout.and_then(|layout| showing(layout, &sim.key())) {
         Some(pane) => Click::Focus(pane),
         None => Click::Open,
     }
@@ -116,7 +117,8 @@ pub fn click(sim: &RunningSim, layout: Option<&Layout>) -> Click {
 
 fn failed(sim: &RunningSim, reason: &str) -> String {
     let reason = reason.trim().trim_end_matches('.');
-    format!("{} ({}) failed: {reason}. Stop it to clear it away.", sim.device, sim.id)
+    let on = sim.machine.as_deref().map(|m| format!(" on {m}")).unwrap_or_default();
+    format!("{} ({}{on}) failed: {reason}. Stop it to clear it away.", sim.device, sim.id)
 }
 
 /// A row of a pill's menu.
@@ -206,7 +208,7 @@ mod tests {
         assert_eq!(opener(&layout, None), Some(shell.clone()), "a pane still choosing has no pills");
         layout.focus_pane(&main);
         assert_eq!(opener(&layout, Some(&third)), Some(main.clone()));
-        let sim = SimPane { id: "s1".into(), device: "iPhone 17".into(), os: String::new(), dir: "/src".into() };
+        let sim = SimPane { id: "s1".into(), machine: None, device: "iPhone 17".into(), os: String::new(), dir: "/src".into() };
         layout.show_simulator(&third, sim).unwrap();
         layout.focus_pane(&third);
         assert_eq!(opener(&layout, None), Some(main.clone()), "a simulator pane has no pills either");
@@ -260,6 +262,7 @@ mod tests {
     fn pill(state: SimState) -> RunningSim {
         RunningSim {
             id: "s3".into(),
+            machine: None,
             device: "iPhone 17".into(),
             os: "iOS 26.3".into(),
             state,
@@ -274,7 +277,7 @@ mod tests {
         assert_eq!(click(&running, None), Click::Open, "a page that isn't split");
         let (mut layout, _, _, third) = three();
         assert_eq!(click(&running, Some(&layout)), Click::Open);
-        let sim = SimPane { id: "s3".into(), device: "iPhone 17".into(), os: String::new(), dir: "/src".into() };
+        let sim = SimPane { id: "s3".into(), machine: None, device: "iPhone 17".into(), os: String::new(), dir: "/src".into() };
         layout.show_simulator(&third, sim).unwrap();
         assert_eq!(click(&running, Some(&layout)), Click::Focus(third));
         let failed = pill(SimState::Failed { reason: "the device didn't boot.".into() });

@@ -451,7 +451,7 @@ fn parse_limit(answer: &str, suggested: u32) -> Option<u32> {
 // start, stop
 
 fn start(project: Option<String>, device: &str, wait: Option<Duration>) -> Result<()> {
-    let project = super::require_registered_project(project)?;
+    let project = start_project(project)?;
     // A person's first start sets them up first. An agent's is refused below,
     // telling it to ask.
     let set_up = shelbi_state::load_user_config().ok().and_then(|c| c.simulators.limit).is_some();
@@ -460,11 +460,15 @@ fn start(project: Option<String>, device: &str, wait: Option<Duration>) -> Resul
         setup(None)?;
         eprintln!();
     }
-    let loaded = shelbi_state::load_project(&project).map_err(|e| anyhow!(e))?;
     let caller = Caller::from_env(&project);
     let req = StartSim {
         project: project.clone(),
-        machine: sims::local_machine(&loaded),
+        machine: match shelbi_state::load_project(&project) {
+            Ok(loaded) => sims::local_machine(&loaded),
+            // A worker's machine has no name for itself: the hub knows it by
+            // its own when it hears of the simulator.
+            Err(_) => "this machine".to_string(),
+        },
         device: device.to_string(),
         started_by: caller.started_by,
         started_in: caller.started_in,
@@ -491,6 +495,19 @@ fn start(project: Option<String>, device: &str, wait: Option<Duration>) -> Resul
     println!("{}", sim.id);
     eprintln!("{} is running: {what}. Stop it with `shelbi sim stop {}` when you are done", sim.id, sim.id);
     Ok(())
+}
+
+/// The project a simulator is started for: the one named, or the session's.
+/// A worker whose hub is on another machine names its project, which needn't
+/// be registered here: the simulator runs here, and the hub hears of it
+/// through this machine's relay (`shelbi_orchestrator::sim_far`).
+fn start_project(project: Option<String>) -> Result<String> {
+    let session = super::hub_session::HubSession::current().and_then(|s| s.caller).map(|c| c.project);
+    match (project, session) {
+        (Some(named), Some(own)) if named == own => Ok(named),
+        (None, Some(own)) => Ok(own),
+        (named, _) => super::require_registered_project(named),
+    }
 }
 
 fn still_starting(id: &str) -> bool {

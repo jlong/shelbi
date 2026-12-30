@@ -151,6 +151,7 @@ fn sidebar_model_round_trips() {
         running_sims: vec![
             RunningSim {
                 id: "s3".into(),
+                machine: None,
                 device: "iPhone 17".into(),
                 os: "iOS 26.3".into(),
                 state: shelbi_state::simulators::SimState::Running,
@@ -159,6 +160,7 @@ fn sidebar_model_round_trips() {
             },
             RunningSim {
                 id: "s4".into(),
+                machine: Some("mac2".into()),
                 device: "iPad Air".into(),
                 os: String::new(),
                 state: shelbi_state::simulators::SimState::Failed { reason: "no room".into() },
@@ -216,7 +218,7 @@ fn sidebar_model_round_trips() {
                     "started_by": { "workspace": "alpha", "task": "t-1" }
                 },
                 {
-                    "id": "s4", "device": "iPad Air", "state": { "failed": { "reason": "no room" } },
+                    "id": "s4", "machine": "mac2", "device": "iPad Air", "state": { "failed": { "reason": "no room" } },
                     "started_in": "orchestrator"
                 }
             ]

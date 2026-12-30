@@ -256,6 +256,7 @@ impl ShelbiWindow {
             return;
         };
         let workspace = if self.chooser { None } else { self.main_pane_workspace(cx) };
+        let page_workspace = workspace.clone();
         let asked_in = self.client.focus();
         let Some(set) = self.ensure_shown_panes(cx) else {
             // A simulator waiting for this split would open in the next one.
@@ -294,19 +295,22 @@ impl ShelbiWindow {
         let project = set.project.clone();
         let machine = set.machine.clone();
         let env = panes::env(cx);
-        let sims = crate::sims::sims(cx);
+        let sims = crate::sims::sims_on(cx, Some(&machine));
         let source = self.project_handle.source.clone();
+        // Simulator › is the machine's the page's workspace runs on: this
+        // Mac's, another of the project's machines', or a remote tab's host's.
+        let sim_workspace = page_workspace.filter(|_| matches!(machine, PaneMachine::Local));
         let work = cx.background_executor().spawn(async move {
-            // Simulator › is read while the rest is: the tools take a moment.
-            let sim_facts = match &machine {
-                PaneMachine::Local => {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    std::thread::spawn(move || {
-                        let _ = tx.send(sims.menu_facts());
-                    });
-                    Some(rx)
-                }
-                PaneMachine::Remote(_) => None,
+            // Simulator › is read while the rest is: the tools, or another
+            // machine, take a moment.
+            let sim_facts = {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (env, project) = (env.clone(), project.clone());
+                std::thread::spawn(move || {
+                    let on = sim_workspace.and_then(|ws| env.workspace_place(&project, &ws).ok()).and_then(|p| p.machine);
+                    let _ = tx.send(sims.menu_facts(&shelbi_app::sim_remote::SimOn::new(project, on)));
+                });
+                rx
             };
             let facts = match (facts, &machine) {
                 (Some(f), _) => Ok(f),
@@ -343,14 +347,13 @@ impl ShelbiWindow {
                 }
                 StartFrom::Checkout => None,
             };
-            let sims = match sim_facts {
-                Some(rx) => rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap_or_else(|_| {
-                    shelbi_app::panes::sim_menu::SimMenuFacts::unavailable("The simulator tools didn't answer in time. Split again to look again.")
-                }),
-                None => shelbi_app::panes::sim_menu::SimMenuFacts::unavailable(
-                    "Simulators run on this Mac: this tab's panes are on another machine.",
-                ),
-            };
+            // Another machine's answer crosses a link.
+            let wait = std::time::Duration::from_secs(if matches!(machine, PaneMachine::Local) { 2 } else { 4 });
+            let sims = sim_facts.recv_timeout(wait).unwrap_or_else(|_| {
+                shelbi_app::panes::sim_menu::SimMenuFacts::unavailable(
+                    "The simulator tools didn't answer in time. Split again to look again.",
+                )
+            });
             Ok(SplitStart { facts, dir, run, sims })
         });
         cx.spawn_in(window, async move |this, cx| {

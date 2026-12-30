@@ -131,18 +131,23 @@ pub fn running_jobs(project: &str) -> Vec<RunningJob> {
     jobs.iter().map(RunningJob::from_job).collect()
 }
 
-/// The simulators Shelbi runs on this machine for `project`, oldest first,
-/// as their pills show them: the machine's store, less the ones being stopped,
-/// which a pill no longer shows. None when the store can't be read. The
-/// sidebar carries them ([`crate::view::SidebarModel::running_sims`]). Reads
-/// one small file, so call it off the UI thread.
+/// The simulators Shelbi runs for `project`, oldest first, as their pills
+/// show them: this machine's store, and what the hub last heard of the
+/// project's other machines (`sim-relay`), less the ones being stopped, which
+/// a pill no longer shows. None when neither can be read. The sidebar carries
+/// them ([`crate::view::SidebarModel::running_sims`]). Reads two small files,
+/// so call it off the UI thread.
 pub fn running_sims(project: &str) -> Vec<crate::view::RunningSim> {
-    let Ok(store) = shelbi_state::simulators::read_simulators() else {
-        return Vec::new();
-    };
-    let mut sims: Vec<_> = store.simulators.iter().filter(|s| s.project == project && !s.stopping).collect();
-    sims.sort_by_key(|s| (s.started_at, sim_number(&s.id)));
-    sims.into_iter().map(crate::view::RunningSim::from_sim).collect()
+    let here = shelbi_state::simulators::read_simulators().map(|s| s.simulators).unwrap_or_default();
+    let far = shelbi_state::simulators::read_far_simulators(project).unwrap_or_default();
+    let mut sims: Vec<(Option<&str>, &shelbi_state::simulators::Simulator)> = here
+        .iter()
+        .map(|s| (None, s))
+        .chain(far.all().map(|(machine, s)| (Some(machine), s)))
+        .filter(|(_, s)| s.project == project && !s.stopping)
+        .collect();
+    sims.sort_by(|(a_on, a), (b_on, b)| (a.started_at, a_on, sim_number(&a.id)).cmp(&(b.started_at, b_on, sim_number(&b.id))));
+    sims.into_iter().map(|(machine, s)| crate::view::RunningSim::on(machine, s)).collect()
 }
 
 /// `s3`'s 3, to keep two started in the same instant in the order they came.
@@ -1358,4 +1363,43 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+
+    #[test]
+    fn pills_are_this_machines_simulators_and_those_heard_of_elsewhere() {
+        use shelbi_state::simulators::{update_simulators, write_far_machine, SimDevice, SimPlatform, SimState, Simulator};
+        let _g = crate::test_env::ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("SHELBI_HOME");
+        std::env::set_var("SHELBI_HOME", home.path());
+        let sim = |id: &str, secs: i64, stopping: bool| Simulator {
+            id: id.into(),
+            project: "demo".into(),
+            machine: "local".into(),
+            platform: SimPlatform::Ios,
+            device: SimDevice { udid: id.into(), name: "iPhone 17".into(), ..Default::default() },
+            made: None,
+            boot: None,
+            state: SimState::Running,
+            stopping,
+            started_by: None,
+            started_in: None,
+            in_review: false,
+            started_at: chrono::DateTime::from_timestamp(1_000_000 + secs, 0).unwrap(),
+            launched_at: chrono::Utc::now(),
+            relaunches: 0,
+        };
+        update_simulators(|s| {
+            s.simulators = vec![sim("s1", 10, false), sim("s2", 30, true)];
+            Ok(())
+        })
+        .unwrap();
+        // The same id on another machine is another simulator.
+        write_far_machine("demo", "mac2", Some(vec![sim("s1", 20, false), sim("s3", 5, false)])).unwrap();
+        let keys: Vec<String> = running_sims("demo").iter().map(|s| s.key()).collect();
+        assert_eq!(keys, ["mac2:s3", "s1", "mac2:s1"], "oldest first, the stopping one gone");
+        match previous {
+            Some(p) => std::env::set_var("SHELBI_HOME", p),
+            None => std::env::remove_var("SHELBI_HOME"),
+        }
+    }
 }

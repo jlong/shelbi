@@ -13,7 +13,11 @@
 //! ```
 //!
 //! - **Its link** is the host's socket ([`SimLink`]), found through
-//!   [`Simulators::find`] off the UI thread. Pictures are decoded on the
+//!   [`Simulators::find`] off the UI thread, or for one on another machine a
+//!   stream through that machine's relay ([`Simulators::attach`]), which says
+//!   what it has had so the relay can pace it. When that connection drops the
+//!   pane keeps the last picture, says it is reconnecting, and tries again
+//!   until the machine answers: the simulator runs on there. Pictures are decoded on the
 //!   link's own thread ([`Decoder`]) and only the newest frame is kept; the UI
 //!   hears a wake-up and draws it. Nothing else runs while nothing comes.
 //! - **Watching**: the pane watches while it is drawn, at the scale it is
@@ -39,7 +43,7 @@ use shelbi_app::sim_pane::{
 use shelbi_proto::sim::{ClientMessage, Codec, SimStatus, SimTextSize};
 
 use crate::platform::sim_video::{Decoder, Frame};
-use crate::sims::{Found, Simulators};
+use crate::sims::{AttachFailed, Found, Simulators};
 use crate::theme::style::{self, ButtonKind, ButtonSize};
 use crate::theme::Theme;
 
@@ -47,6 +51,9 @@ use crate::theme::Theme;
 const HOST_UP: Duration = Duration::from_secs(30);
 /// How often the pane looks while its host comes up.
 const LOOK_EVERY: Duration = Duration::from_millis(250);
+
+/// How often a pane on another machine tries again while it can't be reached.
+const RECONNECT_EVERY: Duration = Duration::from_secs(2);
 /// How often a test's pane looks for what its link's thread left.
 #[cfg(test)]
 pub const TEST_LOOK: Duration = Duration::from_millis(10);
@@ -54,7 +61,7 @@ pub const TEST_LOOK: Duration = Duration::from_millis(10);
 const TICK: Duration = Duration::from_millis(50);
 /// Whether this system plays the live video. Elsewhere the pane asks for a
 /// screenshot every [`model::SCREENSHOT_EVERY`] while it is drawn.
-const PLAYS_VIDEO: bool = cfg!(target_os = "macos");
+pub(crate) const PLAYS_VIDEO: bool = cfg!(target_os = "macos");
 
 /// What the pane tells the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +94,9 @@ struct Turn {
 
 pub struct SimView {
     pub(crate) pane: SimPane,
+    /// The project it is shown in: where its simulator is, with the pane's
+    /// machine.
+    project: String,
     model: SimPaneModel,
     sims: Arc<dyn Simulators>,
     link: Option<SimLink>,
@@ -111,9 +121,10 @@ pub struct SimView {
 impl EventEmitter<SimViewEvent> for SimView {}
 
 impl SimView {
-    pub fn new(pane: SimPane, sims: Arc<dyn Simulators>, cx: &mut Context<Self>) -> Self {
+    pub fn new(pane: SimPane, project: String, sims: Arc<dyn Simulators>, cx: &mut Context<Self>) -> Self {
         let mut view = SimView {
             pane,
+            project,
             model: SimPaneModel::default(),
             sims,
             link: None,
@@ -135,8 +146,8 @@ impl SimView {
 
     /// A pane whose simulator is being made: it says it is starting, until
     /// [`SimView::retarget`] names it.
-    pub fn starting(pane: SimPane, sims: Arc<dyn Simulators>, cx: &mut Context<Self>) -> Self {
-        let mut view = SimView::new_idle(pane, sims, cx);
+    pub fn starting(pane: SimPane, project: String, sims: Arc<dyn Simulators>, cx: &mut Context<Self>) -> Self {
+        let mut view = SimView::new_idle(pane, project, sims, cx);
         view.model.phase = Phase::Starting;
         view
     }
@@ -159,9 +170,10 @@ impl SimView {
         cx.notify();
     }
 
-    fn new_idle(pane: SimPane, sims: Arc<dyn Simulators>, cx: &mut Context<Self>) -> Self {
+    fn new_idle(pane: SimPane, project: String, sims: Arc<dyn Simulators>, cx: &mut Context<Self>) -> Self {
         SimView {
             pane,
+            project,
             model: SimPaneModel::default(),
             sims,
             link: None,
@@ -183,6 +195,12 @@ impl SimView {
         &self.focus
     }
 
+    /// What the pane is doing (tests).
+    #[cfg(test)]
+    pub(crate) fn phase(&self) -> &Phase {
+        &self.model.phase
+    }
+
     pub fn takes_input(&self) -> bool {
         self.model.takes_input()
     }
@@ -202,36 +220,82 @@ impl SimView {
         cx.notify();
     }
 
+    /// Where its simulator is.
+    fn sim(&self) -> shelbi_app::sim_remote::SimRef {
+        shelbi_app::sim_remote::SimOn::new(&self.project, self.pane.machine.clone()).sim(&self.pane.id)
+    }
+
     /// Look for the simulator off the UI thread, waiting for a host just
-    /// launched, then link to it.
+    /// launched, then link to it. One on a machine that can't be reached now
+    /// is tried again while the pane says it is reconnecting.
     fn connect(&mut self, cx: &mut Context<Self>) {
-        let (sims, id) = (self.sims.clone(), self.pane.id.clone());
+        let (sims, sim) = (self.sims.clone(), self.sim());
         let (inbox, wake) = self.wake_loop(cx);
         let work = cx.background_executor().spawn(async move {
             let until = Instant::now() + HOST_UP;
-            let sock = loop {
-                match sims.find(&id) {
-                    Found::Here { sock } => break sock,
-                    Found::Gone(why) => return Err(why),
+            let name = sim.name();
+            loop {
+                match sims.find(&sim) {
+                    Found::Here { sock } => return link_to(&sock, inbox, wake).into(),
+                    Found::There => match sims.attach(&sim) {
+                        Ok(transport) => return link_over(transport, inbox, wake).into(),
+                        Err(AttachFailed::Unreachable(why)) => return Looked::Unreachable(why),
+                        Err(AttachFailed::Refused(why)) => return Looked::Gone(why),
+                        Err(AttachFailed::Starting) if Instant::now() >= until => {
+                            return Looked::Gone(format!("{name}'s host didn't come up."));
+                        }
+                        Err(AttachFailed::Starting) => std::thread::sleep(LOOK_EVERY),
+                    },
+                    Found::Gone(why) => return Looked::Gone(why),
                     Found::Starting if Instant::now() >= until => {
-                        return Err(format!("{id}'s host didn't come up."));
+                        return Looked::Gone(format!("{name}'s host didn't come up."));
                     }
                     Found::Starting => std::thread::sleep(LOOK_EVERY),
                 }
-            };
-            link_to(&sock, inbox, wake)
+            }
         });
         self.looking = Some(cx.spawn(async move |this, cx| {
             let linked = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.looking = None;
                 match linked {
-                    Ok(link) => this.link = Some(link),
-                    Err(why) => this.model.ended(why),
+                    Looked::Up(link) => this.link = Some(link),
+                    Looked::Unreachable(why) => {
+                        tracing::info!(simulator = %this.sim().key(), %why, "simulator's machine not reached; trying again");
+                        this.reconnect(cx);
+                    }
+                    Looked::Gone(why) => this.model.ended(why),
                 }
                 cx.notify();
             });
         }));
+    }
+
+    /// The connection to the machine the simulator runs on dropped, or can't
+    /// be made now: keep the last picture, say so, and try again shortly.
+    fn reconnect(&mut self, cx: &mut Context<Self>) {
+        let Some(machine) = self.pane.machine.clone().or_else(|| self.far_host()) else {
+            return;
+        };
+        self.link = None;
+        self.model.reconnecting(&machine);
+        if !self.model.is_reconnecting() {
+            return;
+        }
+        self.looking = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RECONNECT_EVERY).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.model.is_reconnecting() {
+                    this.connect(cx);
+                }
+            });
+        }));
+    }
+
+    /// The host of a remote tab, whose simulators are its: they reconnect as
+    /// another machine's do.
+    fn far_host(&self) -> Option<String> {
+        self.sims.far_host()
     }
 
     /// The channel the link's thread wakes the UI with, and the task that
@@ -277,6 +341,14 @@ impl SimView {
         };
         let now = Instant::now();
         for event in events {
+            // A dropped link to another machine: the simulator runs on there.
+            if let LinkEvent::Lost(why) = &event {
+                if self.link.is_some() && (self.pane.machine.is_some() || self.far_host().is_some()) {
+                    tracing::info!(simulator = %self.sim().key(), %why, "simulator link dropped; reconnecting");
+                    self.reconnect(cx);
+                    continue;
+                }
+            }
             match self.model.hear(event, now) {
                 Heard::Nothing => {}
                 Heard::Picture(picture) => {
@@ -414,8 +486,8 @@ impl SimView {
 
     /// Stop the simulator. The pane shows it ending when the host lets go.
     pub fn stop(&mut self, cx: &mut Context<Self>) {
-        let (sims, id) = (self.sims.clone(), self.pane.id.clone());
-        let work = cx.background_executor().spawn(async move { sims.stop(&id) });
+        let (sims, sim) = (self.sims.clone(), self.sim());
+        let work = cx.background_executor().spawn(async move { sims.stop(&sim) });
         cx.spawn(async move |this, cx| {
             if let Err(why) = work.await {
                 let _ = this.update(cx, |this, cx| {
@@ -431,8 +503,8 @@ impl SimView {
     }
 
     pub fn open_in_simulator(&mut self, cx: &mut Context<Self>) {
-        let (sims, id) = (self.sims.clone(), self.pane.id.clone());
-        let work = cx.background_executor().spawn(async move { sims.open_in_simulator(&id) });
+        let (sims, sim) = (self.sims.clone(), self.sim());
+        let work = cx.background_executor().spawn(async move { sims.open_in_simulator(&sim) });
         cx.spawn(async move |this, cx| {
             if let Err(why) = work.await {
                 let _ = this.update(cx, |this, cx| {
@@ -575,6 +647,11 @@ impl SimView {
             Phase::Stopping => (format!("Stopping {}…", self.pane.device), None, false),
             Phase::Failed(why) => (format!("{device} didn't start"), Some(why.clone()), true),
             Phase::Ended(why) => (format!("{device} has ended"), Some(why.clone()), true),
+            // Over the last picture, when there is one.
+            Phase::Reconnecting(what) if self.shown_size().is_some() => {
+                return Some(reconnecting_bar(what.clone(), theme));
+            }
+            Phase::Reconnecting(what) => (what.clone(), Some("The simulator keeps running there.".to_string()), false),
         };
         let key = self.pane.id.clone();
         let buttons = again.then(|| {
@@ -637,7 +714,7 @@ impl Render for SimView {
         let still = self.still.as_ref().map(|(i, _)| i.clone());
         let drawn = self.drawn.clone();
         let fingers = self.model.pinch_fingers();
-        let shows = size.is_some() && matches!(self.model.phase, Phase::Running | Phase::Stopping);
+        let shows = size.is_some() && matches!(self.model.phase, Phase::Running | Phase::Stopping | Phase::Reconnecting(_));
         // Where the picture goes is known at paint: it is kept for the mouse.
         let place = {
             let drawn = drawn.clone();
@@ -741,9 +818,54 @@ impl Render for SimView {
     }
 }
 
+/// What looking for the simulator came to.
+enum Looked {
+    Up(SimLink),
+    /// Its machine can't be reached now: try again.
+    Unreachable(String),
+    Gone(String),
+}
+
+impl From<Result<SimLink, String>> for Looked {
+    fn from(linked: Result<SimLink, String>) -> Self {
+        linked.map_or_else(Looked::Gone, Looked::Up)
+    }
+}
+
+/// The bar over the last picture while the pane reconnects.
+fn reconnecting_bar(what: String, theme: &Theme) -> gpui::AnyElement {
+    div()
+        .debug_selector(|| "sim-reconnecting".to_string())
+        .absolute()
+        .top(px(8.0))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(div().px_3().py_1().rounded(px(8.0)).bg(theme.background).text_sm().text_color(theme.muted).child(what))
+        .into_any_element()
+}
+
 /// Link to the host at `sock`. Pictures are decoded here, on the link's
 /// thread; the UI is woken for what's left in `inbox`.
 fn link_to(sock: &std::path::Path, inbox: Arc<Mutex<Inbox>>, wake: async_channel::Sender<()>) -> Result<SimLink, String> {
+    let on = hear_into(inbox, wake);
+    SimLink::connect(sock, CLIENT, on)
+}
+
+/// Link to a host on another machine over `transport`, a relay's stream to
+/// it, which paces what it sends by what the link says it has had.
+fn link_over(
+    transport: Box<dyn shelbi_client::Transport>,
+    inbox: Arc<Mutex<Inbox>>,
+    wake: async_channel::Sender<()>,
+) -> Result<SimLink, String> {
+    SimLink::over(transport, CLIENT, hear_into(inbox, wake), true)
+}
+
+/// What the link's thread does with what the host says: decode pictures,
+/// keep the newest, and wake the UI.
+fn hear_into(inbox: Arc<Mutex<Inbox>>, wake: async_channel::Sender<()>) -> Box<dyn Fn(LinkEvent) + Send> {
     let decoder = Mutex::new(Decoder::new());
     let turn = Mutex::new(Turn::default());
     let on = move |event: LinkEvent| {
@@ -781,7 +903,7 @@ fn link_to(sock: &std::path::Path, inbox: Arc<Mutex<Inbox>>, wake: async_channel
         inbox.lock().unwrap_or_else(|e| e.into_inner()).events.push(event);
         let _ = wake.try_send(());
     };
-    SimLink::connect(sock, CLIENT, Box::new(on))
+    Box::new(on)
 }
 
 /// Whether the host's tools tag the screen Display P3 (Xcode 27 and later),

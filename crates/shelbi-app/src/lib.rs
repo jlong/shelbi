@@ -133,6 +133,7 @@ pub mod runner_models;
 pub mod session;
 pub mod settings;
 pub mod sim_pane;
+pub mod sim_remote;
 pub mod sim_setup;
 pub mod source;
 pub mod state_write;
