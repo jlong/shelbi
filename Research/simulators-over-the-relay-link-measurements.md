@@ -25,3 +25,7 @@ The 4 Mbit/s p95s are one full-size keyframe's time on the link (60 kB is 120 ms
 ## Dropped connection
 
 Killing the SSH client mid-stream ended the relay and the stream. The host ran on (same process, uninterrupted), and a new connection got pictures again at once. The desktop pane's own reconnect (last picture kept, `Reconnecting to mac2…`, tried every 2 s) is covered by `one_on_another_machine_reconnects_after_a_drop_without_restarting`.
+
+## Load while measured
+
+The runs above were taken at about 23:10 to 23:20 on 2026-12-29, while mac2 was heavily loaded by other work (load averages around 230 to 330, four simulators running, and a CrownKeep soak test using about 6 cores at least around then). The shaping proxy and both ends ran on that loaded machine, so the delays include scheduling noise and are, if anything, high. To be retaken with no soak running.
