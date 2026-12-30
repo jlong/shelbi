@@ -63,7 +63,7 @@ impl Tools {
     }
 
     fn runs(&self) -> Runs<'_> {
-        Runs { own: &self.own, sdk: &self.sdk }
+        Runs { own: &self.own }
     }
 
     fn adb(&self, run: &Run) -> Adb {
@@ -85,6 +85,12 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce(Tools) -> Result<T> + Sen
     tokio::task::spawn_blocking(move || work(Tools::find()?)).await?
 }
 
+/// Do something that blocks and goes by Shelbi's own files, with or without the
+/// tools: a device has to be let go of after they are gone, too.
+async fn by_files<T: Send + 'static>(work: impl FnOnce(Own, Option<Sdk>) -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(move || work(Own::resolve()?, Facts::of_tools(&env).sdk)).await?
+}
+
 #[async_trait]
 impl Backend for Android {
     fn platform(&self) -> SimPlatform {
@@ -102,7 +108,7 @@ impl Backend for Android {
             return Ok(SimInventory { support: vec![support], ..Default::default() });
         };
         let own = Own::resolve()?;
-        let runs = Runs { own: &own, sdk };
+        let runs = Runs { own: &own };
         let listed = |device: SimDevice| {
             let in_use = runs.now(&device.udid).is_some();
             ListedDevice { platform: SimPlatform::Android, device, in_use, copy_only: false }
@@ -112,14 +118,23 @@ impl Backend for Android {
         Ok(SimInventory { devices, models: facts.models(), support: vec![support] })
     }
 
-    /// Only Shelbi's own: these are what may be started, stopped and deleted.
+    /// Only Shelbi's own, and of those the ones that can run.
     async fn devices(&self) -> Result<Vec<SimDevice>> {
         blocking(|tools| Ok(tools.own.devices(&tools.sdk))).await
     }
 
+    async fn made(&self, name: &str, _udid: &str) -> Result<Option<String>> {
+        // Its id is its name, in the letters a file may have.
+        Ok(Own::resolve()?.find(name))
+    }
+
+    async fn leftovers(&self) -> Result<Vec<String>> {
+        by_files(|own, _| own.leftovers(|| Ok(shelbi_state::simulators::read_simulators()?))).await
+    }
+
     async fn run_of(&self, udid: &str) -> Result<Option<String>> {
         let udid = udid.to_string();
-        blocking(move |tools| Ok(tools.runs().now(&udid).map(|run| run.id()))).await
+        by_files(move |own, _| Ok(Runs { own: &own }.now(&udid).map(|run| run.id()))).await
     }
 
     async fn boot(&self, udid: &str) -> Result<Boot> {
@@ -128,7 +143,7 @@ impl Backend for Android {
             bail!(support.why.unwrap_or_default());
         }
         let udid = udid.to_string();
-        blocking(move |tools| tools.runs().boot(&udid)).await
+        blocking(move |tools| tools.runs().boot(&tools.sdk, &udid)).await
     }
 
     async fn wait_booted(&self, udid: &str) -> Result<()> {
@@ -167,16 +182,16 @@ impl Backend for Android {
 
     async fn shutdown(&self, udid: &str) -> Result<()> {
         let udid = udid.to_string();
-        blocking(move |tools| tools.runs().shutdown(&udid)).await
+        by_files(move |own, sdk| Runs { own: &own }.shutdown(sdk.as_ref(), &udid)).await
     }
 
     async fn delete(&self, udid: &str) -> Result<()> {
         let udid = udid.to_string();
-        blocking(move |tools| {
-            if tools.runs().now(&udid).is_some() {
+        by_files(move |own, _| {
+            if (Runs { own: &own }).now(&udid).is_some() {
                 bail!("the device is still on");
             }
-            tools.own.delete(&udid)
+            own.delete(&udid)
         })
         .await
     }

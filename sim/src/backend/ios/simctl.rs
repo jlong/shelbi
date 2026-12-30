@@ -115,6 +115,14 @@ impl List {
         out
     }
 
+    /// The id of the device Shelbi made as `name`: the one with the id `udid`, or
+    /// with that name when its making was cut short and `udid` is empty. Goes
+    /// through every device, also one whose runtime has been removed.
+    pub fn made(&self, name: &str, udid: &str) -> Option<String> {
+        let ours = |d: &&Device| if udid.is_empty() { d.name == name } else { d.udid == udid };
+        self.devices.values().flatten().find(ours).map(|d| d.udid.clone())
+    }
+
     /// Each model once, on the newest system that runs it.
     pub fn models(&self) -> Vec<SimModel> {
         let mut out: Vec<SimModel> = Vec::new();
@@ -342,6 +350,29 @@ mod tests {
         let models: Vec<(String, String)> = list.models().into_iter().map(|m| (m.name, m.os)).collect();
         let row = |name: &str, os: &str| (name.to_string(), os.to_string());
         assert_eq!(models, [row("iPhone 17", "iOS 27.2"), row("iPhone 11", "iOS 26.3")]);
+    }
+
+    /// What `simctl` said of two devices whose runtime was missing: one named the
+    /// way Shelbi names those it makes, and one of the user's.
+    #[test]
+    fn a_device_shelbi_made_is_found_without_its_runtime_and_the_users_never_is() {
+        const MADE: &str = "iPhone 17 (Shelbi s3 k3f9qa)";
+        const UDID: &str = "FEE515C4-F87F-4E4A-960F-8258306756FD";
+        const USERS: &str = "4E4FF281-B95F-4552-8CA6-72DA95D0216C";
+        let gone = include_str!("../../../tests/fixtures/simctl-runtime-gone.json");
+        let list: List = serde_json::from_str(gone).unwrap();
+        assert!(list.devices().is_empty(), "neither can be started");
+        assert_eq!(list.made(MADE, UDID).as_deref(), Some(UDID));
+        assert_eq!(list.made(MADE, "").as_deref(), Some(UDID), "its making was cut short");
+
+        // With Shelbi's gone too, nothing is left to find: not by a like name,
+        // and not by the same name once the id is known.
+        let without = gone.replace(UDID, "00000000-0000-0000-0000-000000000000").replace("k3f9qa", "zzzzzz");
+        let list: List = serde_json::from_str(&without).unwrap();
+        assert!(list.devices.values().flatten().any(|d| d.udid == USERS && d.name == "iPhone 17"));
+        assert_eq!(list.made(MADE, UDID), None);
+        assert_eq!(list.made(MADE, ""), None);
+        assert_eq!(list.made("iPhone 17", UDID), None);
     }
 
     #[test]

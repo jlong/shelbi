@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use shelbi_state::simulators::{ListedDevice, SimDevice, SimPlatform};
+use shelbi_state::simulators::{ListedDevice, SimDevice, SimPlatform, SimulatorStore};
 
 use super::sdk::{names, properties, value, Image, Sdk, Shape};
 
@@ -63,17 +63,54 @@ impl Own {
             .with_context(|| self.root.display().to_string())
     }
 
-    /// The folder of the device `udid`, which has to be one of Shelbi's own.
-    /// Everything that changes a device asks here first.
+    /// The folder of the device `udid`, which has to be one of Shelbi's own and
+    /// whole. Everything that uses a device asks here first.
     pub fn folder(&self, udid: &str) -> Result<PathBuf> {
+        self.check(udid)?;
+        let folder = self.avd(udid);
+        if !self.ini(udid).is_file() || !folder.is_dir() {
+            bail!("the Android device `{udid}` isn't whole");
+        }
+        Ok(folder)
+    }
+
+    /// That `udid` is one of Shelbi's own, by there being any file of it here.
+    /// Everything that ends or deletes a device asks here first. It may be one
+    /// that can't run any more and so isn't among [`Self::devices`]: its system
+    /// image is gone, or its making was cut short.
+    pub fn check(&self, udid: &str) -> Result<()> {
         if !is_avd_name(udid) {
             bail!("`{udid}` isn't one of Shelbi's Android devices");
         }
-        let folder = self.avds().join(format!("{udid}.avd"));
-        if !self.ini(udid).is_file() || !folder.is_dir() {
+        if !self.files(udid).iter().any(|file| std::fs::symlink_metadata(file).is_ok()) {
             bail!("there is no Android device `{udid}` of Shelbi's");
         }
-        Ok(folder)
+        Ok(())
+    }
+
+    /// The id of the device made as `name`, when there is anything of it.
+    pub fn find(&self, name: &str) -> Option<String> {
+        Some(avd_name(name)).filter(|udid| self.check(udid).is_ok())
+    }
+
+    /// All there may be of the device `udid`: its disks first, and last what
+    /// its emulator is known by.
+    fn files(&self, udid: &str) -> [PathBuf; 4] {
+        [self.avd(udid), self.ini(udid), self.log(udid), self.run(udid)]
+    }
+
+    fn avd(&self, udid: &str) -> PathBuf {
+        self.avds().join(format!("{udid}.avd"))
+    }
+
+    /// The run of the device `udid` ([`super::run::Run`]).
+    pub fn run(&self, udid: &str) -> PathBuf {
+        self.runs().join(format!("{udid}.json"))
+    }
+
+    /// What its emulator says.
+    pub fn log(&self, udid: &str) -> PathBuf {
+        self.runs().join(format!("{udid}.log"))
     }
 
     fn ini(&self, udid: &str) -> PathBuf {
@@ -104,7 +141,7 @@ impl Own {
             }
         }
         let udid = avd_name(name);
-        let folder = self.avds().join(format!("{udid}.avd"));
+        let folder = self.avd(&udid);
         if self.ini(&udid).exists() {
             bail!("there is an Android device `{udid}` already");
         }
@@ -118,19 +155,48 @@ impl Own {
         Ok(udid)
     }
 
-    /// Delete the device `udid`, which is off.
+    /// Delete every file of the device `udid`, which is off. One that can't be
+    /// deleted whole is still found by what is left, to try again.
     pub fn delete(&self, udid: &str) -> Result<()> {
-        let folder = self.folder(udid)?;
-        // What it is found by goes last, so one that can't be deleted whole is
-        // still found, to try again.
-        for name in names(&folder).iter().filter(|name| *name != "config.ini") {
-            let path = folder.join(name);
-            let folder = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
-            let gone = if folder { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
-            gone.with_context(|| path.display().to_string())?;
+        self.check(udid)?;
+        for file in self.files(udid) {
+            remove(&file).with_context(|| file.display().to_string())?;
         }
-        std::fs::remove_dir_all(&folder).with_context(|| folder.display().to_string())?;
-        std::fs::remove_file(self.ini(udid)).with_context(|| self.ini(udid).display().to_string())
+        Ok(())
+    }
+
+    /// The devices here that Shelbi made for a simulator, and that no simulator
+    /// has any more: whatever ended it didn't find its device.
+    ///
+    /// `store` is read after the files. A simulator is in the store before its
+    /// device is made, so a device seen here that isn't there is nobody's.
+    pub fn leftovers(&self, store: impl FnOnce() -> Result<SimulatorStore>) -> Result<Vec<String>> {
+        let files = [self.avds(), self.runs()].into_iter().flat_map(|dir| names(&dir));
+        let mut found: Vec<String> =
+            files.filter_map(|file| Some(file.rsplit_once('.')?.0.to_string())).filter(|udid| is_made(udid)).collect();
+        found.sort();
+        found.dedup();
+        if !found.is_empty() {
+            let store = store()?;
+            let has = |udid: &String| {
+                store.simulators.iter().any(|s| s.device.udid == *udid || s.made.as_ref().is_some_and(|name| avd_name(name) == *udid))
+            };
+            found.retain(|udid| !has(udid));
+        }
+        Ok(found)
+    }
+}
+
+/// Delete `path` if it is there. Of a link, only the link.
+fn remove(path: &Path) -> std::io::Result<()> {
+    let gone = match std::fs::symlink_metadata(path) {
+        Ok(facts) if facts.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) => Err(e),
+    };
+    match gone {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        done => done,
     }
 }
 
@@ -218,6 +284,19 @@ fn config(name: &str, shape: Shape, image: &Image) -> String {
 fn avd_name(name: &str) -> String {
     let words = name.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).filter(|w| !w.is_empty());
     words.collect::<Vec<_>>().join("_").trim_start_matches('-').to_string()
+}
+
+/// Whether `udid` is what [`avd_name`] makes of a name Shelbi gives a device
+/// ([`shelbi_state::simulators::made_name`]): `…_Shelbi_s3_k3f9qa`.
+fn is_made(udid: &str) -> bool {
+    let mut words = udid.rsplit('_');
+    let (tag, id, shelbi) = (words.next(), words.next(), words.next());
+    let number = id.and_then(|id| id.strip_prefix('s')).unwrap_or_default();
+    is_avd_name(udid)
+        && shelbi == Some("Shelbi")
+        && !number.is_empty()
+        && number.chars().all(|c| c.is_ascii_digit())
+        && tag.is_some_and(|tag| tag.len() == 6)
 }
 
 fn is_avd_name(udid: &str) -> bool {

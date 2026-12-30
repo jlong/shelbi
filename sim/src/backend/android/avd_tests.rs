@@ -72,6 +72,72 @@ fn one_whose_making_was_cut_short_isnt_there_and_is_made_again() {
     assert!(!own.folder(&udid).unwrap().join("half").exists());
 }
 
+/// Its disks take gigabytes, whether or not it can still run.
+#[test]
+fn a_device_that_cant_run_any_more_is_still_found_and_deleted() {
+    let Place { sdk, own, .. } = &place();
+    let name = "Medium Phone (Shelbi s3 k3f9qa)";
+    let udid = own.make(sdk, &phone(), name).unwrap();
+    pretend::write(&own.run(&udid), "{}");
+    pretend::write(&own.log(&udid), "");
+    std::fs::remove_dir_all(sdk.root.join(pretend::IMAGE)).unwrap();
+    assert!(own.devices(sdk).is_empty(), "it isn't offered");
+    assert_eq!(own.find(name), Some(udid.clone()));
+    own.delete(&udid).unwrap();
+    assert_eq!(all(&own.root), []);
+    assert_eq!(own.find(name), None);
+
+    // Any one file of it is enough to find the rest by.
+    for left in own.files(&udid) {
+        pretend::write(&if left == own.avd(&udid) { left.join("half") } else { left }, "");
+        assert_eq!(own.find(name), Some(udid.clone()));
+        own.delete(&udid).unwrap();
+        assert_eq!(all(&own.root), []);
+    }
+}
+
+#[test]
+fn a_link_to_a_device_of_the_users_is_deleted_and_not_followed() {
+    let place = place();
+    let (dir, own) = (place.dir.path().join("users"), &place.own);
+    pretend::device(&dir, "Mine", "Mine", pretend::IMAGE);
+    let before = all(&dir);
+    own.make_dirs().unwrap();
+    std::os::unix::fs::symlink(dir.join("Mine.avd"), own.avd("Mine")).unwrap();
+    std::os::unix::fs::symlink(dir.join("Mine.ini"), own.ini("Mine")).unwrap();
+    own.delete("Mine").unwrap();
+    assert!(names(&own.avds()).is_empty());
+    assert_eq!(all(&dir), before);
+}
+
+#[test]
+fn only_devices_made_for_a_simulator_that_is_gone_are_left_over() {
+    let Place { sdk, own, .. } = &place();
+    let mut store = SimulatorStore::default();
+    let mut has = |made: Option<&str>, udid: &str| {
+        let device = serde_json::json!({ "udid": udid, "name": "x", "model": "", "runtime": "", "os": "" });
+        let sim = serde_json::json!({
+            "id": "s1", "project": "p", "machine": "m", "platform": "android", "device": device, "made": made,
+            "state": "starting", "started_at": "2026-12-30T00:00:00Z", "launched_at": "2026-12-30T00:00:00Z",
+        });
+        store.simulators.push(serde_json::from_value(sim).unwrap());
+    };
+    let make = |name: &str| own.make(sdk, &phone(), name).unwrap();
+    // Being made, with no id written down yet, and one that is in use.
+    make("Medium Phone (Shelbi s1 aaaaaa)");
+    has(Some("Medium Phone (Shelbi s1 aaaaaa)"), "");
+    has(None, &make("Medium Phone (Shelbi s2 bbbbbb)"));
+    // Not a name Shelbi gives.
+    for name in ["Medium Phone", "My Shelbi phone", "Shelbi s3", "Phone (Shelbi sx cccccc)", "Phone (Shelbi s3 c)"] {
+        make(name);
+    }
+    let gone = make("Medium Phone (Shelbi s3 cccccc)");
+    pretend::write(&own.log("Pixel_10_Shelbi_s4_dddddd"), "");
+    std::fs::remove_dir_all(sdk.root.join(pretend::IMAGE)).unwrap();
+    assert_eq!(own.leftovers(|| Ok(store)).unwrap(), [gone.as_str(), "Pixel_10_Shelbi_s4_dddddd"]);
+    assert!(own.leftovers(|| bail!("can't be read")).is_err(), "it says nothing of whose they are");
+}
+
 #[test]
 fn a_device_of_the_users_is_listed_and_never_changed() {
     let place = place();

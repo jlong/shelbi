@@ -32,8 +32,22 @@ pub trait Backend: Send + Sync {
     /// What works here.
     async fn support(&self) -> SimSupport;
 
-    /// The devices there are now.
+    /// The devices there are now that can be used.
     async fn devices(&self) -> Result<Vec<SimDevice>>;
+
+    /// The id of the device Shelbi made as `name`, if there is one. `udid` is
+    /// its id as written down, and empty when its making was cut short. Where
+    /// the platform can tell, also one that can't be used any more.
+    async fn made(&self, name: &str, udid: &str) -> Result<Option<String>> {
+        let ours = |d: &SimDevice| if udid.is_empty() { d.name == name } else { d.udid == udid };
+        Ok(self.devices().await?.into_iter().find(ours).map(|d| d.udid))
+    }
+
+    /// The ids of devices Shelbi made that no simulator has any more. Only where
+    /// it is certain that they are Shelbi's.
+    async fn leftovers(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
 
     /// What identifies the run the device `udid` is in: the same for as long as
     /// it stays on, and never the same again once it has been off. `None` when it
