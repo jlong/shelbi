@@ -207,3 +207,23 @@ fn it_watches_while_drawn_and_stops_when_pictures_go_undrawn() {
     assert!(!gate.is_watching());
     assert_eq!(gate.drawn(t1 + Duration::from_secs(5), 0.75), Some(ClientMessage::Watch { scale: 0.75 }), "drawn again");
 }
+
+#[test]
+fn a_dropped_connection_to_another_machine_reconnects_and_keeps_its_screen() {
+    let now = Instant::now();
+    let mut m = running(400.0, 800.0);
+    assert!(m.press(Area::new(0.0, 0.0, 400.0, 800.0), (10.0, 10.0), false).is_some());
+    m.reconnecting("mac2");
+    assert_eq!(m.phase, Phase::Reconnecting("Reconnecting to mac2\u{2026}".into()));
+    assert!(m.is_reconnecting());
+    assert!(m.screen().is_none() && !m.takes_input(), "nothing is sent while it reconnects");
+    assert!(m.status().is_some(), "its last status is kept for the picture");
+    // The host's hello on the new link brings it back.
+    let status = m.status().cloned().unwrap();
+    m.hear(LinkEvent::Status(status), now);
+    assert_eq!(m.phase, Phase::Running);
+    // One stopped while it was away has ended, and stays so.
+    m.ended("s3 was stopped.");
+    m.reconnecting("mac2");
+    assert_eq!(m.phase, Phase::Ended("s3 was stopped.".into()));
+}

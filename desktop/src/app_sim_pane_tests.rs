@@ -20,7 +20,8 @@ use shelbi_state::awareness::JobPlace;
 use shelbi_state::simulators::Simulator;
 
 use super::*;
-use crate::sims::{Found, StartRefused, Simulators, TestSims};
+use crate::sims::{Found, Listed, StartRefused, Simulators, TestSims};
+use shelbi_app::sim_remote::{SimOn, SimRef};
 
 /// What the fake simulators saw, and say.
 #[derive(Default)]
@@ -32,6 +33,9 @@ struct Sims {
     /// Each pill given: the simulator, where, and the panes known then.
     pills: Mutex<Vec<(String, JobPlace, Vec<String>)>>,
     screenshots: Mutex<Vec<String>>,
+    /// Where one on another machine is reached: its host's socket, as the
+    /// relay would bridge it. `None`: the machine can't be reached now.
+    far: Mutex<Option<PathBuf>>,
 }
 
 /// A place as the fakes record it.
@@ -45,7 +49,7 @@ fn said(place: &JobPlace) -> String {
 struct FakeSims(Arc<Sims>);
 
 impl Simulators for FakeSims {
-    fn menu_facts(&self) -> SimMenuFacts {
+    fn menu_facts(&self, _: &SimOn) -> SimMenuFacts {
         SimMenuFacts {
             simulators: vec![SimRow {
                 id: "s2".into(),
@@ -57,13 +61,14 @@ impl Simulators for FakeSims {
             ..Default::default()
         }
     }
-    fn needs_setup(&self) -> bool {
+    fn needs_setup(&self, _: &SimOn) -> bool {
         *self.0.needs_setup.lock().unwrap()
     }
-    fn list(&self) -> Result<Vec<Simulator>, String> {
-        Ok(Vec::new())
+    fn list(&self, _: &str) -> Result<Listed, String> {
+        Ok(Default::default())
     }
-    fn start(&self, project: &str, device: &str, place: JobPlace) -> Result<Simulator, StartRefused> {
+    fn start(&self, on: &SimOn, device: &str, place: JobPlace) -> Result<Simulator, StartRefused> {
+        let project = on.project.as_str();
         self.0.started.lock().unwrap().push((project.into(), device.into(), said(&place)));
         use shelbi_state::simulators::{SimDevice, SimPlatform, SimState};
         Ok(Simulator {
@@ -84,22 +89,31 @@ impl Simulators for FakeSims {
             relaunches: 0,
         })
     }
-    fn find(&self, id: &str) -> Found {
-        self.0.found.lock().unwrap().get(id).cloned().unwrap_or_else(|| Found::Gone(format!("{id} has ended.")))
+    fn find(&self, sim: &SimRef) -> Found {
+        let key = sim.key();
+        self.0.found.lock().unwrap().get(&key).cloned().unwrap_or_else(|| Found::Gone(format!("{key} has ended.")))
     }
-    fn stop(&self, id: &str) -> Result<(), String> {
-        self.0.stopped.lock().unwrap().push(id.into());
+    fn stop(&self, sim: &SimRef) -> Result<(), String> {
+        self.0.stopped.lock().unwrap().push(sim.key());
         Ok(())
     }
-    fn open_in_simulator(&self, _: &str) -> Result<(), String> {
+    fn open_in_simulator(&self, _: &SimRef) -> Result<(), String> {
         Ok(())
     }
-    fn pill_on(&self, _: &str, id: &str, place: JobPlace, known: Vec<String>) -> Result<(), String> {
-        self.0.pills.lock().unwrap().push((id.into(), place, known));
+    fn pill_on(&self, sim: &SimRef, place: JobPlace, known: Vec<String>) -> Result<(), String> {
+        self.0.pills.lock().unwrap().push((sim.key(), place, known));
         Ok(())
     }
-    fn screenshot(&self, id: &str) -> Result<(Vec<u8>, u16), String> {
-        self.0.screenshots.lock().unwrap().push(id.into());
+    fn attach(&self, sim: &SimRef) -> Result<Box<dyn shelbi_client::Transport>, crate::sims::AttachFailed> {
+        use crate::sims::AttachFailed;
+        let Some(sock) = self.0.far.lock().unwrap().clone() else {
+            return Err(AttachFailed::Unreachable(format!("{} isn't answering", sim.on.machine.clone().unwrap_or_default())));
+        };
+        let stream = std::os::unix::net::UnixStream::connect(sock).map_err(|e| AttachFailed::Unreachable(e.to_string()))?;
+        Ok(Box::new(shelbi_client::LocalTransport(stream)))
+    }
+    fn screenshot(&self, sim: &SimRef) -> Result<(Vec<u8>, u16), String> {
+        self.0.screenshots.lock().unwrap().push(sim.key());
         Err("not in a test".into())
     }
 }
@@ -199,7 +213,7 @@ fn pick(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, choice: SimChoic
 }
 
 fn running_s2() -> SimChoice {
-    SimChoice::Open { id: "s2".into(), device: "iPhone 17".into(), os: "iOS 26.3".into() }
+    SimChoice::Open { id: "s2".into(), device: "iPhone 17".into(), os: "iOS 26.3".into(), machine: None }
 }
 
 #[gpui::test]
@@ -217,9 +231,17 @@ fn the_load_menu_offers_simulators_and_a_pick_shows_one_live(cx: &mut TestAppCon
     assert!(labels.iter().any(|l| l == shelbi_app::panes::sim_menu::SIMULATOR), "{labels:?}");
     pick(cx, h, running_s2());
     assert_eq!(sim_of(cx, h, &id).map(|s| s.id), Some("s2".into()));
-    // Drawn, it watches.
+    // Drawn, it watches; where the video can't play it asks for screenshots
+    // instead, and never watches.
     let heard = host.heard.clone();
-    until(cx, h, "the pane watches", |_| heard.lock().unwrap().iter().any(|m| matches!(m, ClientMessage::Watch { .. })));
+    if crate::views::sim_view::PLAYS_VIDEO {
+        until(cx, h, "the pane watches", |_| heard.lock().unwrap().iter().any(|m| matches!(m, ClientMessage::Watch { .. })));
+    } else {
+        until(cx, h, "the pane asks for a screenshot", |_| {
+            heard.lock().unwrap().iter().any(|m| matches!(m, ClientMessage::Screenshot { .. }))
+        });
+        assert!(!heard.lock().unwrap().iter().any(|m| matches!(m, ClientMessage::Watch { .. })), "no video to watch");
+    }
     assert!(matches!(heard.lock().unwrap()[0], ClientMessage::Hello { .. }));
     // Its header's Home reaches the device.
     let home = leak(format!("sim-home-{id}"));
@@ -244,7 +266,7 @@ fn starting_one_shows_it_starting_then_the_simulator_it_made(cx: &mut TestAppCon
     let host = host();
     sims.found.lock().unwrap().insert("s7".into(), Found::Here { sock: host.sock.clone() });
     let id = split_for_sim(cx, h);
-    pick(cx, h, SimChoice::Start { start: "iPhone 17 (iOS 26.3)".into(), device: "iPhone 17".into(), os: "iOS 26.3".into() });
+    pick(cx, h, SimChoice::Start { start: "iPhone 17 (iOS 26.3)".into(), device: "iPhone 17".into(), os: "iOS 26.3".into(), machine: None });
     until(cx, h, "it started", |cx| sim_of(cx, h, &id).is_some_and(|s| s.id == "s7"));
     let started = sims.started.lock().unwrap().clone();
     // Its pill goes on the pane it was split from: the page's own.
@@ -294,9 +316,106 @@ fn a_simulator_that_ended_says_so_and_offers_start_again(cx: &mut TestAppContext
 #[gpui::test]
 fn simulators_stop_stops_it(cx: &mut TestAppContext) {
     let (_f, h, sims) = setup_sims(cx);
-    update(cx, h, |w, window, cx| w.apply_overlay_event(OverlayEvent::StopSimulator("s2".into()), window, cx));
+    update(cx, h, |w, window, cx| w.apply_overlay_event(OverlayEvent::StopSimulator(SimOn::new("demo", None).sim("s2")), window, cx));
     until(cx, h, "it stops", |_| !sims.stopped.lock().unwrap().is_empty());
     assert_eq!(*sims.stopped.lock().unwrap(), ["s2"]);
+}
+
+// ----- on another machine (`sim-relay`) ----------------------------------------
+
+/// A host on another machine, as its relay bridges it: it takes connection
+/// after connection, says hello on each, and can drop them all, as a lost SSH
+/// connection would.
+struct FarHost {
+    _dir: super::Scratch,
+    sock: PathBuf,
+    hellos: Arc<Mutex<usize>>,
+    open: Arc<Mutex<Vec<std::os::unix::net::UnixStream>>>,
+}
+
+impl FarHost {
+    fn new() -> Self {
+        let dir = super::Scratch::new();
+        let sock = dir.0.join("far-sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (hellos, open) = (Arc::new(Mutex::new(0)), Arc::new(Mutex::new(Vec::new())));
+        let (count, keep) = (hellos.clone(), open.clone());
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut conn) = conn else { return };
+                keep.lock().unwrap().push(conn.try_clone().unwrap());
+                let count = count.clone();
+                std::thread::spawn(move || {
+                    let (mut buf, mut more) = (Vec::new(), [0u8; 4096]);
+                    loop {
+                        let n = match conn.read(&mut more) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&more[..n]);
+                        while let Ok(Some((frame, taken))) = decode(&buf) {
+                            buf.drain(..taken);
+                            if let Some(SimFrame::Client(ClientMessage::Hello { .. })) = frame {
+                                *count.lock().unwrap() += 1;
+                                let status = SimStatus {
+                                    id: "s2".into(),
+                                    device: "iPhone 17".into(),
+                                    phase: SimPhase::Running,
+                                    screen: Some(SimScreen { width: 402.0, height: 874.0, scale: 3.0, turn: 0 }),
+                                    view: Can { video: true, input: true, why: None },
+                                    ..Default::default()
+                                };
+                                let hello = SimFrame::Host(HostMessage::Hello { version: 1, status });
+                                let _ = conn.write_all(&hello.encode().unwrap());
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        FarHost { _dir: dir, sock, hellos, open }
+    }
+
+    /// The connection drops.
+    fn drop_all(&self) {
+        for conn in self.open.lock().unwrap().drain(..) {
+            let _ = conn.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+fn phase_of(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, id: &PaneId) -> Option<shelbi_app::sim_pane::Phase> {
+    read(cx, h, |w, cx| {
+        let view = w.panes.values().find_map(|set| set.sims.get(id)).map(|p| p.view.clone())?;
+        Some(view.read(cx).phase().clone())
+    })
+}
+
+#[gpui::test]
+fn one_on_another_machine_reconnects_after_a_drop_without_restarting(cx: &mut TestAppContext) {
+    use shelbi_app::sim_pane::Phase;
+    let (_f, h, sims) = setup_sims(cx);
+    let far = FarHost::new();
+    sims.found.lock().unwrap().insert("mac2:s2".into(), Found::There);
+    *sims.far.lock().unwrap() = Some(far.sock.clone());
+    let id = split_for_sim(cx, h);
+    let open = SimChoice::Open { id: "s2".into(), device: "iPhone 17".into(), os: "iOS 26.3".into(), machine: Some("mac2".into()) };
+    pick(cx, h, open);
+    let pane = sim_of(cx, h, &id).unwrap();
+    assert_eq!((pane.machine.as_deref(), pane.key()), (Some("mac2"), "mac2:s2".to_string()));
+    let hellos = far.hellos.clone();
+    until(cx, h, "it runs", |cx| *hellos.lock().unwrap() == 1 && phase_of(cx, h, &id) == Some(Phase::Running));
+    // The connection drops, and the machine can't be reached for a while.
+    *sims.far.lock().unwrap() = None;
+    far.drop_all();
+    until(cx, h, "it reconnects", |cx| phase_of(cx, h, &id) == Some(Phase::Reconnecting("Reconnecting to mac2\u{2026}".into())));
+    // Restored: the picture comes back from the same simulator.
+    *sims.far.lock().unwrap() = Some(far.sock.clone());
+    for _ in 0..3 {
+        cx.executor().advance_clock(Duration::from_secs(2));
+    }
+    until(cx, h, "it is back", |cx| *hellos.lock().unwrap() == 2 && phase_of(cx, h, &id) == Some(Phase::Running));
+    assert!(sims.started.lock().unwrap().is_empty() && sims.stopped.lock().unwrap().is_empty(), "the simulator runs on");
 }
 
 // ----- pills (`sim-pills`) -----------------------------------------------------
@@ -304,6 +423,7 @@ fn simulators_stop_stops_it(cx: &mut TestAppContext) {
 /// Simulator `id`, an iPhone 17, its pill on `place`.
 fn pill_sim(id: &str, place: JobPlace, state: shelbi_state::simulators::SimState) -> shelbi_app::view::RunningSim {
     shelbi_app::view::RunningSim {
+        machine: None,
         id: id.into(),
         device: "iPhone 17".into(),
         os: "iOS 26.3".into(),

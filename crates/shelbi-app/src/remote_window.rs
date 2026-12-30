@@ -217,7 +217,6 @@ pub fn command_unavailable(kind: &CommandKind, host: &str) -> Option<String> {
         CommandKind::DetachOtherClients => {
             format!("Detaching {host}'s other clients isn't available in a remote window.")
         }
-        CommandKind::ListSimulators => format!("Simulators on {host} aren't shown in a remote window yet."),
         CommandKind::OpenEditor { .. }
         | CommandKind::ShowView(_)
         | CommandKind::ToggleZen
@@ -244,6 +243,8 @@ pub fn command_unavailable(kind: &CommandKind, host: &str) -> Option<String> {
         // A remote tab's panes run on its machine, through the relay's
         // pane service.
         | CommandKind::Pane(_)
+        // Its machine's simulators, through the relay's simulator service.
+        | CommandKind::ListSimulators
         | CommandKind::Detach
         | CommandKind::QuitProject
         | CommandKind::CloseOtherProjects

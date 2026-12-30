@@ -11,6 +11,10 @@
 //! - **Its pill** goes on the pane it was opened from, when it has none
 //!   ([`shelbi_app::panes::sim_pills::adopt`]): one started here, or one
 //!   started in someone's own terminal. The pill is `app_sim_pills.rs`'s.
+//! - **On another machine** (`sim-relay`): one split from a workspace there
+//!   is that machine's, and a remote tab's are its host's
+//!   ([`crate::sims::sims_on`]). The machine keeps it, with its own setup and
+//!   limit: setup here is only this Mac's.
 
 use gpui::{Context, Window};
 use shelbi_app::panes::sim_menu::{self, SimChoice};
@@ -58,7 +62,7 @@ impl ShelbiWindow {
         // The load menu's pane was split from another. Open in Pane's pill
         // goes on the pane it splits, known once the page has its panes.
         let from = pane.as_ref().and_then(|pane| self.sim_opened_from(&at, Some(pane)));
-        if crate::sims::sims(cx).needs_setup() {
+        if self.sims_at(&at, cx).needs_setup(&self.sim_on(&at, choice.machine())) {
             self.sim_waiting_setup = Some(WaitingSim { at, pane, choice, from });
             self.open_sim_setup(window, cx);
             return;
@@ -72,6 +76,17 @@ impl ShelbiWindow {
     pub(crate) fn sim_opened_from(&self, at: &PaneHome, showing: Option<&PaneId>) -> Option<JobPlace> {
         let set = self.panes.get(at)?;
         shelbi_app::panes::sim_pills::opened_from(at.page.as_ref(), &set.layout, showing)
+    }
+
+    /// The simulators of `at`'s panes: a remote tab's are its host's.
+    pub(crate) fn sims_at(&self, at: &PaneHome, cx: &App) -> std::sync::Arc<dyn crate::sims::Simulators> {
+        crate::sims::sims_on(cx, self.panes.get(at).map(|set| &set.machine))
+    }
+
+    /// Where a simulator of `at`'s project on `machine` (`None`: its hub) is.
+    pub(crate) fn sim_on(&self, at: &PaneHome, machine: Option<&str>) -> shelbi_app::sim_remote::SimOn {
+        let project = self.panes.get(at).map_or_else(|| self.project_handle.key().name.clone(), |set| set.project.clone());
+        shelbi_app::sim_remote::SimOn::new(project, machine.map(str::to_string))
     }
 
     /// Every pane of tab `tab` in this window, on any of its pages.
@@ -137,10 +152,10 @@ impl ShelbiWindow {
                     return;
                 }
                 set.choosing.remove(id);
-                let project = set.project.clone();
+                let sim = self.sim_on(at, choice.machine()).sim(sim);
                 self.show_sim_view(at, id, pane, None, window, cx);
                 if let Some(from) = from {
-                    self.sim_pill_on(project, sim.clone(), from, &at.tab, cx);
+                    self.sim_pill_on(at, sim, from, cx);
                 }
             }
             SimChoice::Start { ref start, .. } => {
@@ -150,10 +165,10 @@ impl ShelbiWindow {
                     return;
                 }
                 set.choosing.remove(id);
-                let project = set.project.clone();
+                let on = self.sim_on(at, choice.machine());
                 self.show_sim_view(at, id, pane.clone(), Some(Starting), window, cx);
                 let place = from.unwrap_or_else(|| JobPlace::Pane(id.to_string()));
-                self.start_simulator(at, id, project, start.clone(), place, pane, window, cx);
+                self.start_simulator(at, id, on, start.clone(), place, pane, window, cx);
             }
         }
         cx.notify();
@@ -161,13 +176,13 @@ impl ShelbiWindow {
 
     /// Give simulator `sim`, opened from `from`, its pill there when it has
     /// none, off the UI thread. The next read of the sidebar shows it.
-    fn sim_pill_on(&mut self, project: String, sim: String, from: JobPlace, tab: &str, cx: &mut Context<Self>) {
-        let sims = crate::sims::sims(cx);
-        let known = self.tab_pane_ids(tab);
+    fn sim_pill_on(&mut self, at: &PaneHome, sim: shelbi_app::sim_remote::SimRef, from: JobPlace, cx: &mut Context<Self>) {
+        let sims = self.sims_at(at, cx);
+        let known = self.tab_pane_ids(&at.tab);
         cx.background_executor()
             .spawn(async move {
-                if let Err(why) = sims.pill_on(&project, &sim, from, known) {
-                    tracing::info!(simulator = %sim, %why, "the simulator's pill stays where it was");
+                if let Err(why) = sims.pill_on(&sim, from, known) {
+                    tracing::info!(simulator = %sim.key(), %why, "the simulator's pill stays where it was");
                 }
             })
             .detach();
@@ -184,19 +199,20 @@ impl ShelbiWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let sims = crate::sims::sims(cx);
+        let sims = self.sims_at(at, cx);
+        let project = self.sim_on(at, None).project;
         if let Some(existing) = self.panes.get_mut(at).and_then(|s| s.sims.get_mut(id)) {
-            existing.id = pane.id.clone();
+            existing.id = pane.key();
             existing.view.update(cx, |v, cx| match starting {
                 Some(Starting) => v.wait_for_start(pane, cx),
                 None => v.retarget(pane, cx),
             });
             return;
         }
-        let sim_id = pane.id.clone();
+        let sim_id = pane.key();
         let view = cx.new(|cx| match starting {
-            Some(Starting) => SimView::starting(pane, sims, cx),
-            None => SimView::new(pane, sims, cx),
+            Some(Starting) => SimView::starting(pane, project, sims, cx),
+            None => SimView::new(pane, project, sims, cx),
         });
         let (at_, id_) = (at.clone(), id.clone());
         let events = cx.subscribe_in(&view, window, move |this, _, event: &SimViewEvent, window, cx| match event {
@@ -216,15 +232,15 @@ impl ShelbiWindow {
         &mut self,
         at: &PaneHome,
         id: &PaneId,
-        project: String,
+        on: shelbi_app::sim_remote::SimOn,
         device: String,
         place: JobPlace,
         pane: SimPane,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let sims = crate::sims::sims(cx);
-        let work = cx.background_executor().spawn(async move { sims.start(&project, &device, place) });
+        let sims = self.sims_at(at, cx);
+        let work = cx.background_executor().spawn(async move { sims.start(&on, &device, place) });
         let (at, id) = (at.clone(), id.clone());
         cx.spawn_in(window, async move |this, cx| {
             let started = work.await;
@@ -255,6 +271,7 @@ impl ShelbiWindow {
                 let _ = set.layout.show_simulator(id, pane.clone());
                 self.show_sim_view(at, id, pane, None, window, cx);
             }
+            // Only this Mac's: another machine's start says how to set it up there.
             Err(StartRefused::NeedsSetup) => {
                 // Set up after all (another client cleared the limit): the
                 // pane says so; Start Again carries on once it is.
@@ -277,9 +294,14 @@ impl ShelbiWindow {
         let Some(PaneContent::Simulator(sim)) = self.panes_of(at).and_then(|s| s.layout.pane(id).cloned()) else {
             return;
         };
-        let choice = SimChoice::Start { start: sim.start_again(), device: sim.device.clone(), os: sim.os.clone() };
+        let choice = SimChoice::Start {
+            start: sim.start_again(),
+            device: sim.device.clone(),
+            os: sim.os.clone(),
+            machine: sim.machine.clone(),
+        };
         let from = self.sim_opened_from(at, Some(id));
-        if crate::sims::sims(cx).needs_setup() {
+        if self.sims_at(at, cx).needs_setup(&self.sim_on(at, choice.machine())) {
             self.sim_waiting_setup = Some(WaitingSim { at: at.clone(), pane: Some(id.clone()), choice, from });
             self.open_sim_setup(window, cx);
             return;
@@ -287,20 +309,18 @@ impl ShelbiWindow {
         self.sim_into(at, id, choice, from, window, cx);
     }
 
-    /// Simulators…' Stop.
-    pub(crate) fn stop_simulator(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Simulators…' Stop, and a pill's.
+    pub(crate) fn stop_simulator(&mut self, sim: shelbi_app::sim_remote::SimRef, window: &mut Window, cx: &mut Context<Self>) {
         self.close_overlay(window, cx);
-        let sims = crate::sims::sims(cx);
-        let work = cx.background_executor().spawn({
-            let id = id.clone();
-            async move { sims.stop(&id) }
-        });
+        let sims = crate::sims::sims_on(cx, self.pane_machine().as_ref());
+        let name = sim.name();
+        let work = cx.background_executor().spawn(async move { sims.stop(&sim) });
         cx.spawn_in(window, async move |this, cx| {
             let stopped = work.await;
             this.update_in(cx, |this, _, cx| {
                 let toast = match stopped {
-                    Ok(()) => Toast::info(format!("Stopping {id}.")),
-                    Err(why) => Toast::error(format!("Couldn't stop {id}: {why}")),
+                    Ok(()) => Toast::info(format!("Stopping {name}.")),
+                    Err(why) => Toast::error(format!("Couldn't stop {name}: {why}")),
                 };
                 this.show_toast(Some(toast), cx);
             })
@@ -327,14 +347,15 @@ impl ShelbiWindow {
     /// Simulators…: this Mac's simulators, read off the UI thread, in the
     /// palette.
     pub(crate) fn list_simulators(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let sims = crate::sims::sims(cx);
-        let work = cx.background_executor().spawn(async move { sims.list() });
+        let sims = crate::sims::sims_on(cx, self.pane_machine().as_ref());
+        let project = self.project_handle.key().name.clone();
+        let work = cx.background_executor().spawn(async move { sims.list(&project) });
         cx.spawn_in(window, async move |this, cx| {
             let listed = work.await;
             this.update_in(cx, |this, window, cx| match listed {
-                Ok(list) => {
+                Ok((here, far)) => {
                     let can_show = this.pane_home().is_some();
-                    let palette = shelbi_app::overlay::palette::Palette::for_menu(sim_menu::list_menu(&list, can_show));
+                    let palette = shelbi_app::overlay::palette::Palette::for_menu(sim_menu::list_menu(&here, &far, can_show));
                     this.open_overlay(ActiveOverlay::Palette { palette, scroll: gpui::ScrollHandle::new() }, window, cx);
                 }
                 Err(why) => this.show_toast(Some(Toast::error(format!("Can't list the simulators: {why}"))), cx),

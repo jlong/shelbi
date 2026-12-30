@@ -1,19 +1,25 @@
-//! The connection from a pane to one simulator's host (`shelbi_proto::sim`),
-//! over the host's local socket. Unlike the CLI's (`shelbi_orchestrator::
-//! sim_client`), it is held open for as long as the pane shows the simulator,
-//! and everything the host says arrives on a thread of its own: the live
-//! screen, the status, the answers.
+//! The connection from a pane to one simulator's host (`shelbi_proto::sim`):
+//! the host's local socket, or a stream through a machine's relay to a host on
+//! that machine (the relay's `simulator` service). Unlike the CLI's
+//! (`shelbi_orchestrator::sim_client`), it is held open for as long as the
+//! pane shows the simulator, and everything the host says arrives on a thread
+//! of its own: the live screen, the status, the answers.
 //!
 //! What the pane sends goes through a writer thread, so a host slow to read
-//! never holds up the window. Dropping the link closes the socket: the host
-//! then stops capturing for it, and lifts a finger it left down.
+//! never holds up the window. Dropping the link closes it: the host then stops
+//! capturing for it, and lifts a finger it left down.
+//!
+//! Over a relay the link says how many pictures it has had as each arrives
+//! ([`ClientMessage::Seen`]), once it has been drawn into the inbox: the relay
+//! paces what it sends by it (`shelbi_client::relay::sims`).
 
-#[cfg(unix)]
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::mpsc;
 
-#[cfg(unix)]
+use shelbi_client::transport::ShutdownHandle;
+use shelbi_client::Transport;
 use shelbi_proto::sim::{decode, HostMessage, SimFrame, SIM_PROTOCOL_VERSION};
 use shelbi_proto::sim::{ClientMessage, Image, Picture, SimStatus};
 
@@ -33,8 +39,7 @@ pub enum LinkEvent {
 /// An open connection. Cheap to send on; dropping it closes it.
 pub struct SimLink {
     out: mpsc::Sender<ClientMessage>,
-    #[cfg(unix)]
-    stream: std::os::unix::net::UnixStream,
+    shutdown: Option<ShutdownHandle>,
 }
 
 impl SimLink {
@@ -42,10 +47,25 @@ impl SimLink {
     /// what it says to `on`, on a thread of the link's own, until it is lost.
     #[cfg(unix)]
     pub fn connect(sock: &Path, who: &str, on: Box<dyn Fn(LinkEvent) + Send>) -> Result<SimLink, String> {
-        use std::os::unix::net::UnixStream;
-        let stream = UnixStream::connect(sock).map_err(|e| format!("its host isn't answering ({e})"))?;
-        let reader = stream.try_clone().map_err(|e| e.to_string())?;
-        let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
+        let stream = std::os::unix::net::UnixStream::connect(sock).map_err(|e| format!("its host isn't answering ({e})"))?;
+        SimLink::over(Box::new(shelbi_client::LocalTransport(stream)), who, on, false)
+    }
+
+    /// Simulators run on macOS: there is no host to reach here.
+    #[cfg(not(unix))]
+    pub fn connect(_sock: &std::path::Path, _who: &str, _on: Box<dyn Fn(LinkEvent) + Send>) -> Result<SimLink, String> {
+        Err("simulators can't be shown on this system yet".into())
+    }
+
+    /// Talk to a host over `transport`: its socket, or a relay's stream to it.
+    /// With `paced`, the relay's, the link says what it has had.
+    pub fn over(
+        transport: Box<dyn Transport>,
+        who: &str,
+        on: Box<dyn Fn(LinkEvent) + Send>,
+        paced: bool,
+    ) -> Result<SimLink, String> {
+        let (reader, mut writer, shutdown) = transport.split().map_err(|e| e.to_string())?;
         let (out, queue) = mpsc::channel::<ClientMessage>();
         out.send(ClientMessage::Hello { version: SIM_PROTOCOL_VERSION, client: who.to_string() }).ok();
         std::thread::Builder::new()
@@ -53,23 +73,18 @@ impl SimLink {
             .spawn(move || {
                 for message in queue {
                     let Ok(frame) = SimFrame::Client(message).encode() else { continue };
-                    if writer.write_all(&frame).is_err() {
+                    if writer.write_all(&frame).is_err() || writer.flush().is_err() {
                         return;
                     }
                 }
             })
             .map_err(|e| e.to_string())?;
+        let seen = paced.then(|| out.clone());
         std::thread::Builder::new()
             .name("sim-link-read".into())
-            .spawn(move || on(LinkEvent::Lost(read_all(reader, &*on))))
+            .spawn(move || on(LinkEvent::Lost(read_all(reader, &*on, seen))))
             .map_err(|e| e.to_string())?;
-        Ok(SimLink { out, stream })
-    }
-
-    /// Simulators run on macOS: there is no host to reach here.
-    #[cfg(not(unix))]
-    pub fn connect(_sock: &Path, _who: &str, _on: Box<dyn Fn(LinkEvent) + Send>) -> Result<SimLink, String> {
-        Err("simulators can't be shown on this system yet".into())
+        Ok(SimLink { out, shutdown: Some(shutdown) })
     }
 
     pub fn send(&self, message: ClientMessage) {
@@ -79,23 +94,30 @@ impl SimLink {
 
 impl Drop for SimLink {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        if let Some(shutdown) = self.shutdown.take() {
+            shutdown();
+        }
     }
 }
 
-/// Read frames until the host goes. Returns why it went.
-#[cfg(unix)]
-fn read_all(mut stream: impl Read, on: &dyn Fn(LinkEvent)) -> String {
+/// Read frames until the host goes, saying on `seen` how many pictures came.
+/// Returns why it went.
+fn read_all(mut stream: impl Read, on: &dyn Fn(LinkEvent), seen: Option<mpsc::Sender<ClientMessage>>) -> String {
     let mut buf: Vec<u8> = Vec::with_capacity(256 * 1024);
     let mut more = vec![0u8; 256 * 1024];
+    let mut pictures = 0u64;
     loop {
         loop {
             match decode(&buf) {
                 Ok(Some((frame, taken))) => {
                     buf.drain(..taken);
+                    let counted = matches!(frame, Some(SimFrame::Picture(_) | SimFrame::Image(_)));
                     if let Some(event) = frame.and_then(event_of) {
                         on(event);
+                    }
+                    if let (true, Some(seen)) = (counted, &seen) {
+                        pictures += 1;
+                        let _ = seen.send(ClientMessage::Seen { pictures });
                     }
                 }
                 Ok(None) => break,
@@ -111,7 +133,6 @@ fn read_all(mut stream: impl Read, on: &dyn Fn(LinkEvent)) -> String {
     }
 }
 
-#[cfg(unix)]
 fn event_of(frame: SimFrame) -> Option<LinkEvent> {
     Some(match frame {
         SimFrame::Host(HostMessage::Hello { status, .. } | HostMessage::Status { status }) => LinkEvent::Status(status),

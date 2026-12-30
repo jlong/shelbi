@@ -227,13 +227,18 @@ impl PaneContent {
     }
 }
 
-/// What a simulator pane shows: one of the simulators Shelbi runs on this
-/// machine, by its id in the store (`s3`), and the device it runs, to offer
-/// starting another like it once that one has ended.
+/// What a simulator pane shows: one of the simulators Shelbi runs, by its id
+/// in the store of the machine it runs on (`s3`), and the device it runs, to
+/// offer starting another like it once that one has ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SimPane {
     /// The simulator's id in the store: `s3`.
     pub id: String,
+    /// The project's machine it runs on, by its name in the project, when
+    /// that isn't the project's hub (`sim-relay`): its picture comes through
+    /// that machine's relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
     /// The device's name: `iPhone 17`.
     pub device: String,
     /// Its system: `iOS 26.3`.
@@ -246,6 +251,12 @@ pub struct SimPane {
 }
 
 impl SimPane {
+    /// What its pill and menus go by: `s3`, or `mac2:s3` on another machine
+    /// ([`crate::sim_remote::key`]).
+    pub fn key(&self) -> String {
+        crate::sim_remote::key(self.machine.as_deref(), &self.id)
+    }
+
     /// What `shelbi sim start` takes to start another like it: `iPhone 17
     /// (iOS 26.3)`.
     pub fn start_again(&self) -> String {

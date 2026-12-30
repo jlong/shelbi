@@ -166,6 +166,22 @@ impl RemoteSessionConnector {
     }
 }
 
+impl RemoteSessionConnector {
+    /// A stream to the host's relay `simulator` service for `service`
+    /// (`sim-relay`): the window's simulators are its host's. `Err` says
+    /// whether the host can't be reached now or refused it.
+    pub fn open_simulator(&self, service: shelbi_proto::RelayService) -> Result<shelbi_client::RelayStream, ConnectFailure> {
+        let link = self.channel()?;
+        link.open_service(service).map_err(|error| {
+            if link_lost(&error, link.silent_for()) {
+                ConnectFailure::Unreachable(CONNECTION_LOST.to_string())
+            } else {
+                ConnectFailure::Message(crate::sim_remote::failure(link.host(), &error))
+            }
+        })
+    }
+}
+
 impl Connector for RemoteSessionConnector {
     fn connect(&self, project: &str, target: &SessionRef) -> Result<Connected, ConnectFailure> {
         let link = self.channel()?;

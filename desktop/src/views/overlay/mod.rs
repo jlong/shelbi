@@ -72,7 +72,7 @@ pub enum OverlayEvent {
     /// Simulator › (the load menu's) or Simulators…' Open in Pane.
     OpenSimulator(shelbi_app::panes::sim_menu::SimChoice),
     /// Simulators…' Stop.
-    StopSimulator(String),
+    StopSimulator(shelbi_app::sim_remote::SimRef),
     /// A simulator pane's Text Size….
     SimTextSize { id: String, size: shelbi_proto::sim::SimTextSize },
 }

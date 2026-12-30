@@ -388,7 +388,7 @@ impl PaneSet {
         Some(session.view.read(cx).focus_target(cx))
     }
 
-    /// The pane showing simulator `sim`.
+    /// The pane showing the simulator whose key is `sim` (`s3`, `mac2:s3`).
     pub fn sim_pane(&self, sim: &str) -> Option<&SimPaneView> {
         self.sims.values().find(|p| p.id == sim)
     }

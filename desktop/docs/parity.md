@@ -872,6 +872,7 @@ GitHub, an error), with why.
 | Field | TUI | Desktop | Omarchy |
 |---|---|---|---|
 | `id` | not shown: see `running_sims` | the pill's tooltip, `iPhone 17 · iOS 26.3 · s3`, and the simulator its pane opens (`app_job_pills.rs`) | not exercised: added after the walk |
+| `machine` | not shown: see `running_sims` | the pill's tooltip, `iPhone 17 · iOS 26.3 · s3 on mac2`, and the machine its pane shows it from (`app_job_pills.rs`, `sims.rs`) | not exercised: added after the walk |
 | `device` | not shown: see `running_sims` | the pill's text, cut to its width, and its pane's name (`app_job_pills.rs`) | not exercised: added after the walk |
 | `os` | not shown: see `running_sims` | the pill's tooltip, and the pane it opens (`app_job_pills.rs`) | not exercised: added after the walk |
 | `state` | not shown: see `running_sims` | the pill pulses while it starts, is red once it failed, and a click on a failed one says why (`app_job_pills.rs`, `sim_pills::click`); dims the menu rows it can't do (`sim_pills::menu`) | not exercised: added after the walk |

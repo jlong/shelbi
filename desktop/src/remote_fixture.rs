@@ -678,6 +678,8 @@ fn relay(dir: &Path, host: &str, pane: Option<shelbi_client::PaneHandler>) -> (C
         session: Some(shelbi_orchestrator::session_connect::relay_opener()),
         // The fake far panes (none: an older far Shelbi).
         pane,
+        // No simulators there.
+        simulator: None,
     };
     let root = dir.join("sessions");
     std::thread::spawn(move || {

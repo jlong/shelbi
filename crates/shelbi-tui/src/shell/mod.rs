@@ -5375,12 +5375,25 @@ impl ShellState {
                 self.client.focus_main();
             }
             // Marking it is quick; its host lets the device go by itself.
-            OverlayEvent::StopSimulator(id) => {
+            // One on another machine is asked of it through its relay.
+            OverlayEvent::StopSimulator(sim) => {
                 self.overlay = None;
                 self.client.focus_main();
-                self.status = Some(match shelbi_orchestrator::simulators::stop(&id) {
-                    Ok(()) => format!("Stopping {id}."),
-                    Err(e) => format!("Couldn't stop {id}: {e}"),
+                let name = sim.name();
+                let stopped = match &sim.on.machine {
+                    None => shelbi_orchestrator::simulators::stop(&sim.id).map_err(|e| e.to_string()),
+                    Some(machine) => {
+                        let stop = shelbi_app::sim_remote::SimRequest::Stop { id: sim.id.clone() };
+                        match shelbi_orchestrator::sim_far::ask(&sim.on.project, machine, &stop) {
+                            Ok(shelbi_app::sim_remote::SimReply::Done) => Ok(()),
+                            Ok(shelbi_app::sim_remote::SimReply::Failed { message }) | Err(message) => Err(message),
+                            Ok(_) => Err(shelbi_app::sim_remote::UNKNOWN_REQUEST.to_string()),
+                        }
+                    }
+                };
+                self.status = Some(match stopped {
+                    Ok(()) => format!("Stopping {name}."),
+                    Err(e) => format!("Couldn't stop {name}: {e}"),
                 });
             }
             // The chat under it reattaches to the new session by itself.
@@ -6235,7 +6248,8 @@ impl ShellState {
             // desktop app draws them; this one lists them.
             Effect::ListSimulators => match shelbi_orchestrator::simulators::list() {
                 Ok(sims) => {
-                    let menu = shelbi_app::panes::sim_menu::list_menu(&sims, false);
+                    let far = shelbi_state::simulators::all_far_simulators();
+                    let menu = shelbi_app::panes::sim_menu::list_menu(&sims, &far, false);
                     self.overlay = Some(ActiveOverlay::Palette(crate::overlay::palette::Palette::for_menu(menu)));
                 }
                 Err(e) => self.status = Some(format!("Can't list the simulators: {e}")),

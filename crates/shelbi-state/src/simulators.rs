@@ -408,6 +408,103 @@ pub fn update_simulators<R>(f: impl FnOnce(&mut SimulatorStore) -> Result<R>) ->
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// Other machines' simulators, as the hub last heard of them
+
+/// The simulators a project runs on its other machines, as the hub's tick last
+/// heard from each machine's relay: what their pills show. The machine that
+/// runs them keeps the store; this is only what was heard, by machine name.
+/// One file per project, written only by the hub's tick for it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FarSimulators {
+    #[serde(default)]
+    pub machines: std::collections::BTreeMap<String, FarMachineSims>,
+}
+
+/// One machine's, when they were heard.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FarMachineSims {
+    pub heard_at: DateTime<Utc>,
+    #[serde(default)]
+    pub simulators: Vec<Simulator>,
+}
+
+impl FarSimulators {
+    /// Every simulator heard of, with the machine it is on.
+    pub fn all(&self) -> impl Iterator<Item = (&str, &Simulator)> {
+        self.machines.iter().flat_map(|(machine, m)| m.simulators.iter().map(move |s| (machine.as_str(), s)))
+    }
+
+    /// Simulator `id` on `machine`.
+    pub fn get(&self, machine: &str, id: &str) -> Option<&Simulator> {
+        self.machines.get(machine)?.simulators.iter().find(|s| s.id == id)
+    }
+}
+
+/// Where `project`'s [`FarSimulators`] are kept.
+pub fn far_simulators_path(project: &str) -> Result<PathBuf> {
+    let name: String =
+        project.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect();
+    Ok(simulators_dir()?.join("far").join(format!("{name}.json")))
+}
+
+/// What the hub last heard of `project`'s simulators on its other machines.
+/// Nothing heard is none.
+pub fn read_far_simulators(project: &str) -> Result<FarSimulators> {
+    let path = far_simulators_path(project)?;
+    match std::fs::read(&path) {
+        Ok(text) => serde_json::from_slice(&text).map_err(|e| Error::Other(format!("{}: {e}", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(FarSimulators::default()),
+        Err(e) => Err(Error::Io(e)),
+    }
+}
+
+/// Every simulator the hub heard of on any project's other machines, by
+/// machine name: Simulators…' rows past this machine's.
+pub fn all_far_simulators() -> Vec<(String, Simulator)> {
+    let Ok(dir) = simulators_dir().map(|d| d.join("far")) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut all = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(text) = std::fs::read(entry.path()) else { continue };
+        let Ok(far) = serde_json::from_slice::<FarSimulators>(&text) else { continue };
+        all.extend(far.all().map(|(machine, s)| (machine.to_string(), s.clone())));
+    }
+    all
+}
+
+/// Write down what `machine` said about `project`'s simulators there, or with
+/// `None` forget it (the project no longer has that machine). Written only
+/// when it changed, so a client reading it each tick reads the same file.
+pub fn write_far_machine(project: &str, machine: &str, simulators: Option<Vec<Simulator>>) -> Result<()> {
+    let path = far_simulators_path(project)?;
+    let mut far = read_far_simulators(project).unwrap_or_default();
+    let before = far.clone();
+    match simulators {
+        Some(simulators) => {
+            let same = far.machines.get(machine).is_some_and(|m| m.simulators == simulators);
+            if !same {
+                far.machines.insert(machine.to_string(), FarMachineSims { heard_at: Utc::now(), simulators });
+            }
+        }
+        None => {
+            far.machines.remove(machine);
+        }
+    }
+    if far == before {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        ensure_dir(dir)?;
+    }
+    let body = serde_json::to_vec_pretty(&far).map_err(|e| Error::Other(format!("{}: {e}", path.display())))?;
+    atomic_write(&path, &body)
+}
+
 /// Change simulator `id`, and return it as it is afterwards. `None` when the
 /// store has none by that id.
 pub fn update_simulator(id: &str, f: impl FnOnce(&mut Simulator)) -> Result<Option<Simulator>> {
@@ -526,5 +623,33 @@ mod tests {
         let text = yaml_serde::to_string(&cfg).unwrap();
         assert!(text.contains("simulators:\n  limit: 2\n"), "{text}");
         assert_eq!(yaml_serde::from_str::<crate::UserConfig>(&text).unwrap(), cfg);
+    }
+
+    #[test]
+    fn other_machines_simulators_are_kept_per_project_and_machine() {
+        let _home = Home::new("far");
+        let mut on_mac2 = sim("s1", "A");
+        on_mac2.machine = "mac2".into();
+        write_far_machine("demo", "mac2", Some(vec![on_mac2.clone()])).unwrap();
+        let path = far_simulators_path("demo").unwrap();
+        let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+        // The same again writes nothing: a client reading it each tick reads one file.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_far_machine("demo", "mac2", Some(vec![on_mac2.clone()])).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), written);
+        let far = read_far_simulators("demo").unwrap();
+        assert_eq!(far.get("mac2", "s1"), Some(&on_mac2));
+        assert_eq!(far.all().map(|(m, s)| (m.to_string(), s.id.clone())).collect::<Vec<_>>(), [("mac2".to_string(), "s1".to_string())]);
+        // Another project's are its own; Simulators… sees them all.
+        write_far_machine("web/app", "devbox", Some(vec![sim("s4", "B")])).unwrap();
+        assert!(far_simulators_path("web/app").unwrap().ends_with("far/web_app.json"));
+        let mut all: Vec<_> = all_far_simulators().into_iter().map(|(m, s)| format!("{m}:{}", s.id)).collect();
+        all.sort();
+        assert_eq!(all, ["devbox:s4", "mac2:s1"]);
+        // A machine the project no longer has is forgotten.
+        write_far_machine("demo", "mac2", None).unwrap();
+        assert!(read_far_simulators("demo").unwrap().machines.is_empty());
+        // Nothing heard is none.
+        assert_eq!(read_far_simulators("other").unwrap(), FarSimulators::default());
     }
 }

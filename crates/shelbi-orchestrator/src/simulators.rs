@@ -578,7 +578,7 @@ pub struct SimTickState {
 }
 
 impl SimTickState {
-    fn due(&mut self, id: &str) -> bool {
+    pub(crate) fn due(&mut self, id: &str) -> bool {
         if self.tried.get(id).is_some_and(|at| at.elapsed() < RETRY) {
             return false;
         }
@@ -588,11 +588,11 @@ impl SimTickState {
 }
 
 /// Where an issue is: its status's category, and the workspace it is assigned to.
-type Place = (StatusCategory, Option<String>);
+pub(crate) type Place = (StatusCategory, Option<String>);
 
 /// What becomes of a simulator, going by its worker's issue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Fate {
+pub(crate) enum Fate {
     Keep,
     /// Its issue is in review.
     KeepForReview,
@@ -602,7 +602,7 @@ enum Fate {
 /// What becomes of `sim`, its issue being at `issue` (`None`: there is no such
 /// issue). A simulator no worker started, or whose worker had no issue, isn't an
 /// issue's to end.
-fn fate(sim: &Simulator, issue: Option<&Place>) -> Fate {
+pub(crate) fn fate(sim: &Simulator, issue: Option<&Place>) -> Fate {
     let Some(by) = sim.started_by.as_ref().filter(|by| by.task.is_some()) else {
         return Fate::Keep;
     };
@@ -668,6 +668,29 @@ fn tick_one(
             }
         }
     }
+    care_for(sim, state)
+}
+
+/// See to the hosts of `project`'s simulators on this machine: one that died
+/// is launched again, or cleaned up after when its simulator was stopping.
+/// What the hub's tick does here, and a machine's relay does for its own when
+/// the hub's tick asks (`crate::sim_far`).
+pub fn care(project: &str, state: &mut SimTickState) {
+    let sims: Vec<Simulator> = match store::read_simulators() {
+        Ok(s) => s.simulators.into_iter().filter(|s| s.project == project).collect(),
+        Err(e) => {
+            tracing::debug!(error = %e, "simulator store not read");
+            return;
+        }
+    };
+    for sim in &sims {
+        if let Err(e) = care_for(sim, state) {
+            tracing::warn!(project, simulator = %sim.id, error = %e, "simulator host not looked after");
+        }
+    }
+}
+
+fn care_for(sim: &Simulator, state: &mut SimTickState) -> Result<()> {
     if !sim.holds_device() && !sim.stopping {
         return Ok(());
     }
@@ -701,7 +724,7 @@ fn relaunch(sim: &Simulator, lasted: Duration) -> Result<()> {
 
 /// Where each open issue of `project` is, when some simulator needs to know and
 /// the board can be read.
-fn issue_places(project: &Project, sims: &[Simulator]) -> Option<HashMap<String, Place>> {
+pub(crate) fn issue_places(project: &Project, sims: &[Simulator]) -> Option<HashMap<String, Place>> {
     if !sims.iter().any(|s| !s.stopping && s.started_by.as_ref().is_some_and(|by| by.task.is_some())) {
         return None;
     }
@@ -717,7 +740,7 @@ fn issue_places(project: &Project, sims: &[Simulator]) -> Option<HashMap<String,
 
 /// Where the issue `task` is, read from the tracker itself. `None` when it has no
 /// such issue.
-fn issue_place(project: &Project, task: &str) -> Result<Option<Place>> {
+pub(crate) fn issue_place(project: &Project, task: &str) -> Result<Option<Place>> {
     let issue = shelbi_state::issue_store_for(&project.name)?.get(task)?;
     let category = categories(&project.name);
     Ok(issue.map(|i| (category(&i.task.column), i.task.assigned_to)))

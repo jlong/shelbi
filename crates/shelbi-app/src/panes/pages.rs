@@ -135,7 +135,7 @@ impl Page {
         let mut sims = self.owned(model, &model.running_sims);
         if let Some(main) = main {
             sims.extend(in_pane(&model.running_sims, main));
-            sims.sort_by_key(|sim| model.running_sims.iter().position(|s| s.id == sim.id));
+            sims.sort_by_key(|sim| model.running_sims.iter().position(|s| s.key() == sim.key()));
         }
         sims
     }
@@ -438,6 +438,7 @@ mod tests {
             let job = job(id, by, place);
             crate::view::RunningSim {
                 id: job.id,
+                machine: None,
                 device: "iPhone 17".into(),
                 os: String::new(),
                 state: SimState::Running,

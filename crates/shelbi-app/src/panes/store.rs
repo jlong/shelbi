@@ -129,6 +129,8 @@ pub enum SavedPane {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedSimulator {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
     pub device: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub os: String,
@@ -139,9 +141,14 @@ impl From<&PaneContent> for SavedPane {
         match content {
             PaneContent::Main => SavedPane::Main,
             PaneContent::Choosing { dir } => SavedPane::Choosing { dir: dir.clone(), simulator: None },
-            PaneContent::Simulator(SimPane { id, device, os, dir }) => SavedPane::Choosing {
+            PaneContent::Simulator(SimPane { id, machine, device, os, dir }) => SavedPane::Choosing {
                 dir: dir.clone(),
-                simulator: Some(SavedSimulator { id: id.clone(), device: device.clone(), os: os.clone() }),
+                simulator: Some(SavedSimulator {
+                    id: id.clone(),
+                    machine: machine.clone(),
+                    device: device.clone(),
+                    os: os.clone(),
+                }),
             },
             PaneContent::Session(PaneLaunch { kind, dir }) => {
                 let dir = dir.clone();
@@ -172,8 +179,8 @@ impl From<SavedPane> for PaneContent {
         match saved {
             SavedPane::Main => PaneContent::Main,
             SavedPane::Choosing { dir, simulator: None } => PaneContent::Choosing { dir },
-            SavedPane::Choosing { dir, simulator: Some(SavedSimulator { id, device, os }) } => {
-                PaneContent::Simulator(SimPane { id, device, os, dir })
+            SavedPane::Choosing { dir, simulator: Some(SavedSimulator { id, machine, device, os }) } => {
+                PaneContent::Simulator(SimPane { id, machine, device, os, dir })
             }
             SavedPane::Shell { dir } => session(LaunchKind::Shell, dir),
             SavedPane::Editor { dir } => session(LaunchKind::Editor, dir),
@@ -599,7 +606,7 @@ mod tests {
         let shell = layout.split(SplitDir::Right, "/src/api".into(), area, &Metrics::cells()).unwrap();
         layout.load(&shell, PaneLaunch { kind: LaunchKind::Shell, dir: "/src/api".into() }).unwrap();
         let sim_id = layout.split(SplitDir::Down, "/src/web".into(), area, &Metrics::cells()).unwrap();
-        let sim = SimPane { id: "s3".into(), device: "iPhone 17".into(), os: "iOS 26.3".into(), dir: "/src/web".into() };
+        let sim = SimPane { id: "s3".into(), machine: None, device: "iPhone 17".into(), os: "iOS 26.3".into(), dir: "/src/web".into() };
         layout.show_simulator(&sim_id, sim.clone()).unwrap();
         assert!(layout.pane(&sim_id).unwrap().is_simulator());
 
@@ -620,7 +627,7 @@ mod tests {
         assert_eq!(older.panes.len(), 3);
 
         // Only a pane choosing or showing a simulator takes one.
-        let other = SimPane { id: "s4".into(), device: "iPad".into(), os: String::new(), dir: "/".into() };
+        let other = SimPane { id: "s4".into(), machine: Some("mac2".into()), device: "iPad".into(), os: String::new(), dir: "/".into() };
         assert_eq!(layout.show_simulator(&shell, other.clone()), Err(LoadRefused::NotChoosing));
         layout.show_simulator(&sim_id, other.clone()).unwrap();
         assert_eq!(layout.pane(&sim_id), Some(&PaneContent::Simulator(other)));

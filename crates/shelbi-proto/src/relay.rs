@@ -56,6 +56,15 @@
 //! relay refuses, so it is never asked to attach to one. [`RelayService::Drop`]
 //! did too: an older relay answers it with [`UNKNOWN_SERVICE`], which says as
 //! much as a version would.
+//!
+//! ## Simulators (v4)
+//!
+//! Version 4 adds no frame. It adds the [`RelayService::Simulator`] service:
+//! the simulators Shelbi runs on the far machine (`shelbi-sim` hosts), to
+//! list, start and stop, and to watch and touch one. A client checks the hello
+//! and never sends it to an older relay ([`RELAY_SIMULATORS_VERSION`]), so it
+//! can name the far Shelbi as too old rather than show an error it doesn't
+//! explain.
 
 use serde::{Deserialize, Serialize};
 
@@ -71,7 +80,8 @@ const LEN_PREFIX: usize = 4;
 ///
 /// v2 adds [`RelayFrame::OpenService`] and the [`RelayService`]s behind it.
 /// v3 adds the [`RelayService::Pane`] service and [`SessionTarget::Pane`].
-pub const RELAY_PROTOCOL_VERSION: u16 = 3;
+/// v4 adds the [`RelayService::Simulator`] service.
+pub const RELAY_PROTOCOL_VERSION: u16 = 4;
 
 /// The first relay protocol version that understands
 /// [`RelayFrame::OpenService`]. A relay announcing less ends the channel on
@@ -82,6 +92,11 @@ pub const RELAY_SERVICES_VERSION: u16 = 2;
 /// and the [`SessionTarget::Pane`] target. A client never asks an older relay
 /// for either: it refuses the split with the far Shelbi named as too old.
 pub const RELAY_PANES_VERSION: u16 = 3;
+
+/// The first relay protocol version with the [`RelayService::Simulator`]
+/// service. A client never asks an older relay for it: it says the far Shelbi
+/// is too old to show its simulators.
+pub const RELAY_SIMULATORS_VERSION: u16 = 4;
 
 /// The [`RelayFrame::OpenError`] a relay answers a service it doesn't know with.
 /// Every v2 and later relay says it in these words, so a client can tell a far
@@ -191,6 +206,13 @@ pub struct RelaySession {
 ///   [`Open`](RelayFrame::Open)ed one, so the client speaks the session
 ///   protocol end to end. A failed open answers [`RelayFrame::OpenError`]
 ///   whose `error` is a [`SessionOpenError`] ([`SessionOpenError::to_wire`]).
+/// - [`Simulator`](RelayService::Simulator) (protocol v4): the simulators
+///   of `project` on the far machine, or with `machine` on another of the far
+///   project's machines (a second hop through the far side's own relay).
+///   Without `attach` it is request/response like `query`
+///   (`shelbi_app::sim_remote`'s messages); with it, the stream carries the
+///   simulator protocol (`crate::sim`) to and from that simulator's host,
+///   the relay pacing its pictures to what the link takes.
 /// - [`Pane`](RelayService::Pane) (protocol v3): split panes of `project`
 ///   on the far machine. Request/response like `query` (each message framed
 ///   `[len: u32 BE][json]`), answered by a handler the far CLI injects:
@@ -242,6 +264,20 @@ pub enum RelayService {
         /// tab's).
         project: String,
     },
+    /// The simulators of `project` (protocol v4).
+    Simulator {
+        /// The project they run for.
+        project: String,
+        /// Another of the far project's machines, by its name there: the far
+        /// side passes the stream on to that machine's relay. `None`: the far
+        /// machine itself.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+        /// A simulator's id there (`s3`): the stream is that simulator's
+        /// host's. `None`: requests about them all.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attach: Option<String>,
+    },
     /// A service this build does not know (a newer client's).
     #[serde(other)]
     Unknown,
@@ -257,6 +293,7 @@ impl RelayService {
             RelayService::Drop { .. } => "drop",
             RelayService::Session { .. } => "session",
             RelayService::Pane { .. } => "pane",
+            RelayService::Simulator { .. } => "simulator",
             RelayService::Unknown => "unknown",
         }
     }
@@ -316,10 +353,12 @@ pub enum SessionTarget {
 
 impl RelayService {
     /// The relay protocol version a relay must speak to be asked for this
-    /// service: [`RELAY_PANES_VERSION`] for anything about panes,
+    /// service: [`RELAY_SIMULATORS_VERSION`] for simulators,
+    /// [`RELAY_PANES_VERSION`] for anything about panes,
     /// [`RELAY_SERVICES_VERSION`] for the rest.
     pub fn min_version(&self) -> u16 {
         match self {
+            RelayService::Simulator { .. } => RELAY_SIMULATORS_VERSION,
             RelayService::Pane { .. }
             | RelayService::Session {
                 target: SessionTarget::Pane { .. } | SessionTarget::MachinePane { .. },
@@ -814,6 +853,16 @@ mod tests {
         );
         assert_eq!(RelayService::Query.min_version(), RELAY_SERVICES_VERSION);
         const { assert!(RELAY_PROTOCOL_VERSION >= RELAY_PANES_VERSION) };
+        const { assert!(RELAY_PROTOCOL_VERSION >= RELAY_SIMULATORS_VERSION) };
+        let sim = RelayService::Simulator { project: "p".into(), machine: None, attach: Some("s3".into()) };
+        assert_eq!(sim.min_version(), RELAY_SIMULATORS_VERSION);
+        assert_eq!(
+            serde_json::to_string(&sim).unwrap(),
+            r#"{"name":"simulator","project":"p","attach":"s3"}"#
+        );
+        // A v3 relay would read it as a service it doesn't know.
+        let older: RelayService = serde_json::from_str(r#"{"name":"simulator","project":"p"}"#).unwrap();
+        assert_eq!(older, RelayService::Simulator { project: "p".into(), machine: None, attach: None });
         // A v2 relay reads both as unknown and refuses rather than
         // attaching to something else.
         let v2_target: SessionTarget = serde_json::from_str(r#"{"kind":"pane","id":"k3v7q2xa"}"#).unwrap();
