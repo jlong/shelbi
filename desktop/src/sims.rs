@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use gpui::App;
 use shelbi_app::panes::sim_menu::SimMenuFacts;
+use shelbi_app::remote_window::bare_host;
 use shelbi_app::sim_remote::{self, SimOn, SimRef, SimReply, SimRequest};
 use shelbi_client::Transport;
 use shelbi_state::awareness::JobPlace;
@@ -89,8 +90,9 @@ pub trait Simulators: Send + Sync {
     fn stop(&self, sim: &SimRef) -> Result<(), String>;
     /// Show it in Apple's Simulator app too.
     fn open_in_simulator(&self, sim: &SimRef) -> Result<(), String>;
-    /// The host a remote tab's simulators are on, when these are one's: its
-    /// panes reconnect as another machine's do.
+    /// The host a remote tab's simulators are on, for the user, when these are
+    /// one's: its panes reconnect as another machine's do, and its menus name
+    /// it.
     fn far_host(&self) -> Option<String> {
         None
     }
@@ -103,24 +105,35 @@ pub struct TestSims(pub Arc<dyn Simulators>);
 #[cfg(any(test, feature = "visual-check"))]
 impl gpui::Global for TestSims {}
 
-/// The simulators of a pane set on `machine`: a remote tab's are its host's.
-pub fn sims_on(cx: &App, machine: Option<&crate::panes::set::PaneMachine>) -> Arc<dyn Simulators> {
+/// The simulators of a pane set on `machine`: a remote tab's are its host's,
+/// over the window's own link, unless a test set some.
+pub fn sims_on(cx: &App, machine: &crate::panes::set::PaneMachine) -> Arc<dyn Simulators> {
     match machine {
-        Some(crate::panes::set::PaneMachine::Remote(far)) if !testing(cx) => {
+        crate::panes::set::PaneMachine::Remote(far) if !set_by_test(cx) => {
             Arc::new(FarHubSims { host: far.host.clone(), sessions: far.sessions.clone() })
         }
         _ => sims(cx),
     }
 }
 
-/// Whether a test set the simulators, or none.
-fn testing(cx: &App) -> bool {
-    #[cfg(any(test, feature = "visual-check"))]
-    if cx.try_global::<TestSims>().is_some() {
-        return true;
+/// The simulators of a remote tab whose link isn't up yet: none can be had,
+/// and this machine's aren't its.
+pub fn sims_awaiting(cx: &App, host: &str) -> Arc<dyn Simulators> {
+    if set_by_test(cx) {
+        return sims(cx);
     }
-    let _ = cx;
-    cfg!(any(test, feature = "visual-check"))
+    Arc::new(NoSims { why: format!("This window isn't connected to {} yet.", bare_host(host)), host: Some(bare_host(host).into()) })
+}
+
+/// Whether a test set the simulators.
+fn set_by_test(cx: &App) -> bool {
+    #[cfg(any(test, feature = "visual-check"))]
+    return cx.try_global::<TestSims>().is_some();
+    #[cfg(not(any(test, feature = "visual-check")))]
+    {
+        let _ = cx;
+        false
+    }
 }
 
 /// The window's simulators: a test's, else this machine's. A test that set
@@ -132,17 +145,21 @@ pub fn sims(cx: &App) -> Arc<dyn Simulators> {
     }
     if cfg!(any(test, feature = "visual-check")) {
         let _ = cx;
-        return Arc::new(NoSims);
+        return Arc::new(NoSims { why: "Simulators aren't available here.".into(), host: None });
     }
     Arc::new(LiveSims)
 }
 
-/// No simulators, and nothing asked.
-pub struct NoSims;
+/// No simulators, and nothing asked: `why`.
+pub struct NoSims {
+    why: String,
+    /// The remote tab's host, when it is one's.
+    host: Option<String>,
+}
 
 impl Simulators for NoSims {
     fn menu_facts(&self, _: &SimOn) -> SimMenuFacts {
-        SimMenuFacts::unavailable("Simulators aren't available here.")
+        SimMenuFacts::unavailable(self.why.clone())
     }
 
     fn needs_setup(&self, _: &SimOn) -> bool {
@@ -150,11 +167,14 @@ impl Simulators for NoSims {
     }
 
     fn list(&self, _: &str) -> Result<Listed, String> {
-        Ok(Default::default())
+        match &self.host {
+            Some(_) => Err(self.why.clone()),
+            None => Ok(Default::default()),
+        }
     }
 
     fn start(&self, _: &SimOn, _: &str, _: JobPlace) -> Result<Simulator, StartRefused> {
-        Err(StartRefused::Other("Simulators aren't available here.".into()))
+        Err(StartRefused::Other(self.why.clone()))
     }
 
     fn pill_on(&self, _: &SimRef, _: JobPlace, _: Vec<String>) -> Result<(), String> {
@@ -162,19 +182,33 @@ impl Simulators for NoSims {
     }
 
     fn screenshot(&self, _: &SimRef) -> Result<(Vec<u8>, u16), String> {
-        Err("Simulators aren't available here.".into())
+        Err(self.why.clone())
     }
 
     fn find(&self, sim: &SimRef) -> Found {
-        Found::Gone(format!("{} isn't running.", sim.name()))
+        match &self.host {
+            Some(_) => Found::There,
+            None => Found::Gone(format!("{} isn't running.", sim.name())),
+        }
+    }
+
+    fn attach(&self, _: &SimRef) -> Result<Box<dyn Transport>, AttachFailed> {
+        Err(AttachFailed::Unreachable(self.why.clone()))
     }
 
     fn stop(&self, _: &SimRef) -> Result<(), String> {
-        Ok(())
+        match &self.host {
+            Some(_) => Err(self.why.clone()),
+            None => Ok(()),
+        }
     }
 
     fn open_in_simulator(&self, _: &SimRef) -> Result<(), String> {
-        Err("Simulators aren't available here.".into())
+        Err(self.why.clone())
+    }
+
+    fn far_host(&self) -> Option<String> {
+        self.host.clone()
     }
 }
 
@@ -185,8 +219,15 @@ pub struct LiveSims;
 fn done(answer: Result<SimReply, String>) -> Result<(), String> {
     match answer? {
         SimReply::Done => Ok(()),
-        SimReply::Failed { message } => Err(message),
-        _ => Err(sim_remote::UNKNOWN_REQUEST.into()),
+        other => Err(not_said(other)),
+    }
+}
+
+/// Why an answer isn't the one asked for.
+fn not_said(answer: SimReply) -> String {
+    match answer {
+        SimReply::Failed { message } => message,
+        _ => sim_remote::UNKNOWN_ANSWER.into(),
     }
 }
 
@@ -195,32 +236,30 @@ fn started(machine: &str, answer: Result<SimReply, String>) -> Result<Simulator,
     match answer.map_err(StartRefused::Other)? {
         SimReply::Started { simulator } => Ok(*simulator),
         SimReply::NeedsSetup => Err(StartRefused::Other(sim_remote::needs_setup_there(machine))),
-        SimReply::Failed { message } => Err(StartRefused::Other(message)),
-        _ => Err(StartRefused::Other(sim_remote::UNKNOWN_REQUEST.into())),
+        other => Err(StartRefused::Other(not_said(other))),
     }
 }
 
 /// What a machine's answer to Menu comes to, for the Simulator › rows of a
 /// pane of `project`: its relay there opens only the project's own, so only
-/// those are offered. The answer has every project's, whose devices are taken.
-fn menu_of(project: &str, machine: Option<&str>, answer: Result<SimReply, String>) -> SimMenuFacts {
-    let facts = match answer {
+/// those are offered. It sends no others; a Shelbi there from before that
+/// sends every project's, whose devices are taken.
+fn menu_of(project: &str, answer: Result<SimReply, String>) -> SimMenuFacts {
+    match answer {
         Ok(SimReply::Menu { simulators, inventory, why }) => {
             let inventory = inventory.ok_or_else(|| why.unwrap_or_else(|| "The simulator tools couldn't be asked.".into()));
             SimMenuFacts::new_in(Some(project), &simulators, inventory.as_ref().map_err(String::clone))
         }
-        Ok(SimReply::Failed { message }) => SimMenuFacts::unavailable(message),
-        Ok(_) => SimMenuFacts::unavailable(sim_remote::UNKNOWN_REQUEST),
+        Ok(other) => SimMenuFacts::unavailable(not_said(other)),
         Err(why) => SimMenuFacts::unavailable(why),
-    };
-    facts.on(machine.map(str::to_string))
+    }
 }
 
 /// What a machine's listing says of `id` there: where a pane finds it.
 fn found_in(sim: &SimRef, answer: Result<SimReply, String>) -> Found {
     let name = sim.name();
     match answer {
-        Ok(SimReply::Listed { simulators }) => match simulators.into_iter().find(|s| s.id == sim.id) {
+        Ok(SimReply::Listed { simulators, .. }) => match simulators.into_iter().find(|s| s.id == sim.id) {
             None => Found::Gone(format!("{name} has ended.")),
             Some(s) if s.stopping => Found::Gone(format!("{name} was stopped.")),
             Some(Simulator { state: SimState::Failed { reason }, .. }) => Found::Gone(format!("{name} failed: {reason}")),
@@ -277,7 +316,8 @@ impl Simulators for LiveSims {
     fn menu_facts(&self, on: &SimOn) -> SimMenuFacts {
         use shelbi_orchestrator::simulators as sims;
         if let Some(machine) = &on.machine {
-            return menu_of(&on.project, Some(machine), shelbi_orchestrator::sim_far::ask(&on.project, machine, &SimRequest::Menu));
+            let answer = shelbi_orchestrator::sim_far::ask(&on.project, machine, &SimRequest::Menu);
+            return menu_of(&on.project, answer).on(Some(machine.clone()));
         }
         let listed = match sims::list() {
             Ok(list) => list,
@@ -415,7 +455,8 @@ impl Simulators for LiveSims {
 
 /// A remote window's: its host's simulators, and its host's other machines'
 /// through the host, over the window's link (the relay's `simulator`
-/// service). The host keeps them; this only asks.
+/// service). The host keeps them, and says which are the project's; this only
+/// asks.
 pub struct FarHubSims {
     pub host: String,
     pub sessions: Arc<shelbi_app::session::remote::RemoteSessionConnector>,
@@ -433,7 +474,7 @@ impl FarHubSims {
             ConnectFailure::Unreachable(why) => AttachFailed::Unreachable(why),
             ConnectFailure::Message(why) if why == sim_remote::HOST_NOT_UP => AttachFailed::Starting,
             ConnectFailure::Message(why) => AttachFailed::Refused(why),
-            _ => AttachFailed::Refused(format!("{}'s Shelbi didn't show its simulators.", self.host)),
+            _ => AttachFailed::Refused(format!("{}'s Shelbi didn't show its simulators.", self.name())),
         })
     }
 
@@ -442,31 +483,37 @@ impl FarHubSims {
             AttachFailed::Unreachable(why) | AttachFailed::Refused(why) => why,
             AttachFailed::Starting => sim_remote::HOST_NOT_UP.to_string(),
         })?;
-        let machine = on.machine.as_deref().unwrap_or(&self.host);
-        sim_remote::ask(stream, request).map_err(|e| sim_remote::failure(machine, &e))
+        sim_remote::ask(stream, request).map_err(|e| sim_remote::failure(self.machine(on), &e))
+    }
+
+    /// The host, for the user: without the `user@` they typed.
+    fn name(&self) -> &str {
+        bare_host(&self.host)
     }
 
     /// The machine `on` names, for the user: the host when none.
     fn machine<'a>(&'a self, on: &'a SimOn) -> &'a str {
-        on.machine.as_deref().unwrap_or(&self.host)
+        on.machine.as_deref().unwrap_or(self.name())
     }
 }
 
 impl Simulators for FarHubSims {
     fn menu_facts(&self, on: &SimOn) -> SimMenuFacts {
-        menu_of(&on.project, Some(self.machine(on)), self.ask(on, &SimRequest::Menu))
+        menu_of(&on.project, self.ask(on, &SimRequest::Menu)).on(on.machine.clone()).on_host(self.name())
     }
 
     fn needs_setup(&self, _: &SimOn) -> bool {
         false
     }
 
-    /// The project's, on the host: a remote window's are its project's.
+    /// The project's, on the host and on the machines the host reaches: a
+    /// remote window's are its project's.
     fn list(&self, project: &str) -> Result<Listed, String> {
         match self.ask(&SimOn::new(project, None), &SimRequest::List { care: false })? {
-            SimReply::Listed { simulators } => Ok((simulators, Vec::new())),
-            SimReply::Failed { message } => Err(message),
-            _ => Err(sim_remote::UNKNOWN_REQUEST.into()),
+            SimReply::Listed { simulators, elsewhere } => {
+                Ok((simulators, elsewhere.into_iter().map(|s| (s.machine.clone(), s)).collect()))
+            }
+            other => Err(not_said(other)),
         }
     }
 
@@ -500,7 +547,7 @@ impl Simulators for FarHubSims {
     }
 
     fn far_host(&self) -> Option<String> {
-        Some(self.host.clone())
+        Some(self.name().to_string())
     }
 
     fn open_in_simulator(&self, sim: &SimRef) -> Result<(), String> {
@@ -542,7 +589,7 @@ mod tests {
         let device = ListedDevice { platform: SimPlatform::Ios, device: held.device.clone(), in_use: true, copy_only: false };
         let inventory = SimInventory { devices: vec![device], ..Default::default() };
         let answer = SimReply::Menu { simulators: vec![held, sim("s4", "demo", "B")], inventory: Some(inventory), why: None };
-        let facts = menu_of("demo", Some("mac2"), Ok(answer));
+        let facts = menu_of("demo", Ok(answer)).on(Some("mac2".into()));
         let ids: Vec<&str> = facts.simulators.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["s4"]);
         assert!(facts.devices.is_empty(), "{:?}", facts.devices);

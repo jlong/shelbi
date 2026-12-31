@@ -14,8 +14,10 @@
 
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
 use shelbi_client::{ClientError, QueryStream, RelayStream};
+use shelbi_proto::SessionOpenError;
 use shelbi_state::awareness::JobPlace;
 use shelbi_state::simulators::{SimInventory, Simulator};
 
@@ -57,10 +59,17 @@ pub enum SimRequest {
 #[serde(tag = "reply", rename_all = "snake_case")]
 pub enum SimReply {
     Listed {
+        #[serde(deserialize_with = "readable")]
         simulators: Vec<Simulator>,
+        /// The project's on its other machines, as this one's hub last heard
+        /// of them, each with that machine's name in its `machine`: a remote
+        /// window lists them too. Left out of an answer to the hub's tick.
+        #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "readable")]
+        elsewhere: Vec<Simulator>,
     },
-    /// The store's simulators, and what the tools have (`why` instead, when
-    /// they couldn't be asked).
+    /// The project's simulators there, and what the tools have (`why` instead,
+    /// when they couldn't be asked). The devices another project's simulators
+    /// hold are left out.
     Menu {
         simulators: Vec<Simulator>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -147,6 +156,36 @@ pub const HOST_NOT_UP: &str = "Its host isn't up yet.";
 /// What a far Shelbi that doesn't know a request answers.
 pub const UNKNOWN_REQUEST: &str = "That machine's Shelbi doesn't know this simulator request; update Shelbi there.";
 
+/// What a window says to an answer it doesn't know.
+pub const UNKNOWN_ANSWER: &str = "That machine's Shelbi is newer than this one; update Shelbi here.";
+
+/// A list from another Shelbi, less the entries this build can't read: a newer
+/// one may have a platform or a state this one doesn't know, and one such
+/// simulator must not take the rest, or the sidebar they came in, with it.
+pub(crate) fn readable<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Vec<T>, D::Error> {
+    let entries = Vec::<serde_json::Value>::deserialize(from)?;
+    Ok(entries.into_iter().filter_map(|entry| serde_json::from_value(entry).ok()).collect())
+}
+
+/// What a relay answers when the project's machine a stream was for, another
+/// one still, can't be reached from it now: the window tries again
+/// ([`unreachable_said`]) rather than take the simulator for gone.
+pub fn unreachable(why: impl Into<String>) -> String {
+    SessionOpenError::Unreachable { message: why.into() }.to_wire()
+}
+
+/// Why the machine behind the relay can't be reached, when that is what
+/// `error` says ([`unreachable`]).
+pub fn unreachable_said(error: &ClientError) -> Option<String> {
+    match error {
+        ClientError::Relay(said) => match SessionOpenError::from_wire(said) {
+            SessionOpenError::Unreachable { message } => Some(message),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Ask `request` on `stream`, an open `simulator` stream without `attach`.
 /// Blocking, for as long as the machine takes: a person waits on it.
 pub fn ask(stream: RelayStream, request: &SimRequest) -> Result<SimReply, ClientError> {
@@ -163,21 +202,27 @@ pub fn ask_within(stream: RelayStream, request: &SimRequest, limit: Option<Durat
         Some(limit) => stream.call_within(&payload, limit)?,
         None => stream.call(&payload)?,
     };
-    serde_json::from_slice(&answer).map_err(|e| ClientError::Relay(format!("an answer this Shelbi can't read: {e}")))
+    serde_json::from_slice(&answer).map_err(|error| {
+        tracing::info!(%error, "a machine's answer about its simulators can't be read");
+        ClientError::Relay(UNKNOWN_ANSWER.to_string())
+    })
 }
 
 /// What `machine` says when `error` kept a request from it, for the user.
 pub fn failure(machine: &str, error: &ClientError) -> String {
     match error {
-        ClientError::RelaySimulatorsUnsupported { .. } | ClientError::RelayServicesUnsupported { .. } => {
-            format!("{machine}'s Shelbi is too old to show its simulators here. Update Shelbi there.")
-        }
-        ClientError::Relay(why) if why == shelbi_proto::UNKNOWN_SERVICE => {
-            format!("{machine}'s Shelbi is too old to show its simulators here. Update Shelbi there.")
-        }
-        ClientError::Relay(why) => why.clone(),
+        ClientError::RelaySimulatorsUnsupported { .. } | ClientError::RelayServicesUnsupported { .. } => too_old(machine),
+        ClientError::Relay(why) if why == shelbi_proto::UNKNOWN_SERVICE => too_old(machine),
+        ClientError::Relay(why) => unreachable_said(error).unwrap_or_else(|| why.clone()),
         other => format!("Couldn't reach {machine}: {other}."),
     }
+}
+
+/// `machine`'s Shelbi is from before simulators: the version it needs is this
+/// one's, which is also what a remote project's window needs of it.
+fn too_old(machine: &str) -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    format!("{machine}'s Shelbi is too old to show its simulators here. Update Shelbi there to {version} or later.")
 }
 
 /// What a start that needs setup there says: the limit is that machine's own,
@@ -216,8 +261,43 @@ mod tests {
     fn an_older_machine_is_named_as_too_old() {
         let old = failure("mac2", &ClientError::RelaySimulatorsUnsupported { version: 3 });
         assert!(old.contains("mac2's Shelbi is too old"), "{old}");
+        assert!(old.contains(concat!("to ", env!("CARGO_PKG_VERSION"), " or later")), "it says which it needs: {old}");
         let unknown = failure("mac2", &ClientError::Relay(shelbi_proto::UNKNOWN_SERVICE.into()));
         assert_eq!(unknown, old);
         assert!(needs_setup_there("mac2").contains("shelbi sim setup"));
+    }
+
+    #[test]
+    fn a_machine_out_of_reach_of_the_host_is_told_from_one_that_answered() {
+        let away = ClientError::Relay(unreachable("Couldn't reach mac2: no route to host."));
+        assert_eq!(unreachable_said(&away).as_deref(), Some("Couldn't reach mac2: no route to host."));
+        assert_eq!(failure("devbox", &away), "Couldn't reach mac2: no route to host.", "said in words");
+        assert_eq!(unreachable_said(&ClientError::Relay(HOST_NOT_UP.into())), None);
+        assert_eq!(unreachable_said(&ClientError::RelayUnreachable), None);
+    }
+
+    #[test]
+    fn a_newer_machines_simulator_this_build_cant_read_leaves_the_rest() {
+        let sim = |id: &str, platform: &str| {
+            serde_json::json!({
+                "id": id, "project": "demo", "machine": "mac2", "platform": platform,
+                "device": { "udid": "U", "name": "iPhone 17", "model": "", "runtime": "", "os": "iOS 26.3" },
+                "state": "running",
+                "started_at": "2026-12-30T10:00:00Z", "launched_at": "2026-12-30T10:00:00Z",
+            })
+        };
+        let answer = serde_json::json!({
+            "reply": "listed",
+            "simulators": [sim("s1", "ios"), sim("s2", "watch"), sim("s3", "android")],
+            "elsewhere": [sim("s9", "watch")],
+        });
+        let SimReply::Listed { simulators, elsewhere } = serde_json::from_value(answer).unwrap() else {
+            panic!("a list");
+        };
+        assert_eq!(simulators.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["s1", "s3"]);
+        assert!(elsewhere.is_empty());
+        // An older one says nothing of its other machines.
+        let older: SimReply = serde_json::from_str(r#"{"reply":"listed","simulators":[]}"#).unwrap();
+        assert_eq!(older, SimReply::Listed { simulators: vec![], elsewhere: vec![] });
     }
 }

@@ -106,6 +106,25 @@ screen live, in proportion, however the pane is sized.
   open one in a pane or stop it. The terminal app lists them too, and can stop
   them, but doesn't show them.
 
+### In a remote project's window
+
+A window on a project on another machine (see
+[remote sessions](/docs/concepts/remote-sessions)) shows that project's
+simulators, on its host and on the host's other machines. The pills, the panes,
+**Simulator ›** and **Simulators…** work as they do here, with these
+differences:
+
+- A device you start runs on the host. The host's own setup and limit apply, so
+  run `shelbi sim setup` there first.
+- The window sees only its own project's simulators. When another project's take
+  up the limit, a start says how many, but not whose.
+- Take Screenshot saves to the Desktop of the machine you are looking at.
+- Open in Simulator works only on the machine with the simulator.
+- When the connection drops, the pane says it is reconnecting and comes back
+  with the window. The simulator keeps running.
+- If the host's Shelbi is too old to show simulators there are no pills, and
+  **Simulators…** says which version it needs.
+
 ```text
 Set Up Simulators
 

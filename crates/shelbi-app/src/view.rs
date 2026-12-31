@@ -124,8 +124,9 @@ pub struct SidebarModel {
     /// ([`crate::panes::pages::Page::sims`], [`crate::panes::pages::pane_sims`]).
     /// One being stopped is left out. Read with the rest of the sidebar
     /// ([`crate::jobs::running_sims`]); empty from a far machine too old to
-    /// send them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// send them, and without the ones a newer machine tells of in a way this
+    /// build can't read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::sim_remote::readable")]
     pub running_sims: Vec<RunningSim>,
     /// The project's pending review bumps (`bump-queued-review`): a queued
     /// issue waiting for a review workspace's agent to finish its turn before

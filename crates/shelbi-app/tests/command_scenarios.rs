@@ -1098,6 +1098,7 @@ fn simulators_reach_the_host_with_or_without_a_project_here_or_remote() {
     m.remote_host = Some("jlong@devbox".into());
     let command = reg.resolve("action:simulators", &m).unwrap();
     assert_eq!(m.unavailable(command.kind()), None);
+    assert_eq!(command.to_entry().subtitle.as_deref(), Some("This project's simulators on devbox: open or stop one"));
 }
 
 #[test]

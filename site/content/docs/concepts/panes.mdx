@@ -250,6 +250,10 @@ reconnecting and reattach when it returns; nothing is relaunched. If the other
 machine runs an older Shelbi that can't open panes, the split is refused and
 says so.
 
+A remote project's [simulators](/docs/cli/sim#in-a-remote-projects-window) work
+the same way: their pills are on the panes that started them, and one opens live
+beside its pane.
+
 A pane is always on its tab's machine, except the one a workspace's **Shell**
 opens: it runs where the workspace is. If that machine can't be reached, the
 pane says so and opens the shell when it answers; no shell opens anywhere else.

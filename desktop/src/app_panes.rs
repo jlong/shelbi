@@ -295,19 +295,24 @@ impl ShelbiWindow {
         let project = set.project.clone();
         let machine = set.machine.clone();
         let env = panes::env(cx);
-        let sims = crate::sims::sims_on(cx, Some(&machine));
+        let sims = crate::sims::sims_on(cx, &machine);
         let source = self.project_handle.source.clone();
-        // Simulator › is the machine's the page's workspace runs on: this
-        // Mac's, another of the project's machines', or a remote tab's host's.
-        let sim_workspace = page_workspace.filter(|_| matches!(machine, PaneMachine::Local));
+        // Simulator › is the machine's the page's workspace runs on: the
+        // hub's (this Mac, or a remote tab's host), or another of the
+        // project's machines'.
+        let sim_workspace = page_workspace;
         let work = cx.background_executor().spawn(async move {
             // Simulator › is read while the rest is: the tools, or another
             // machine, take a moment.
             let sim_facts = {
                 let (tx, rx) = std::sync::mpsc::channel();
-                let (env, project) = (env.clone(), project.clone());
+                let (env, project, machine, source) = (env.clone(), project.clone(), machine.clone(), source.clone());
                 std::thread::spawn(move || {
-                    let on = sim_workspace.and_then(|ws| env.workspace_place(&project, &ws).ok()).and_then(|p| p.machine);
+                    let place = |ws: String| match &machine {
+                        PaneMachine::Local => env.workspace_place(&project, &ws),
+                        PaneMachine::Remote(far) => far.workspace_place(&*source, &ws),
+                    };
+                    let on = sim_workspace.and_then(|ws| place(ws).ok()).and_then(|p| p.machine);
                     let _ = tx.send(sims.menu_facts(&shelbi_app::sim_remote::SimOn::new(project, on)));
                 });
                 rx

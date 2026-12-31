@@ -993,7 +993,13 @@ impl CommandRegistry {
             kind: CommandKind::ListSimulators,
             entry_kind: EntryKind::Action,
             decoration: None,
-            subtitle: Some("The simulators running on this machine: open or stop one".to_string()),
+            subtitle: Some(match &model.remote_host {
+                Some(host) => {
+                    let host = crate::remote_window::bare_host(host);
+                    format!("This project's simulators on {host}: open or stop one")
+                }
+                None => "The simulators running on this machine: open or stop one".to_string(),
+            }),
             shortcut: None,
             hidden_until_query: true,
         });

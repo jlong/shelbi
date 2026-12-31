@@ -978,9 +978,19 @@ pub(crate) fn screenshot_name(device: &str) -> String {
 /// Where screenshots go: the Desktop, as Apple's Simulator saves them, else
 /// home.
 pub(crate) fn screenshot_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = TEST_SHOTS.with(|dir| dir.borrow().clone()) {
+        return dir;
+    }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     let desktop = home.join("Desktop");
     if desktop.is_dir() { desktop } else { home }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Where this test's screenshots go: not to the Desktop of whoever runs it.
+    pub(crate) static TEST_SHOTS: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]

@@ -101,7 +101,7 @@ impl ShelbiWindow {
     /// Take Screenshot: a picture of `sim`'s screen, upright, saved to the
     /// Desktop off the UI thread. The toast says where, or why not.
     fn sim_pill_screenshot(&mut self, sim: RunningSim, cx: &mut Context<Self>) {
-        let sims = crate::sims::sims_on(cx, self.pane_machine().as_ref());
+        let sims = self.sims_shown(cx);
         let at = self.sim_ref(&sim);
         let work = cx.background_executor().spawn(async move {
             let (png, turn) = sims.screenshot(&at).map_err(|why| format!("Couldn't take a screenshot of {}: {why}", sim.device))?;

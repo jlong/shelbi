@@ -39,7 +39,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use shelbi_core::platform::ipc::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -121,6 +121,23 @@ pub struct FarHost {
     socket: Arc<Mutex<Option<UnixStream>>>,
     /// The far panes (`None`: an older far Shelbi, with no `pane` service).
     pub panes: Option<Arc<FarPanes>>,
+    sims: FarSims,
+    /// How many times its relay was asked about simulators, or for one.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub sims_asked: Arc<AtomicUsize>,
+}
+
+/// What the far relay's `simulator` service is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))] // The tests with simulators are Unix's.
+pub enum FarSims {
+    /// None: the host runs no simulators.
+    None,
+    /// The real one (`shelbi_orchestrator::sim_far`), over the shared home's
+    /// store. The simulators in it are the test's.
+    Real,
+    /// A relay from before the service, which nobody may ask for it.
+    Older,
 }
 
 /// The fake far side of the relay's `pane` service. See the module docs.
@@ -267,6 +284,8 @@ struct Other {
     up: AtomicBool,
     /// Each session started there: its name, its command, its socket.
     started: Mutex<Vec<(String, String, PathBuf)>>,
+    /// Its relay serves simulators, from the same home's store as the host's.
+    sims: bool,
 }
 
 struct OtherSsh(Arc<Other>);
@@ -299,8 +318,10 @@ impl shelbi_orchestrator::remote_session::RemoteSsh for OtherSsh {
         let (near, far) = UnixStream::pair().unwrap();
         let (near_read, far_read) = (near.try_clone().unwrap(), far.try_clone().unwrap());
         let root = shelbi_state::sessions_dir().expect("the fixture's home");
+        let simulator = self.0.sims.then(shelbi_orchestrator::sim_far::services);
         std::thread::spawn(move || {
-            let _ = shelbi_client::serve_relay_with(Box::new(far_read), Box::new(far), &root, RelayServices::default());
+            let services = RelayServices { simulator, ..RelayServices::default() };
+            let _ = shelbi_client::serve_relay_with(Box::new(far_read), Box::new(far), &root, services);
         });
         let channel = RelayChannel::new(Box::new(near_read), Box::new(near)).unwrap();
         Ok(shelbi_orchestrator::remote_session::RelayHandle::new(channel, Box::new(())))
@@ -467,16 +488,22 @@ impl FarHost {
 
     /// [`Self::new`] for `host` and its project `project`.
     pub fn on(tag: &str, host: &str, project: &str) -> FarHost {
-        FarHost::on_with(tag, host, project, true)
+        FarHost::on_with(tag, host, project, true, FarSims::None)
     }
 
     /// [`Self::new`] on a far Shelbi from before panes: its relay has no
     /// `pane` service.
     pub fn older(tag: &str) -> FarHost {
-        FarHost::on_with(tag, HOST, PROJECT, false)
+        FarHost::on_with(tag, HOST, PROJECT, false, FarSims::None)
     }
 
-    fn on_with(tag: &str, host: &str, project: &str, panes: bool) -> FarHost {
+    /// [`Self::new`] with simulators, as `sims` says.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn with_sims(tag: &str, sims: FarSims) -> FarHost {
+        FarHost::on_with(tag, HOST, PROJECT, true, sims)
+    }
+
+    fn on_with(tag: &str, host: &str, project: &str, panes: bool, sims: FarSims) -> FarHost {
         // The real hub's sockets stay out of it.
         for var in ["SHELBI_HUB_SOCK", "SHELBI_CONTROL_SOCK", "SHELBI_HUB_ADDR"] {
             std::env::remove_var(var);
@@ -496,7 +523,7 @@ impl FarHost {
         .unwrap();
         let remote = Arc::new(FakeRemote::new().with_host(host, USER, &[(project, "~/Workspaces/far")]));
         let panes = panes.then(Arc::default);
-        FarHost::serve(Rc::new(home), tag, host, project, remote, panes)
+        FarHost::serve(Rc::new(home), tag, host, project, remote, panes, sims)
     }
 
     /// A second far host, `host` with its project `project`: its own relay,
@@ -507,7 +534,7 @@ impl FarHost {
             self._home.add_project(project);
         }
         self.remote.add_host(host, USER, &[(project, "~/Workspaces/far")]);
-        FarHost::serve(self._home.clone(), tag, host, project, self.remote.clone(), Some(Arc::default()))
+        FarHost::serve(self._home.clone(), tag, host, project, self.remote.clone(), Some(Arc::default()), self.sims)
     }
 
     fn serve(
@@ -517,6 +544,7 @@ impl FarHost {
         project: &str,
         remote: Arc<FakeRemote>,
         panes: Option<Arc<FarPanes>>,
+        sims: FarSims,
     ) -> FarHost {
         // Short: sockets live here (macOS caps socket paths).
         let dir = std::env::temp_dir().join(format!("rwf-{tag}-{}", std::process::id()));
@@ -542,11 +570,13 @@ impl FarHost {
         let reachable = Arc::new(AtomicBool::new(true));
         let current: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::default();
         let socket: Arc<Mutex<Option<UnixStream>>> = Arc::default();
+        let sims_asked = Arc::new(AtomicUsize::new(0));
         let link = Arc::new(
             HostLink::new(host, {
                 let (dir, reachable, current) = (dir.clone(), reachable.clone(), current.clone());
                 let socket = socket.clone();
                 let pane = panes.as_ref().map(|p| p.handler());
+                let sims_asked = sims_asked.clone();
                 move |host: &str| -> Result<Arc<dyn RelayLink>, RemoteError> {
                     if !reachable.load(Ordering::SeqCst) {
                         return Err(RemoteError::Unreachable {
@@ -556,9 +586,10 @@ impl FarHost {
                     }
                     let alive = Arc::new(AtomicBool::new(true));
                     *current.lock().unwrap() = Some(alive.clone());
-                    let (inner, near) = relay(&dir, host, pane.clone());
+                    let simulator = (sims == FarSims::Real).then(|| counted(sims_asked.clone()));
+                    let (inner, near) = relay(&dir, host, pane.clone(), simulator);
                     *socket.lock().unwrap() = Some(near);
-                    Ok(Arc::new(Droppable { inner, alive }))
+                    Ok(Arc::new(Droppable { inner, alive, older: sims == FarSims::Older }))
                 }
             })
             .with_pause(Duration::ZERO),
@@ -579,6 +610,8 @@ impl FarHost {
             current,
             socket,
             panes,
+            sims,
+            sims_asked,
         }
     }
 
@@ -599,7 +632,12 @@ impl FarHost {
             host: None,
         };
         save_machine_record(name, Some(record)).unwrap();
-        let other = Arc::new(Other { host: name.into(), up: AtomicBool::new(true), started: Mutex::default() });
+        let other = Arc::new(Other {
+            host: name.into(),
+            up: AtomicBool::new(true),
+            started: Mutex::default(),
+            sims: self.sims == FarSims::Real,
+        });
         shelbi_orchestrator::remote_session::set_test_seam(Some(Arc::new(OtherSsh(other.clone()))));
         OtherMachine(other)
     }
@@ -664,8 +702,34 @@ impl Drop for FarHost {
     }
 }
 
+/// The machine's real `simulator` service, counting each thing asked of it.
+fn counted(asked: Arc<AtomicUsize>) -> shelbi_client::SimServices {
+    let real = shelbi_orchestrator::sim_far::services();
+    let (answer, host, route) = (real.answer, real.host, real.route.expect("it reaches its other machines"));
+    let (on_host, on_route) = (asked.clone(), asked.clone());
+    shelbi_client::SimServices {
+        answer: Arc::new(move |project, payload, reply| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            answer(project, payload, reply)
+        }),
+        host: Arc::new(move |project, id| {
+            on_host.fetch_add(1, Ordering::SeqCst);
+            host(project, id)
+        }),
+        route: Some(Arc::new(move |project, machine, attach| {
+            on_route.fetch_add(1, Ordering::SeqCst);
+            route(project, machine, attach)
+        })),
+    }
+}
+
 /// A relay serving the far side: the query handler, and the far sockets.
-fn relay(dir: &Path, host: &str, pane: Option<shelbi_client::PaneHandler>) -> (ChannelLink, UnixStream) {
+fn relay(
+    dir: &Path,
+    host: &str,
+    pane: Option<shelbi_client::PaneHandler>,
+    simulator: Option<shelbi_client::SimServices>,
+) -> (ChannelLink, UnixStream) {
     let (near, far) = UnixStream::pair().unwrap();
     let far_read = far.try_clone().unwrap();
     let services = RelayServices {
@@ -679,8 +743,7 @@ fn relay(dir: &Path, host: &str, pane: Option<shelbi_client::PaneHandler>) -> (C
         session: Some(shelbi_orchestrator::session_connect::relay_opener()),
         // The fake far panes (none: an older far Shelbi).
         pane,
-        // No simulators there.
-        simulator: None,
+        simulator,
     };
     let root = dir.join("sessions");
     std::thread::spawn(move || {
@@ -695,6 +758,8 @@ fn relay(dir: &Path, host: &str, pane: Option<shelbi_client::PaneHandler>) -> (C
 struct Droppable {
     inner: ChannelLink,
     alive: Arc<AtomicBool>,
+    /// Its relay is from before simulators ([`FarSims::Older`]).
+    older: bool,
 }
 
 impl RelayLink for Droppable {
@@ -716,6 +781,10 @@ impl RelayLink for Droppable {
     }
     fn open_service(&self, service: RelayService) -> Result<RelayStream, ClientError> {
         self.up()?;
+        if self.older && matches!(service, RelayService::Simulator { .. }) {
+            // As a channel on the relay's last protocol without it says.
+            return Err(ClientError::RelaySimulatorsUnsupported { version: 3 });
+        }
         self.inner.open_service(service)
     }
     fn list_sessions(&self) -> Result<Vec<RelaySession>, ClientError> {
