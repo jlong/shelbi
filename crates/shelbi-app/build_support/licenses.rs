@@ -529,10 +529,12 @@ fn crate_notices(tail: &[&Package], all: &[Package], subject: &str) -> String {
         }
         groups.entry(text).or_default().push(p);
     }
+    let apart = all.iter().filter(|p| !p.own).count() > tail.len();
+    let besides = if apart { ", besides the ones listed on their own" } else { "" };
     let mut s = String::new();
     let _ = writeln!(
         s,
-        "These {} open source Rust crates are compiled into {subject}, besides the ones listed on their own. \
+        "These {} open source Rust crates are compiled into {subject}{besides}. \
          Each is listed with its version and its license as an SPDX expression. Where a crate offers a \
          choice of licenses, Shelbi uses it under the one whose notice follows.\n",
         tail.len()

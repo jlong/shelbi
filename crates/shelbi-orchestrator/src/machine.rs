@@ -24,6 +24,9 @@
 //! the copy that was there, and a connection lost part way leaves that copy
 //! whole.
 //!
+//! A Mac's release also holds `shelbi-sim`, which runs simulators. It goes in
+//! beside `shelbi`, in the same way.
+//!
 //! When the hub runs a version that was never released, there is nothing to
 //! download: the hub's own binary is copied to a machine with the same OS and
 //! CPU, and any other machine gets [`SetupError::NoRelease`].
@@ -1312,7 +1315,9 @@ trap 'exit 1' HUP INT TERM
 
 /// The ending every install script shares: run the staged `$WORK/shelbi`, and
 /// only if it reports a version this hub can use, rename it over the target.
-/// A binary that doesn't run never displaces the one that's there.
+/// A binary that doesn't run never displaces the one that's there. A
+/// `shelbi-sim` that came along goes in first; a simulator that is running
+/// keeps the file it was started from.
 fn script_place(hub: &Version) -> String {
     let (ib, ie) = M_INSTALLED;
     let (rb, re) = M_RUNERR;
@@ -1335,6 +1340,9 @@ if [ -d "$TARGET" ]; then
   echo "$TARGET is a directory" >&2
   exit {ex}
 fi
+if [ -f "$WORK/shelbi-sim" ]; then
+  chmod +x "$WORK/shelbi-sim" && mv -f "$WORK/shelbi-sim" "$BIN_DIR/shelbi-sim" || exit {ex}
+fi
 mv -f "$WORK/shelbi" "$TARGET" || exit {ex}
 printf '{ib}%s{ie}\n' "$OUT"
 "#,
@@ -1345,11 +1353,13 @@ printf '{ib}%s{ie}\n' "$OUT"
     )
 }
 
-/// Unpack the release tarball at `$WORK/release.tar.gz` to `$WORK/shelbi`.
+/// Unpack the release tarball at `$WORK/release.tar.gz` to `$WORK/shelbi`, and
+/// to `$WORK/shelbi-sim` when it holds one (a Mac's does).
 fn script_untar() -> String {
     format!(
         r#"tar -xzf "$WORK/release.tar.gz" -C "$WORK" shelbi 2>/dev/null || tar -xzf "$WORK/release.tar.gz" -C "$WORK" || exit {ex}
 [ -f "$WORK/shelbi" ] || exit {ex}
+[ -f "$WORK/shelbi-sim" ] || tar -xzf "$WORK/release.tar.gz" -C "$WORK" shelbi-sim 2>/dev/null || true
 "#,
         ex = EXIT_EXTRACT_FAILED,
     )
@@ -2547,12 +2557,14 @@ mod tests {
             let src = self.dir.path().join("src");
             std::fs::create_dir_all(&src).unwrap();
             std::fs::write(src.join("shelbi"), body).unwrap();
+            let sim = src.join("shelbi-sim").exists().then_some("shelbi-sim");
             let done = std::process::Command::new("tar")
                 .arg("-czf")
                 .arg(self.dir.path().join("made.tar.gz"))
                 .arg("-C")
                 .arg(&src)
                 .arg("shelbi")
+                .args(sim)
                 .status()
                 .unwrap();
             assert!(done.success());
@@ -2608,6 +2620,39 @@ mod tests {
         let action = m.setup(&no_fetch()).unwrap();
         assert!(matches!(action, SetupAction::Installed { updated_from: Some(old), .. } if old == v(0, 8, 3)));
         assert_eq!(std::fs::read_to_string(m.managed()).unwrap(), Sandbox::shelbi("0.9.0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_release_with_shelbi_sim_puts_it_beside_and_leaves_a_running_one_its_file() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let m = Sandbox::new();
+        let src = m.dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("shelbi-sim"), "new").unwrap();
+        let release = m.tarball(&Sandbox::shelbi("0.9.0"));
+        m.publish(&Sandbox::shelbi("0.9.0"));
+        let sim = m.managed().with_file_name("shelbi-sim");
+        // Downloaded there, then copied over by the hub.
+        for fetch in [no_fetch(), fetching(Ok(release))] {
+            m.put_managed(&Sandbox::shelbi("0.8.0"));
+            std::fs::write(&sim, "old").unwrap();
+            let running = std::fs::File::open(&sim).unwrap();
+            assert!(matches!(m.setup(&fetch), Ok(SetupAction::Installed { .. })));
+            assert_eq!(std::fs::read_to_string(&sim).unwrap(), "new");
+            let now = std::fs::metadata(&sim).unwrap();
+            assert_eq!(now.permissions().mode() & 0o111, 0o111, "it can be run");
+            assert_ne!(now.ino(), running.metadata().unwrap().ino(), "another file, not the old one rewritten");
+            let mut bin = m.bin();
+            bin.sort();
+            assert_eq!(bin, ["shelbi", "shelbi-sim"]);
+            // The next one can't download it there.
+            std::fs::write(
+                m.dir.path().join("stubs/curl"),
+                "#!/bin/sh\necho 'curl: (6) Could not resolve host' >&2\nexit 6\n",
+            )
+            .unwrap();
+        }
     }
 
     #[cfg(unix)]

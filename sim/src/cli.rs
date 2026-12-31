@@ -17,6 +17,7 @@ usage: shelbi-sim devices                       the devices there are, as JSON
        shelbi-sim install <id> <app>            install an app, and print its id as JSON
        shelbi-sim launch <id> <app id> [arg...] open an app, and print its process as JSON
        shelbi-sim logs <id> [--follow] [--app <app id>] [--last <seconds>] [--lines <n>]
+       shelbi-sim licenses                      the licenses of what it is built from
        shelbi-sim --version";
 
 pub fn main(backends: Vec<Arc<dyn Backend>>) -> ExitCode {
@@ -76,6 +77,11 @@ async fn run(backends: &[Arc<dyn Backend>], args: &[String]) -> Result<()> {
             let (ask, lines) = log_flags(flags)?;
             let (backend, udid) = running(backends, id)?;
             logs(backend.logs(&udid, &ask).await?, id, ask.follow, lines).await
+        }
+        ["licenses"] => {
+            // Long, so often cut short by a pager or `head`.
+            let _ = std::io::Write::write_all(&mut std::io::stdout(), crate::licenses::text().as_bytes());
+            Ok(())
         }
         ["--version"] => {
             println!("shelbi-sim {}", env!("CARGO_PKG_VERSION"));

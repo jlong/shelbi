@@ -52,6 +52,16 @@ fn sim(udid: &str, started_by: Option<JobStarter>) -> Simulator {
     }
 }
 
+#[test]
+fn without_shelbi_sim_a_mac_says_to_install_again_and_others_that_it_takes_a_mac() {
+    let mac = no_program(true).to_string();
+    assert!(mac.contains("installed without `shelbi-sim`") && mac.contains("Install Shelbi again"), "{mac}");
+    assert_eq!(
+        no_program(false).to_string(),
+        "simulators can't run on this machine: they need a Mac, with Xcode or the Android tools."
+    );
+}
+
 fn chosen(asked: &str, inventory: &SimInventory, taken: &[&str]) -> String {
     let simulators = taken.iter().map(|udid| sim(udid, None)).collect();
     match choose(asked, inventory, &SimulatorStore { last_id: 0, simulators }) {

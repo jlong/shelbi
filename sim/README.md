@@ -16,6 +16,10 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+`scripts/install.sh` and the macOS releases put it beside `shelbi`, which looks
+for it there; other systems don't get it. See "`shelbi-sim`" in
+`docs/release.md`. To use a build of your own, set `SHELBI_SIM` to its path.
+
 No `protoc` is needed: `build.rs` compiles the files in `proto/` itself.
 
 ## Who does what
@@ -93,7 +97,9 @@ folder beside it.
 A device Shelbi made is let go also when its runtime has been removed meanwhile:
 `simctl` still lists it, as unavailable, and still deletes it.
 
-`proto/idb.proto` is cut from idb's own (MIT, see `proto/LICENSE`).
+`proto/idb.proto` is cut from idb's own (MIT, see `proto/LICENSE`). `build.rs`
+puts that license and those of the crates in the program, and `shelbi-sim
+licenses` prints them.
 
 ## Android
 
@@ -132,7 +138,7 @@ behind these rules are in the project's docs, `Research/simulator-panes-spike.md
   looks for `android` only to say how to install what is missing.
 
 `proto/emulator_controller.proto` is the one the emulator comes with (Apache 2.0,
-see `proto/LICENSE-APACHE`).
+see `proto/LICENSE-APACHE`). `shelbi-sim licenses` prints that license too.
 
 ## Tests
 

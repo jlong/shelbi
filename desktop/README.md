@@ -54,10 +54,10 @@ so a Homebrew install has it. Without it (the app's zip on its own, a
 removed formula), the first launch installs it: "Let's get Shelbi ready"
 checks for the CLI and, when none is found, downloads the prebuilt CLI from
 the GitHub release **matching the app's version** (`shelbi_Darwin_arm64.tar.gz`,
-checked against that release's `checksums.txt`), installs the executable at
-`~/bin/shelbi` and its system plugin under `~/share/shelbi/plugins/`, starts
-the daemon through it, and only then shows Ready and opens the Add Project
-wizard. No Homebrew, administrator rights, or Rust toolchain are needed, and
+checked against that release's `checksums.txt`), installs `shelbi` and
+`shelbi-sim` (which runs simulators) in `~/bin` and the system plugin under
+`~/share/shelbi/plugins/`, starts the daemon through it, and only then shows
+Ready and opens the Add Project wizard. No Homebrew, administrator rights, or Rust toolchain are needed, and
 nothing is built from source. A CLI that is found but the wrong version, or a
 `desktop.cli_path` that points nowhere, is reported, never installed over. A
 failed install (offline, an unwritable folder, a checksum mismatch) leaves

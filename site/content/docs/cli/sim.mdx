@@ -44,9 +44,12 @@ shelbi sim launch s4 com.example.app
 shelbi sim button s4 back
 ```
 
-The word "simulator" here means either one. Each simulator runs in a small process of its own, `shelbi-sim`, which is
-installed beside `shelbi`. It outlives the terminal that started it, and stops
-when its work is over (see [When a simulator stops](#when-a-simulator-stops)).
+The word "simulator" here means either one. Each simulator runs in a small
+process of its own, `shelbi-sim`, which every install of Shelbi on a Mac puts
+beside `shelbi`. It outlives the terminal that started it, and stops when its
+work is over (see [When a simulator stops](#when-a-simulator-stops)). Updating
+Shelbi doesn't stop it: a running simulator keeps the version it started with.
+`shelbi-sim licenses` prints the licenses of the software it is built from.
 
 ## What works where
 
@@ -273,7 +276,7 @@ Every refusal says what is wrong and what to do:
 | --- | --- |
 | `simulators aren't set up on this machine` | No limit has been chosen. Ask the user to run `shelbi sim setup`, or Set Up Simulators in the app. |
 | `N simulators are already running here, and the limit is N` | Stop one, or ask the user to raise the limit. It lists what is running. |
-| `simulators can't run on this machine` | No Xcode or Android tools, not a Mac, or this Shelbi was installed without `shelbi-sim`. |
+| `simulators can't run on this machine` | It isn't a Mac, it has neither Xcode nor the Android tools, or `shelbi-sim` is missing beside `shelbi` (install Shelbi again). |
 | `no device named "..."` | It lists the names there are. |
 | `s3 was started by ...` | Another worker's simulator. Start your own. |
 | `Shelbi didn't start "..."` | A device you started yourself. Shelbi leaves it alone. |

@@ -99,6 +99,8 @@ impl Sandbox {
         let cli = pkg.join("shelbi");
         let script = cli_script(version, Some(CONTROL_PROTOCOL_VERSION), daemon_body);
         shelbi_state::test_support::write_executable(&cli, script);
+        let sim = format!("#!/bin/sh\necho '{} {version}'\n", install::SIM_NAME);
+        shelbi_state::test_support::write_executable(pkg.join(install::SIM_NAME), sim);
         let release = self.home.join("release");
         std::fs::create_dir_all(&release).unwrap();
         let name = install::archive_name(std::env::consts::ARCH).unwrap();
@@ -108,7 +110,7 @@ impl Sandbox {
             .arg(&archive)
             .arg("-C")
             .arg(&pkg)
-            .args(["shelbi", "plugins"])
+            .args(["shelbi", install::SIM_NAME, "plugins"])
             .status()
             .unwrap();
         assert!(tar.success());
@@ -849,6 +851,7 @@ fn a_missing_cli_is_installed_from_the_release_and_the_next_launch_finds_it() {
     // beside it under `~/share/shelbi/plugins`.
     assert_eq!(ready.cli.path, sandbox.bin.join("shelbi"));
     assert_eq!(ready.cli_version.as_deref(), Some(APP_VERSION));
+    assert!(sandbox.bin.join(install::SIM_NAME).is_file(), "it starts simulators too");
     let plugin = sandbox.home.join("share/shelbi/plugins").join(install::PLUGIN);
     for file in install::PLUGIN_FILES {
         assert!(plugin.join(file).is_file(), "{file}");

@@ -6,13 +6,14 @@
 //! and the daemon must match exactly, `version`), checks the archive against
 //! that release's `checksums.txt`, and installs the package the way
 //! `scripts/install.sh` lays out a user install: the executable at
-//! `~/bin/shelbi` and the system plugin under
+//! `~/bin/shelbi`, `shelbi-sim` (which runs simulators) beside it, and the
+//! system plugin under
 //! `~/share/shelbi/plugins/update-shelbi-configuration/` (the CLI looks for
 //! it at `<exe>/../../share/shelbi/plugins`). No Homebrew, no administrator
 //! rights, no Rust toolchain.
 //!
 //! The release archive (`.goreleaser.yaml`) is `shelbi_Darwin_<arch>.tar.gz`
-//! with `shelbi`, `LICENSE`, `README.md` and `plugins/…` at its root.
+//! with `shelbi`, `shelbi-sim`, `LICENSE`, `README.md` and `plugins/…` at its root.
 //!
 //! Safety:
 //!
@@ -22,9 +23,10 @@
 //!   anything is published.
 //! - Publishing swaps each piece in with a rename, keeping what was there
 //!   until the new install has passed its post-install check; a failure puts
-//!   it back. The executable is copied to a fresh file before its rename (a
+//!   it back. An executable is copied to a fresh file before its rename (a
 //!   new inode: macOS kills a process whose signed file was rewritten in
-//!   place, the reason `install.sh` re-signs after `cp`).
+//!   place, the reason `install.sh` re-signs after `cp`). So a simulator that
+//!   is running keeps the `shelbi-sim` it was started from.
 //! - One install at a time: a process-wide guard plus an advisory lock file,
 //!   so a retry (or a second copy of the app) never runs a second job; the
 //!   loser gets [`InstallErrorKind::Busy`]. Leftovers of an interrupted
@@ -50,6 +52,9 @@ use super::discovery::CLI_NAME;
 pub const RELEASE_BASE: &str = "https://github.com/jlong/shelbi/releases/download";
 /// The release's checksum file (`.goreleaser.yaml`'s `checksum.name_template`).
 pub const CHECKSUMS: &str = "checksums.txt";
+/// The program that runs simulators, installed beside the CLI: the CLI and the
+/// app look for it there (`shelbi_orchestrator::simulators`).
+pub const SIM_NAME: &str = "shelbi-sim";
 /// The system plugin's directory name, under `share/shelbi/plugins`.
 pub const PLUGIN: &str = "update-shelbi-configuration";
 /// The files the package's plugin must carry
@@ -128,6 +133,11 @@ impl Plan {
     /// Where the CLI ends up: `~/bin/shelbi`.
     pub fn cli_path(&self) -> PathBuf {
         self.bin_dir.join(CLI_NAME)
+    }
+
+    /// Where `shelbi-sim` ends up: beside the CLI.
+    pub fn sim_path(&self) -> PathBuf {
+        self.bin_dir.join(SIM_NAME)
     }
 
     /// Where the system plugin ends up.
@@ -252,10 +262,10 @@ pub fn install(plan: &Plan, io: &impl Io, progress: &mut dyn FnMut(Step)) -> Res
     verify_checksum(&archive, &plan.archive, &checksums)?;
     let package = staging.path.join("package");
     unpack(&archive, &package)?;
-    let staged_cli = validate_package(&package, &plan.version, io)?;
+    validate_package(&package, &plan.version, io)?;
 
     progress(Step::Installing);
-    publish(plan, &staged_cli, &package.join("plugins").join(PLUGIN), io)
+    publish(plan, &package, io)
     // `_process`, `lock` and `staging` drop here: the staging directory goes.
 }
 
@@ -357,9 +367,9 @@ fn unpack(archive: &Path, dest: &Path) -> Result<(), InstallError> {
     Ok(())
 }
 
-/// The unpacked package has the executable (a regular file, which runs and
-/// reports `version`) and the complete plugin. Returns the executable.
-fn validate_package(package: &Path, version: &str, io: &impl Io) -> Result<PathBuf, InstallError> {
+/// The unpacked package has both executables (regular files, which run and
+/// report `version`) and the complete plugin.
+fn validate_package(package: &Path, version: &str, io: &impl Io) -> Result<(), InstallError> {
     let invalid = |what: String| {
         InstallError::new(
             InstallErrorKind::InvalidPackage,
@@ -367,9 +377,10 @@ fn validate_package(package: &Path, version: &str, io: &impl Io) -> Result<PathB
         )
         .with(what)
     };
-    let cli = package.join(CLI_NAME);
-    if !is_regular_file(&cli) {
-        return Err(invalid(format!("no `{CLI_NAME}` executable at its root")));
+    for name in [CLI_NAME, SIM_NAME] {
+        if !is_regular_file(&package.join(name)) {
+            return Err(invalid(format!("no `{name}` executable at its root")));
+        }
     }
     let plugin = package.join("plugins").join(PLUGIN);
     for file in PLUGIN_FILES {
@@ -377,30 +388,77 @@ fn validate_package(package: &Path, version: &str, io: &impl Io) -> Result<PathB
             return Err(invalid(format!("missing plugins/{PLUGIN}/{file}")));
         }
     }
-    set_executable(&cli).map_err(|e| io_error(e, &cli))?;
-    match io.cli_version(&cli) {
-        Some(v) if v == version => Ok(cli),
-        Some(v) => Err(InstallError::new(
-            InstallErrorKind::InvalidPackage,
-            format!("The downloaded CLI is version {v}, not this app's {version}."),
-        )),
-        None => Err(InstallError::new(
-            InstallErrorKind::InvalidPackage,
-            "The downloaded CLI doesn't run on this Mac.",
-        )),
+    for (name, called) in [(CLI_NAME, "CLI"), (SIM_NAME, "`shelbi-sim`")] {
+        let program = package.join(name);
+        set_executable(&program).map_err(|e| io_error(e, &program))?;
+        match io.cli_version(&program) {
+            Some(v) if v == version => {}
+            Some(v) => {
+                return Err(InstallError::new(
+                    InstallErrorKind::InvalidPackage,
+                    format!("The downloaded {called} is version {v}, not this app's {version}."),
+                ))
+            }
+            None => {
+                return Err(InstallError::new(
+                    InstallErrorKind::InvalidPackage,
+                    format!("The downloaded {called} doesn't run on this Mac."),
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An executable swapped in at `path`, with a second name for what was there
+/// until the install is known to be good.
+struct Swapped {
+    path: PathBuf,
+    old: PathBuf,
+    had: bool,
+}
+
+impl Swapped {
+    /// Put a copy of `staged` at `path`, in one rename.
+    fn place(staged: &Path, path: PathBuf) -> Result<Swapped, InstallError> {
+        let pid = std::process::id();
+        let dir = path.parent().unwrap_or(&path);
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let new = dir.join(format!(".{name}{NEW_MARK}{pid}"));
+        let old = dir.join(format!(".{name}{OLD_MARK}{pid}"));
+        let undo = |e: io::Error| {
+            let _ = fs::remove_file(&new);
+            let _ = fs::remove_file(&old);
+            io_error(e, dir)
+        };
+        fs::copy(staged, &new).and_then(|_| set_executable(&new)).map_err(undo)?;
+        // A second name for what's there, so the rename below stays atomic and
+        // a failed check can put it back.
+        let had = fs::symlink_metadata(&path).is_ok() && fs::hard_link(&path, &old).is_ok();
+        fs::rename(&new, &path).map_err(undo)?;
+        Ok(Swapped { path, old, had })
+    }
+
+    /// Put back what was there.
+    fn undo(&self) {
+        let _ = if self.had { fs::rename(&self.old, &self.path) } else { fs::remove_file(&self.path) };
+    }
+
+    fn keep(&self) {
+        let _ = fs::remove_file(&self.old);
     }
 }
 
-/// Swap the plugin, then the executable, in; run the installed CLI; on any
-/// failure put back what was there.
-fn publish(plan: &Plan, staged_cli: &Path, staged_plugin: &Path, io: &impl Io) -> Result<PathBuf, InstallError> {
+/// Swap the plugin, `shelbi-sim` and then the CLI in; run the installed CLI; on
+/// any failure put back what was there.
+fn publish(plan: &Plan, package: &Path, io: &impl Io) -> Result<PathBuf, InstallError> {
     let pid = std::process::id();
     let plugins = plan.share_dir.join("plugins");
     create_dir(&plugins)?;
     let plugin = plan.plugin_dir();
     let plugin_new = plugins.join(format!(".{PLUGIN}{NEW_MARK}{pid}"));
     let plugin_old = plugins.join(format!(".{PLUGIN}{OLD_MARK}{pid}"));
-    copy_tree(staged_plugin, &plugin_new).map_err(|e| {
+    copy_tree(&package.join("plugins").join(PLUGIN), &plugin_new).map_err(|e| {
         let _ = fs::remove_dir_all(&plugin_new);
         io_error(e, &plugins)
     })?;
@@ -423,45 +481,28 @@ fn publish(plan: &Plan, staged_cli: &Path, staged_plugin: &Path, io: &impl Io) -
         return Err(io_error(e, &plugins));
     }
 
-    let cli = plan.cli_path();
-    let cli_new = plan.bin_dir.join(format!(".{CLI_NAME}{NEW_MARK}{pid}"));
-    let cli_old = plan.bin_dir.join(format!(".{CLI_NAME}{OLD_MARK}{pid}"));
-    let placed = create_dir(&plan.bin_dir).and_then(|()| {
-        fs::copy(staged_cli, &cli_new)
-            .and_then(|_| set_executable(&cli_new))
-            .map_err(|e| io_error(e, &plan.bin_dir))
-    });
-    if let Err(e) = placed {
-        let _ = fs::remove_file(&cli_new);
+    let sim = create_dir(&plan.bin_dir)
+        .and_then(|()| Swapped::place(&package.join(SIM_NAME), plan.sim_path()))
+        .inspect_err(|_| restore_plugin())?;
+    let cli = Swapped::place(&package.join(CLI_NAME), plan.cli_path()).inspect_err(|_| {
+        sim.undo();
         restore_plugin();
-        return Err(e);
-    }
-    // A second name for what's there, so the rename below stays atomic and
-    // a failed check can put it back.
-    let had_cli = fs::symlink_metadata(&cli).is_ok() && fs::hard_link(&cli, &cli_old).is_ok();
-    if let Err(e) = fs::rename(&cli_new, &cli) {
-        let _ = fs::remove_file(&cli_new);
-        let _ = fs::remove_file(&cli_old);
-        restore_plugin();
-        return Err(io_error(e, &plan.bin_dir));
-    }
+    })?;
 
-    if io.cli_version(&cli).as_deref() != Some(plan.version.as_str()) {
-        if had_cli {
-            let _ = fs::rename(&cli_old, &cli);
-        } else {
-            let _ = fs::remove_file(&cli);
-        }
+    if io.cli_version(&cli.path).as_deref() != Some(plan.version.as_str()) {
+        cli.undo();
+        sim.undo();
         restore_plugin();
         return Err(InstallError::new(
             InstallErrorKind::PostInstallCheck,
             format!("The installed CLI didn't answer `{CLI_NAME} --version`, so the install was undone."),
         )
-        .with(cli.display().to_string()));
+        .with(cli.path.display().to_string()));
     }
-    let _ = fs::remove_file(&cli_old);
+    cli.keep();
+    sim.keep();
     let _ = fs::remove_dir_all(&plugin_old);
-    Ok(cli)
+    Ok(cli.path)
 }
 
 /// Remove what an interrupted install left (call with the lock held): stale
@@ -491,7 +532,7 @@ fn sweep_leftovers(plan: &Plan) {
     );
     swept(
         &plan.bin_dir,
-        &[format!(".{CLI_NAME}{NEW_MARK}"), format!(".{CLI_NAME}{OLD_MARK}")],
+        &[CLI_NAME, SIM_NAME].map(|name| [format!(".{name}{NEW_MARK}"), format!(".{name}{OLD_MARK}")]).concat(),
     );
 }
 
@@ -669,8 +710,8 @@ mod tests {
         }
     }
 
-    /// A release on disk: a package with an executable that prints
-    /// `shelbi <version>`, archived the way goreleaser does, and its
+    /// A release on disk: a package with two executables that print
+    /// `<name> <version>`, archived the way goreleaser does, and its
     /// checksums.
     struct Release {
         archive: PathBuf,
@@ -687,10 +728,13 @@ mod tests {
         }
         fs::write(pkg.join("LICENSE"), "MIT").unwrap();
         fs::write(pkg.join("README.md"), "# Shelbi").unwrap();
-        let cli = pkg.join(CLI_NAME);
-        fs::write(&cli, format!("#!/bin/sh\necho \"shelbi {version}\"\n")).unwrap();
-        set_executable(&cli).unwrap();
+        for name in [CLI_NAME, SIM_NAME] {
+            let program = pkg.join(name);
+            fs::write(&program, format!("#!/bin/sh\necho \"{name} {version}\"\n")).unwrap();
+            set_executable(&program).unwrap();
+        }
         tweak(&pkg);
+        let sim = pkg.join(SIM_NAME).exists().then_some(SIM_NAME);
         let out = home.join("release");
         fs::create_dir_all(&out).unwrap();
         let archive = out.join("shelbi_Darwin_arm64.tar.gz");
@@ -700,6 +744,7 @@ mod tests {
             .arg("-C")
             .arg(&pkg)
             .args(["shelbi", "LICENSE", "README.md", "plugins"])
+            .args(sim)
             .status()
             .unwrap();
         assert!(status.success());
@@ -815,6 +860,7 @@ mod tests {
         let cli = install(&plan, &io, &mut |s| steps.push(s)).unwrap();
         assert_eq!(steps, [Step::Downloading, Step::Verifying, Step::Installing]);
         assert_eq!(version_of(&cli).as_deref(), Some(super::super::version::APP_VERSION));
+        assert_eq!(version_of(&plan.sim_path()).as_deref(), Some(super::super::version::APP_VERSION));
         for file in PLUGIN_FILES {
             assert!(plan.plugin_dir().join(file).is_file(), "{file}");
         }
@@ -866,6 +912,7 @@ mod tests {
         assert_eq!(cli, home.0.join("bin/shelbi"));
         assert!(super::super::discovery::is_executable_file(&cli));
         assert_eq!(version_of(&cli).as_deref(), Some(VERSION));
+        assert_eq!(version_of(&home.0.join("bin/shelbi-sim")).as_deref(), Some(VERSION), "beside the CLI");
         for file in PLUGIN_FILES {
             assert!(plan.plugin_dir().join(file).is_file(), "{file}");
         }
@@ -935,6 +982,18 @@ mod tests {
         assert_eq!(err.kind, InstallErrorKind::InvalidPackage);
         assert!(err.message.contains("0.0.1"), "{err:?}");
         assert!(!plan.cli_path().exists());
+
+        // Without `shelbi-sim`, or with another version's.
+        let rel = release(&home.0, VERSION, |pkg| fs::remove_file(pkg.join(SIM_NAME)).unwrap());
+        let err = run(&plan, &FakeIo::serving(&plan, &rel)).1.unwrap_err();
+        assert_eq!(err.kind, InstallErrorKind::InvalidPackage);
+        assert!(err.detail[0].contains("shelbi-sim"), "{err:?}");
+        let rel = release(&home.0, VERSION, |pkg| {
+            fs::write(pkg.join(SIM_NAME), "#!/bin/sh\necho shelbi-sim 0.0.2\n").unwrap();
+        });
+        let err = run(&plan, &FakeIo::serving(&plan, &rel)).1.unwrap_err();
+        assert!(err.message.contains("shelbi-sim") && err.message.contains("0.0.2"), "{err:?}");
+        assert!(!plan.cli_path().exists() && !plan.sim_path().exists());
     }
 
     #[test]
@@ -979,11 +1038,30 @@ mod tests {
         let err = run(&plan, &io).1.unwrap_err();
         assert_eq!(err.kind, InstallErrorKind::PostInstallCheck);
         assert_eq!(version_of(&plan.cli_path()).as_deref(), Some("1.0.0"));
+        assert_eq!(version_of(&plan.sim_path()).as_deref(), Some("1.0.0"), "the two stay one version");
         assert_eq!(
             fs::read_to_string(plan.plugin_dir().join(PLUGIN_FILES[0])).unwrap(),
             format!("{} 1.0.0", PLUGIN_FILES[0])
         );
         assert!(leftovers(&home.0).is_empty(), "{:?}", leftovers(&home.0));
+    }
+
+    #[test]
+    fn an_upgrade_gives_shelbi_sim_a_new_file_so_a_running_simulator_keeps_its_own() {
+        use std::os::unix::fs::MetadataExt;
+        let _serial = serial();
+        let home = Home::new("upgrade");
+        let plan = plan(&home.0);
+        let mut older = plan.clone();
+        older.version = "1.0.0".into();
+        run(&older, &FakeIo::serving(&plan, &release(&home.0, "1.0.0", |_| {}))).1.unwrap();
+        let running = File::open(plan.sim_path()).unwrap();
+        run(&plan, &FakeIo::serving(&plan, &release(&home.0, VERSION, |_| {}))).1.unwrap();
+        assert_eq!(version_of(&plan.sim_path()).as_deref(), Some(VERSION));
+        assert_ne!(fs::metadata(plan.sim_path()).unwrap().ino(), running.metadata().unwrap().ino());
+        let mut was = String::new();
+        (&running).read_to_string(&mut was).unwrap();
+        assert!(was.contains("1.0.0"), "not rewritten: {was}");
     }
 
     #[test]
@@ -1010,6 +1088,7 @@ mod tests {
         fs::create_dir_all(plan.share_dir.join(format!("{STAGING_PREFIX}1-2"))).unwrap();
         fs::create_dir_all(&plan.bin_dir).unwrap();
         fs::write(plan.bin_dir.join(format!(".shelbi{NEW_MARK}1")), "half").unwrap();
+        fs::write(plan.bin_dir.join(format!(".shelbi-sim{OLD_MARK}1")), "half").unwrap();
         run(&plan, &io).1.unwrap();
         assert!(leftovers(&home.0).is_empty(), "{:?}", leftovers(&home.0));
     }

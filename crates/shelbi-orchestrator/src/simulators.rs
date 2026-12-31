@@ -766,8 +766,6 @@ fn categories(project: &str) -> impl Fn(&shelbi_core::Column) -> StatusCategory 
 // ---------------------------------------------------------------------------
 // Running shelbi-sim
 
-/// The `shelbi-sim` to run: `$SHELBI_SIM`, else the one installed beside this
-/// program.
 /// Where else `shelbi-sim` may be: beside the `shelbi` a client found, when the
 /// client itself isn't `shelbi` (the desktop app). Set once.
 static ALSO_BESIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -778,6 +776,8 @@ pub fn also_beside(shelbi: &std::path::Path) {
     let _ = ALSO_BESIDE.set(shelbi.to_path_buf());
 }
 
+/// The `shelbi-sim` to run: `$SHELBI_SIM`, else the one installed beside this
+/// program, else the one beside the `shelbi` a client found.
 fn program() -> Result<PathBuf> {
     if let Some(named) = std::env::var_os(PROGRAM_ENV).filter(|p| !p.is_empty()) {
         return Ok(named.into());
@@ -787,7 +787,17 @@ fn program() -> Result<PathBuf> {
     shelbi_core::current_shelbi_exe()
         .and_then(beside)
         .or_else(|| ALSO_BESIDE.get().cloned().and_then(beside))
-        .ok_or_else(|| SimError::Unsupported("this Shelbi was installed without `shelbi-sim`, which runs them.".into()))
+        .ok_or_else(|| no_program(cfg!(target_os = "macos")))
+}
+
+/// Why there is no `shelbi-sim`. Every install on a Mac puts it beside `shelbi`.
+/// No other system's does, since simulators need a Mac.
+fn no_program(on_a_mac: bool) -> SimError {
+    SimError::Unsupported(if on_a_mac {
+        "this Shelbi was installed without `shelbi-sim`, which runs them. Install Shelbi again to add it.".into()
+    } else {
+        "they need a Mac, with Xcode or the Android tools.".into()
+    })
 }
 
 /// The devices this machine has and what works here. Asks the tools, which can

@@ -149,6 +149,15 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      # `shelbi-sim` pins its own toolchain (sim/rust-toolchain.toml), which
+      # GoReleaser's own `rustup target add` doesn't reach.
+      - name: Install the pinned simulator toolchain
+        working-directory: sim
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          rustc --version
+
       - name: Install Zig
         uses: goto-bus-stop/setup-zig@v2
 
@@ -156,6 +165,10 @@ jobs:
         uses: taiki-e/install-action@cargo-zigbuild
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            sim
 
       - name: Build artifacts
         uses: goreleaser/goreleaser-action@v6
@@ -181,6 +194,11 @@ jobs:
 
       - name: Verify system plugin package layouts
         run: scripts/release/verify-system-plugin-packages.sh dist
+
+      - name: Verify the macOS archives carry shelbi-sim
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: scripts/release/check-shelbi-sim.sh dist "$VERSION"
 
       # CHANGELOG.md holds the release notes; a snapshot build has none.
       - name: Hand the artifacts to the next jobs
@@ -888,6 +906,7 @@ jobs:
           brew tap "$tap"
           brew install "$tap/shelbi" "$tap/shelbi-desktop"
           shelbi --version
+          shelbi-sim --version | grep -Fx "shelbi-sim $VERSION"
           test -d /Applications/Shelbi.app
 
       - name: Gatekeeper accepts the installed app

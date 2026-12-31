@@ -67,6 +67,7 @@ Each tarball must contain:
 
 ```text
 shelbi
+shelbi-sim
 LICENSE
 README.md
 plugins/update-shelbi-configuration/
@@ -74,10 +75,13 @@ plugins/shelbi-awareness/
 plugins/shelbi-docs/
 ```
 
-The generated formula installs `shelbi` and its system plugin assets, declares
+The generated formula installs `shelbi`, `shelbi-sim` (which runs simulators, and
+which `shelbi` looks for in its own folder) and the system plugin assets, declares
 the MIT license, has no runtime dependencies, points at the GitHub release
 tarballs, verifies SHA256, selects arm64 vs x86_64 only when both artifacts
-exist, and tests `shelbi --version`.
+exist, and tests `shelbi --version` and `shelbi-sim --version`. The formula and
+the archive change together: a formula that installs `shelbi-sim` can't install an
+archive from before it was shipped.
 
 It deliberately omits a `version` stanza. Homebrew scans the version out of the
 `.../releases/download/vX.Y.Z/...` URL, and `brew audit --strict` (which tap CI
