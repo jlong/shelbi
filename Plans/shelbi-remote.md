@@ -12,7 +12,7 @@ The recommendation in short:
 
 - **A shared Rust core with native screens**: SwiftUI on iOS, Jetpack Compose on Android. iOS ships first, Android follows on the same core.
 - **SSH only.** No new ports, no account, no server in the middle of your code. The hub's existing `shelbi relay` carries everything.
-- **A small, versioned remote API on the hub.** Today a native remote window needs exactly the same Shelbi version on both sides. A phone updates from a store on its own schedule, so that rule can't work here. This is the most important design change in the plan.
+- **A small remote API on the hub, agreed by feature and not by version.** Today a native remote window needs exactly the same Shelbi version on both sides. A phone updates from a store on its own schedule, so that rule can't work here. This is the most important design change in the plan.
 - **Notifications need one small service** that passes on encrypted messages it can't read. It is the only thing we would host.
 
 ## Scope
@@ -78,12 +78,18 @@ The code goes in `mobile/` (`core/`, `ios/`, `android/`) with its own Cargo work
 
 A new relay service, `remote`, with its own small set of types in a new crate, `shelbi-remote-api`.
 
-- **Additive.** Fields and methods are added, never changed or removed, within a version. Each side announces what it supports, and the app hides what the hub doesn't have.
-- **Two-way tolerance.** A newer app works with an older hub and the reverse. CI runs the current app core against recorded answers from each earlier release.
+- **Features, not versions, are the contract.** When they connect, each side sends the features it has, such as `issues.move` or `review.diff`. Each side uses only what both have. The Shelbi version is sent too, but only to show and to explain what is missing, never to decide what works.
+- **One protocol number, for the basics only**: the first message and how messages are framed. It changes only when those break, which should almost never happen. The two sides use the highest number both know, and when they share none, the app says which side to update. Adding a field, a method or a feature never changes it.
+- **Within a feature, only add.** Fields are added, never changed or removed, and unknown fields and kinds are ignored. A change that can't be made that way is a new feature with a new name, and the old one stays while released apps use it.
+- **A missing feature comes with a reason**: the hub doesn't know it (update Shelbi there), it is turned off there, or this device isn't allowed it. The app hides or explains the control to match.
+- **The list can change while connected.** The hub sends it again, for example when a setting changes.
+- **Plugins get their own names**, `plugin.<name>.<feature>`, so one can't be taken for a built-in feature. Shelbi has no plugins yet. This only keeps the room.
+- **A feature isn't a permission.** The hub checks every request, whatever the lists say.
+- **Two-way tolerance.** A newer app works with an older hub and the reverse. CI runs the current app core against recorded answers from each earlier release, and against hubs with features taken away.
 - **Reads** cover what a screen shows, already shaped for it: machine summary, projects, "needs you", board, issue, sessions, jobs.
 - **Writes** are a short list that maps to today's daemon mutations: move, accept, send back, add, edit, start, Zen on or off. Each names the state it expects, so a stale screen can't overwrite newer work.
 - **Changes** push a "this changed" note and the app reads again.
-- **Terminals** don't go through it. They use the session protocol, which is already stable.
+- **Terminals** don't go through it. They use the session protocol, which is already stable and works this way: a small frozen core plus named capabilities.
 
 A hub too old to have the service says so: "Shelbi on devbox needs 0.19 or later", with the update command to copy.
 
@@ -204,7 +210,7 @@ Each phase ends with something usable. Issues are filed once this plan is approv
 ### 1. The hub
 
 - [ ] `rm-client-split`: the parts of `shelbi-client` a phone needs, without `shelbi-session`
-- [ ] `rm-api`: `shelbi-remote-api`, the `remote` relay service, compatibility tests
+- [ ] `rm-api`: `shelbi-remote-api`, the `remote` relay service, feature lists, compatibility tests
 - [ ] `rm-pairing`: `shelbi remote pair` and `phones`, Settings ▸ Phones, removal
 - [x] `rm-session-size`: input that doesn't claim the size
 
@@ -244,7 +250,7 @@ Each phase ends with something usable. Issues are filed once this plan is approv
 
 | Risk | Answer |
 |---|---|
-| App and hub versions drift apart | The versioned API and its recorded tests, before any screen is built |
+| App and hub versions drift apart | Feature lists in place of version matching, with recorded tests, before any screen is built |
 | App Store review | SSH clients are an established category. Apple asks for a working demo account or an approved demo mode, so the app has a demo machine built in. The remote desktop rule (4.2.7) limits some apps to the local network. We read it as not covering SSH, and will ask Apple before phase 3 |
 | Terminal apps are hard to use at 45 columns | Fit to Phone, a good text box, and the conversation view later |
 | Two UIs double the work | Logic lives in the core. Android starts after the iPhone app settles |
@@ -261,6 +267,7 @@ John approved the plan with its recommendations, and asked for simulator panes t
 4. **Pairing may add the phone's key to `authorized_keys`** when the user asks for it.
 5. **Free app.**
 6. **Built in this repository.**
+7. **Agree on features, not versions** (2026-12-31). John asked for the same-version rule to be relaxed: each side declares what it speaks, both fall back to what they share, and a machine can be asked for its features. This matters most for Shelbi Remote, which updates from the App Store, and later for plugins. Remote windows on the desktop still need the exact same version today. `remote-window-features` moves them to feature lists after `rm-api`.
 
 ## Sources
 
