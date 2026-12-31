@@ -1980,6 +1980,11 @@ mod tests {
         assert!(matches!(probe(&host, "p/ws/a"), Liveness::Unreachable { .. }));
         assert_eq!(*seam.starts.lock().unwrap(), 2);
         assert_eq!(wait(&relay_failures().lock().unwrap()), first * 2);
+
+        // A person's attach tries it now, once: the pane's own reconnects
+        // space the tries after that.
+        assert!(matches!(attach(&host, "p/ws/a"), Err(RemoteAttachError::Unreachable(_))));
+        assert_eq!(*seam.starts.lock().unwrap(), 3);
         set_test_seam(None);
     }
 

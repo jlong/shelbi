@@ -1515,12 +1515,15 @@ fn a_two_hop_attach_cut_on_either_hop_still_reaches_the_session() {
 #[cfg(unix)]
 #[test]
 fn the_hub_s_own_remote_attach_survives_a_cut_link() {
+    use shelbi_orchestrator::remote_session;
+    use shelbi_orchestrator::session_backend::Liveness;
     let (mut far, seam) = two_hop_far();
     start_on_third(&mut far, &seam, "w-gamma/ws/agent", "printf 'gamma ready\\n'; exec cat");
     let target = SessionRef::Workspace("gamma".into());
     let connect = || shelbi_orchestrator::session_connect::connect(PROJECT, &target);
     let attached = connect().expect("it attaches, and the relay stays open");
     read_until(&attached.events.into_inner(), "gamma ready");
+    let host = shelbi_core::Host::Ssh { host: THIRD.into() };
     let mut wrong = Vec::new();
     for (end, frames) in [(End::Near, 5), (End::Far, 4)] {
         for skip in 0..frames {
@@ -1528,15 +1531,26 @@ fn the_hub_s_own_remote_attach_survives_a_cut_link() {
             // keeps trying. Then it does, and the same attach goes through a
             // cut on its own.
             for down in [1, 0] {
+                // Cut a relay that has said hello. One lost before that never
+                // got there, and an attach starts no second one: it is
+                // unreachable, whether or not the machine is back.
+                remote_session::try_host(&host).unwrap();
+                let up = remote_session::probe(&host, "w-gamma/ws/agent");
+                assert_eq!(up, Liveness::Alive, "before {end:?} frame {}, down {down}", skip + 1);
                 arm(&seam.0.midway, end, skip, Then::Cut);
                 seam.0.down.store(down, Ordering::SeqCst);
                 let outcome = connect();
-                assert!(happened(&seam.0.midway), "{end:?} sends fewer than {} frames", skip + 1);
+                let cut = happened(&seam.0.midway);
                 seam.0.down.store(0, Ordering::SeqCst);
                 match outcome {
-                    Err(ConnectFailure::Unreachable(_)) if down == 1 => {}
-                    Ok(attached) if down == 0 => drop(read_until(&attached.events.into_inner(), "gamma ready")),
-                    other => wrong.push(format!("{end:?} frame {}, down {down}: {}", skip + 1, described(other))),
+                    Err(ConnectFailure::Unreachable(_)) if cut && down == 1 => {}
+                    Ok(attached) if cut && down == 0 => drop(read_until(&attached.events.into_inner(), "gamma ready")),
+                    other => wrong.push(format!(
+                        "{end:?} frame {}, down {down}{}: {}",
+                        skip + 1,
+                        if cut { "" } else { " (never sent)" },
+                        described(other)
+                    )),
                 }
             }
         }
