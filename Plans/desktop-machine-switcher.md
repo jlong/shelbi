@@ -10,7 +10,7 @@ Designs: Figma `pu3hxHgWoCDPCzJ4u6zTQK`, nodes `2952:13153` (switcher closed, Da
 
 ## User decisions (2026-12-11, settled)
 
-Recorded verbatim from the task:
+Recorded verbatim from the task. What a remote's tabs are has changed since: they are what is open on it, each time it is connected (2.3, `remote-opens-what-is-open`, 2026-12-30).
 
 - **Tabs per machine.** When a window switches to a remote, its tabs become **that remote's own projects**: the set last open on that machine in this window, or else what the remote lists as its projects. Switching back to the local machine restores the local tabs. Each machine keeps its own tab set per window.
 - **Per window.** Each window picks its machine on its own. One window can be on devbox while another is on mac1.
@@ -173,10 +173,17 @@ struct MachineTabs { tabs: ProjectTabs, selected: Option<String /* tab id */> }
 - **Switch** (`ShelbiWindow::switch_machine(to)`), in order:
   1. Close the switcher popover, the tab menu and any overlay; `remember_view_state`; `teardown_project` (the panes detach; local and far daemon sessions keep running).
   2. Park the current set: `away[from] = MachineTabs { tabs: take(self.tabs), selected }`. Shell tabs ride along: their `ShellTab`s stay attached in `self.shells`, so a local shell keeps running while the window is on devbox.
-  3. Load the target set: `away.remove(to)`, else **the first-visit set**: the projects the far listing marks open (`RemoteProject.open`, new in `ms-listing-open`) minus any tabbed in another window's set for that machine. If the listing has no `open` flags, the listed projects (most recently opened first) up to 8. If that's empty, a New tab. For `Local`, the local reconcile as today.
-  4. Select the saved selected tab, else the first. That's `switch_to_key`, which needs the host's `RemoteWindow`: the window adopts it from the registry. If the machine is still connecting or in error, the window goes to its **machine screen** (section 4.3) and the tabs are drawn but not opened.
+  3. Load the target set: `away.remove(to)`. The first time on a remote since it was connected, it is matched to **what is open there** (below). For `Local`, the local reconcile as today.
+  4. Select the tab selected there after a match, else the saved selected tab, else the first. That's `switch_to_key`, which needs the host's `RemoteWindow`: the window adopts it from the registry. If the machine is still connecting or in error, the window goes to its **machine screen** (section 4.3) and the tabs are drawn but not opened.
   5. Title, `record_slot`, `sync_menus`, focus the main area (as a tab switch does).
 - **Selected tab per machine** is `MachineTabs.selected`, restored on switch back.
+- **What is open there** (`remote-opens-what-is-open`). Each time a remote is connected, a window's tabs on it become the projects and shells open in that machine's own app, in its order, with its selected tab selected. With nothing open there, that is a New tab. It happens once per connect: connecting, connecting again after a Disconnect, and restarting the app on a remote, where the saved tabs show until the machine is up. A switch away and back while it stays connected, a listing read again, and a link that dropped and came back move nothing.
+  - **Shells** attach to the sessions already running there, splits included. None is started. One whose session has ended is left out. The listing has each shell's session, label and layout, and one order for projects and shells (`RemoteListing.shells`, `open_tabs`, `open_selected`).
+  - **Shells opened from here** aren't in that machine's app. They come after its tabs, in the order they had here, while their sessions run. One closed here doesn't come back.
+  - **Order.** The remote's. Dragging moves a tab until the next connect and isn't saved. An old `desktop-tab-order.json` is left alone and not read.
+  - **Several windows there**: each window's tabs in turn. **Several windows here**: a tab another window has on that machine isn't added to this one.
+  - **While it connects**, a tab the user moves to stays selected if it is still open there, and a project they open stays.
+  - **An older Shelbi there** gives its open projects, in its order when it has one, and no shells. A project that isn't open never gets a tab.
 
 ### 2.4 Saved state and migration
 
@@ -190,13 +197,13 @@ away: Vec<SavedMachineTabs>,      // { host: Option<String>, tabs: Vec<ProjectKe
 - `tabs` keeps meaning "the current machine's tabs", so an older build reading the file sees a valid one-machine window (it drops `away` on its next save, which is acceptable for a downgrade).
 - A list, not a map, so no host string (even one named `local`) collides with a reserved key.
 - **Migration of a #2325 mixed window**: a file with no `machine` field whose `tabs` mix machines is split on load: the current machine is the machine of `Slot.project` (the selected tab), else this Mac; that machine's tabs stay in `tabs`; each other machine's tabs go to `away` in their saved order. `selected` for an away set is its first tab. Pure function `window_state::split_by_machine`, unit-tested with today's saved shapes.
-- New tabs and shell tabs are never saved (unchanged).
+- New tabs are never saved. Shell tabs are, each machine's with its panes, and which of them are that machine's own (`far_shell_tabs`, `there`).
 
 ### 2.5 Restore when the remote can't be reached
 
 **Decision: restore the window onto its remote, in the connecting state, and never fall back to local by itself.** The window opens with that machine's saved tabs in the bar, the switcher showing the machine with a yellow dot, and the main area showing "Connecting to devbox…". If the connect fails, the dot turns red and the machine screen shows why, with its action and a secondary **Switch to This Mac**.
 
-Why: the window keeps the tabs the user left, nothing is silently rearranged, and local is one click away. This is #2325's pending-tab behaviour (an unreachable host never holds up the window) applied to a whole machine. Falling back to local with a notice would put the window's local set in front while its remote set waits, invisibly, for a connection nothing is retrying.
+Why: the window keeps the tabs the user left, nothing moves while it can't be reached, and local is one click away. This is #2325's pending-tab behaviour (an unreachable host never holds up the window) applied to a whole machine. Falling back to local with a notice would put the window's local set in front while its remote set waits, invisibly, for a connection nothing is retrying.
 
 At launch the registry connects each machine some restored window is on, once (single-flight), off the UI thread. Machines that were held but no window was on them are **not** reconnected; they show as hollow recents. So relaunch makes ssh connections only to machines a window needs.
 
@@ -254,7 +261,7 @@ At launch the registry connects each machine some restored window is on, once (s
 
 ### 3.3 Disconnect
 
-- **Disconnect** (row context menu in the switcher and the New tab, and the palette's "Disconnect from devbox") lets go of the machine: every window on it switches to this Mac (keeping its devbox set in `away`, so a reconnect restores it), the registry drops its `Arc`, the relay ends, the dot turns hollow. Far agents and sessions keep running. No confirmation is asked, since nothing is lost.
+- **Disconnect** (row context menu in the switcher and the New tab, and the palette's "Disconnect from devbox") lets go of the machine: every window on it switches to this Mac (keeping its devbox set in `away`; the next connect matches it to what is open there, 2.3), the registry drops its `Arc`, the relay ends, the dot turns hollow. Far agents and sessions keep running. No confirmation is asked, since nothing is lost.
 - Quitting the app is an implicit disconnect of everything (links drop with the process; `ControlPersist=600` keeps the ssh master around for up to 10 minutes, as today).
 
 ### 3.4 When the switcher shows
