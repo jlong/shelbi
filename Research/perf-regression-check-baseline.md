@@ -21,20 +21,39 @@ mac2: Mac14,2 (Apple M2), 8 cores, 16 GB, macOS 26.4 (25E246), on AC power. It w
 - On b08827c9: **PASS**.
 - `check.sh --self-test --only hub --before-hub <0.18.0>`: the reproduced regression fails its budget (193 starts/min against 3).
 - Hub memory: 10 to 17 MiB, flat over each window.
+- Re-run on Dec 31 at 0c9eb9c7 (`main` with #3176, load 4 to 6): **PASS**.
+  - local-1: 0 starts, 0.30% CPU;
+  - local-4: 0 starts, 1.00%;
+  - down-1: 6 starts/min, 0.27%;
+  - down-3: 2 relay starts/min, 6 starts/min, 0.57%.
+- The self-test, run against the v0.18.0 release downloaded from GitHub, **passed**: 193.7 starts/min against a budget of 3.
+  - Don't use `~/bin/shelbi` as the "before" build. It was replaced on Dec 30 by a `main` build that also reports 0.18.0 and has the fix. The self-test said so ("a reproduced regression wasn't caught", 0 starts).
 
-## Desktop, real window (Dec 29)
+## Desktop, real window
 
-From the `desktop-idle-cpu` task's own runs (`idle-cpu.sh`, 20 s settle, 20 s measured, load 7 to 35). "Before" is that branch with the looping animations put back to gpui's repeating `with_animation`.
+**Current budgets** come from `desktop-working-cpu`'s runs (#3176; `idle-cpu.sh 12 20`, unlocked Mac, Dec 31, load 2 to 5, one run each). With #3176, the system animates a working dot and the window draws nothing.
 
-| Scenario | Draws/s before | after | App CPU before | after |
-|---|---|---|---|---|
-| quiet | - | 0 | - | 1.05% (load 29) |
-| working (the dot breathes) | 59.7 | 12.0 | 21.3% | 6.7% |
-| 2 windows, working | 84.2 | 39.5 | 38.7% | 19.6% |
-| working, window in the background | 23.2 | 8.6 | 13.6% | 3.8% |
-| hidden output (Issues board shown) | 0 | 0 | 1.59% | 1.59% |
+| Scenario | App CPU | Draws/s | Budget (CPU, draws) |
+|---|---|---|---|
+| quiet | 0.50% | 0 | 1%, 1/s |
+| working | 0.60% | 0 | 1%, 1/s |
+| 2 windows, working | 0.50% | 0 | 1.5%, 2/s |
+| hidden output (Issues board shown) | 0.90% | 0 | 1.5%, 2/s |
 
-The desktop budgets are set from these runs. The `working` draw budget is 20/s: the fix measures 12 and the regression 60.
+**History**, the regressions the draw budgets catch:
+
+| Scenario | Before desktop-idle-cpu | Before desktop-working-cpu | Now |
+|---|---|---|---|
+| working: draws/s | 59.7 | 12.0 | 0 |
+| working: CPU | 21.3% | 4.3 to 6.7% | 0.6% |
+| 2 windows: draws/s | 84.2 | 20.6 | 0 |
+
+- The Dec 29 figures are from `desktop-idle-cpu`'s runs (load 7 to 35). The Dec 31 figures are from `desktop-working-cpu`'s runs.
+- `check.sh --self-test --only desktop` brings each regression back in a `bench` build:
+  - `SHELBI_BENCH_REGRESS=vsync-loop`: no layers, a per-vsync loop;
+  - `SHELBI_BENCH_REGRESS=no-layers`: gpui draws each breath.
+  - Each must fail the working draw budget (1/s).
+- The working CPU budget (1%) is the one to tighten next.
 
 ## Active (Dec 30)
 
@@ -49,13 +68,13 @@ The desktop budgets are set from these runs. The `working` draw budget is 20/s: 
 
 ## Not yet verified
 
-- The desktop and active suites through `check.sh`, and `--self-test` on the desktop (`SHELBI_BENCH_REGRESS=vsync-loop`). mac2's screen was locked through most of the task, and on a locked screen the Chat view never attaches (it attaches once its window lays out). `check.sh` reports those runs as INCOMPLETE with that reason. With the screen unlocked, run:
+- The desktop and active suites through `check.sh`, and `--self-test` on the desktop (both knobs). mac2's screen was locked through most of the task, and on a locked screen the Chat view never attaches (it attaches once its window lays out). `check.sh` reports those runs as INCOMPLETE with that reason. With the screen unlocked, run:
 
   ```
   scripts/perf/check.sh --only desktop --only active
   scripts/perf/check.sh --self-test --only desktop
   ```
 
-  Then record the medians here and tighten the provisional budgets.
+  Then record the medians and the load here, taken while the machine is quiet, and tighten the provisional budgets.
 - `app_spawns_per_min` for the quiet app: interposed, but not measured on a visible window.
 - A remote that comes back (reconnect latency). The fake remote can only fail; a reachable fake needs a far `shelbi` under a scratch home, as the hub-idle-cpu profile did. The controlled failure case (`down-1`, `down-3`) covers the backoff class.
