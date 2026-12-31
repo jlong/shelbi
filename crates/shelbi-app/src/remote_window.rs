@@ -62,12 +62,12 @@ use crate::source::remote::{RelayLink, RemoteSource};
 use crate::source::{ProjectHandle, ProjectLink};
 
 /// Which window a remote session opens in.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RemoteOpen {
     /// The full main window, for a host running exactly this build. The
     /// listing it was decided on lists the host's projects (the window's
     /// project switcher) and their display names.
-    Native(RemoteListing),
+    Native(Box<RemoteListing>),
     /// The far TUI in a terminal (today's window), with the line saying why
     /// when the native one was wanted but the host can't have it.
     Terminal { notice: Option<String> },
@@ -83,7 +83,7 @@ pub fn choose(host: &str, listing: impl FnOnce() -> Result<RemoteListing, Remote
         Ok(listing) => {
             let decision = listing.window_decision();
             if decision.is_native() {
-                RemoteOpen::Native(listing)
+                RemoteOpen::Native(Box::new(listing))
             } else {
                 RemoteOpen::Terminal {
                     notice: decision.notice(host),

@@ -209,20 +209,25 @@ impl ShelbiWindow {
             self.look_again(at, id, window, cx);
             return;
         }
+        // On another machine it ended there, by itself or with that machine:
+        // nothing starts in its place.
+        let is_gone = matches!((&machine, &restored), (PaneMachine::Remote(_), Restored::Gone(_)));
+        if set.is_shell_tab() && is_gone {
+            self.pane_closes(at, id, window, cx);
+            cx.notify();
+            return;
+        }
         match pane_store::outcome_in(set.layout.tab(), &launch, restored) {
             Outcome::Attach => self.start_pane(at, id, launch, false, None, window, cx),
             Outcome::Close => self.pane_closes(at, id, window, cx),
             Outcome::Card(ended) => self.start_pane(at, id, launch, false, Some(ended), window, cx),
             // A shell tab's shell whose session is gone: a fresh one where
             // it last was (`restore-session`).
-            Outcome::Recreate => match machine {
-                PaneMachine::Local => {
-                    let home = shelbi_core::home_dir();
-                    let fresh = pane_store::fresh_launch(&launch, cwd.as_deref(), home.as_deref());
-                    self.start_pane(at, id, fresh, true, None, window, cx);
-                }
-                PaneMachine::Remote(far) => self.recreate_far_shell(at, id, far, launch, window, cx),
-            },
+            Outcome::Recreate => {
+                let home = shelbi_core::home_dir();
+                let fresh = pane_store::fresh_launch(&launch, cwd.as_deref(), home.as_deref());
+                self.start_pane(at, id, fresh, true, None, window, cx);
+            }
         }
         // Its page may be one that is gone, waiting for the last answer.
         if self.panes.get(at).is_some_and(|set| set.restoring.is_empty()) {
@@ -364,6 +369,7 @@ impl ShelbiWindow {
                     layout,
                     cwds,
                     selected: self.on_shell_tab() && self.shell.as_deref() == Some(id.as_str()),
+                    there: tab.there().clone(),
                 };
                 saved.push((id.clone(), tab));
             }
@@ -483,7 +489,9 @@ impl ShelbiWindow {
         if let Some(id) = selected.or(first).filter(|_| blank) {
             self.show_shell(&id, window, cx);
         }
+        self.match_tabs(window, cx);
         self.wake_far_shells(window, cx);
+        self.note_waiting(cx);
     }
 
     /// The tabs `machine` has waiting here while the window is on another

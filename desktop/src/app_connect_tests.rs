@@ -2,7 +2,7 @@
 //! palette's and the menu's Connect to Remote Session… both run the
 //! registry's command, which opens the one dialog over the window; it is
 //! modal (⌘W cancels it, keys stay in it). What a connection opens is
-//! `app_tab_order_tests`'.
+//! `app_remote_match_tests`'.
 //!
 //! The window is the smoke test's headless one ([`Harness`]); the dialog runs
 //! against the foundation's `FakeRemote`, with no recent list.

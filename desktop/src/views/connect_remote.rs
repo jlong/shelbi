@@ -534,7 +534,7 @@ impl ConnectDialog {
     /// `host`'s listing came: go on to connect, or say what's wrong.
     fn listed(&mut self, host: &str, answer: Result<RemoteListing, RemoteError>, window: &mut Window, cx: &mut Context<Self>) {
         let selected = match &answer {
-            Ok(listing) => crate::app::project_to_land_on(host, listing, cx),
+            Ok(listing) => crate::app::project_to_land_on(listing),
             Err(error) => {
                 tracing::info!(host, %error, "no listing for the Connect dialog");
                 None

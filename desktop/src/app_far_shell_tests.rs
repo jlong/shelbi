@@ -16,7 +16,8 @@ use gpui::{Modifiers, TestAppContext};
 use shelbi_app::command::CommandRegistry;
 use shelbi_app::launch::machines::{MachineId, MachineStatus, RECONNECT_GRACE};
 use shelbi_app::panes::remote::FarPlace;
-use shelbi_app::panes::{LaunchKind, PaneCommand, PaneId};
+use shelbi_app::launch::{RemoteShell, RemoteTab};
+use shelbi_app::panes::{Layout, LaunchKind, PaneCommand, PaneContent, PaneId, PaneLaunch};
 
 use super::machine_tests::{far_key, machines, open_far_in, reg, status_of, tick, watch_with_clock, FAR};
 use super::new_tab_tests::{click, launch_deps};
@@ -812,43 +813,254 @@ fn the_far_shells_of_a_tab_that_doesnt_read_are_attached_to_again(cx: &mut TestA
     rig.nothing_here();
 }
 
+/// Its machine restarted, or it was closed there: nothing starts in its
+/// place, and the tab goes.
 #[gpui::test]
-fn a_far_shell_whose_session_is_gone_starts_afresh_there(cx: &mut TestAppContext) {
+fn a_far_shell_whose_session_is_gone_is_left_out(cx: &mut TestAppContext) {
     let (rig, h) = setup(cx, "fq");
-    let id = open_one(cx, h);
-    let name = rig.panes().names()[0].clone();
-    let was = PathBuf::from("/srv/notes");
-    update(cx, h, |w, _, cx| {
-        let pane = w.panes[&PaneHome::shell(&id)].layout().focused().clone();
-        w.note_pane_cwds(vec![(PaneHome::shell(&id), pane, PathBuf::from("/srv/notes"))], cx)
-    });
-    let saved = {
-        // As the last round of asking left it.
-        let mut saved = slot(cx, h);
-        for dir in saved.state.far_shell_tabs[0].cwds.values_mut() {
-            *dir = was.clone();
-        }
-        saved
-    };
+    open_one(cx, h);
+    let kept = open_one(cx, h);
+    split(cx, h, PaneCommand::SplitRight);
+    live(cx, h, &kept, 2);
+    let names = rig.panes().names();
+    let saved = slot(cx, h);
     quit(cx, h);
-    // The machine restarts.
-    rig.panes().kill(&name);
-    settle(cx, "the session's end", |_| rig.panes().running().is_empty());
+    rig.panes().kill(&names[0]);
+    rig.panes().kill(&names[1]);
+    settle(cx, "the sessions' end", |_| rig.panes().running().len() == 1);
 
     let h = relaunch(cx, &rig, saved);
-    settle(cx, "a fresh shell", |cx| {
+    settle(cx, "what still runs", |cx| {
         draw(cx, h);
         let tabs = shell_tabs(cx, h);
         tabs.len() == 1 && phases(cx, h, &tabs[0]) == [SessionPhase::Live]
     });
-    assert_eq!(rig.panes().names(), [name.clone(), name], "under its name");
-    assert_eq!(
-        rig.placed().last().unwrap().1,
-        FarPlace::Folder { dirs: vec![was.clone(), FAR_HOME.into()] },
-        "that machine finds the folder"
-    );
-    assert_eq!(rig.panes().dirs()[1], was);
+    assert_eq!(rig.panes().names(), names, "none started");
+    assert_eq!(rig.panes().running(), names[2..]);
+    assert_eq!(rig.placed().len(), 2, "no folder asked for");
     rig.nothing_here();
+}
+
+// ----- the shells open there ----------------------------------------------------------------------
+
+/// A shell tab of the app on devbox, `label`led, with a pane for each of its
+/// `n` sessions; and a client of each, as that app is.
+fn theirs(rig: &Rig, label: &str, n: usize) -> (RemoteShell, Vec<shelbi_client::Connection>) {
+    let pane = || {
+        let dir = PathBuf::from(FAR_HOME);
+        Layout::shell_tab(PaneContent::Session(PaneLaunch { kind: LaunchKind::Shell, dir }))
+    };
+    let layout = (1..n).fold(pane(), |layout, _| layout.beside(pane()).unwrap()).save();
+    let ids: Vec<PaneId> = layout.sessions().cloned().collect();
+    let clients = ids.iter().map(|id| rig.panes().open_there(id, 90)).collect();
+    let shell = RemoteShell { session: ids[0].clone(), label: label.into(), named: Some(false), layout };
+    (shell, clients)
+}
+
+fn project_tab(name: &str) -> RemoteTab {
+    RemoteTab::Project(name.into())
+}
+
+fn shell_tab(shell: &RemoteShell) -> RemoteTab {
+    RemoteTab::Shell(shell.session.clone())
+}
+
+/// A window on alpha, and devbox with ten projects, not connected yet.
+fn not_connected(cx: &mut TestAppContext, tag: &str) -> (Rig, Win) {
+    let (rig, h) = setup(cx, tag);
+    let names = ["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "far"];
+    rig.far.remote.add_host(HOST, crate::remote_fixture::USER, &names.map(|n| (n, "~/Workspaces/far")));
+    disconnect(cx);
+    (rig, h)
+}
+
+fn disconnect(cx: &mut TestAppContext) {
+    let machines = machines(cx);
+    cx.update(|cx| machines.update(cx, |r, cx| r.disconnect(HOST, cx)));
+    cx.run_until_parked();
+}
+
+fn connect(cx: &mut TestAppContext, h: Win) {
+    update(cx, h, |w, window, cx| w.pick_from_switcher(devbox(), window, cx));
+    draw(cx, h);
+}
+
+fn labels(cx: &mut TestAppContext, h: Win) -> Vec<String> {
+    read(cx, h, |w, _| {
+        let label = |id: &String| w.shells.get(id).map_or(id.clone(), |tab| tab.label().to_string());
+        w.tabs.order().iter().map(label).collect()
+    })
+}
+
+#[gpui::test]
+fn a_connect_shows_the_three_projects_and_two_shells_open_there(cx: &mut TestAppContext) {
+    let (rig, h) = not_connected(cx, "ga");
+    let (one, one_there) = theirs(&rig, "zsh", 1);
+    let (two, two_there) = theirs(&rig, "logs", 2);
+    let tabs = [project_tab("a7"), shell_tab(&one), project_tab("far"), shell_tab(&two), project_tab("a2")];
+    rig.far.remote.set_far_tabs(HOST, &[one, two.clone()], &tabs, Some(shell_tab(&two)));
+    let names = rig.panes().names();
+    connect(cx, h);
+    assert_eq!(labels(cx, h), ["devbox:a7", "zsh", "devbox:far", "logs", "devbox:a2"]);
+    let [first, second] = shell_tabs(cx, h).try_into().unwrap();
+    assert!(read(cx, h, |w, _| w.shows(&second)), "the tab selected there");
+    live(cx, h, &second, 2);
+    assert_eq!(rig.panes().names(), names, "attached: no session started");
+    rig.nothing_here();
+
+    // The tab behind has attached as well, or waits to be drawn: either way
+    // its session is the size its own user has it.
+    assert_eq!(one_there[0].info().unwrap().cols, 90, "{first}");
+
+    // One session: typed here it shows there, and the other way round.
+    let pane = read(cx, h, |w, _| w.shown_panes().unwrap().layout().focused().clone());
+    let ids: Vec<PaneId> = two.layout.sessions().cloned().collect();
+    let there = &two_there[ids.iter().position(|id| *id == pane).unwrap()];
+    keys(cx, h, "h e r e");
+    settle(cx, "what was typed here", |cx| {
+        draw(cx, h);
+        there.snapshot(None).unwrap().text.contains("here")
+    });
+    there.input(b"there").unwrap();
+    settle(cx, "what was typed there", |cx| {
+        draw(cx, h);
+        read(cx, h, |w, cx| {
+            let view = &w.shown_panes().unwrap().sessions[&pane].view;
+            view.read(cx).pane().is_some_and(|t| t.read(cx).terminal_text().contains("herethere"))
+        })
+    });
+}
+
+/// Disconnected, changed there, connected again. A shell opened from here
+/// runs on there but isn't in its app: it comes after the rest while it runs,
+/// and not once it was closed here.
+#[gpui::test]
+fn the_next_connect_shows_the_shells_open_there_then(cx: &mut TestAppContext) {
+    let (rig, h) = not_connected(cx, "gb");
+    let (one, _one) = theirs(&rig, "one", 1);
+    let (two, _two) = theirs(&rig, "two", 1);
+    let set = |shells: &[&RemoteShell], tabs: &[RemoteTab]| {
+        let shells: Vec<RemoteShell> = shells.iter().map(|s| (*s).clone()).collect();
+        rig.far.remote.set_far_tabs(HOST, &shells, tabs, tabs.first().cloned());
+    };
+    set(&[&one, &two], &[shell_tab(&one), project_tab("far"), shell_tab(&two)]);
+    connect(cx, h);
+    assert_eq!(labels(cx, h), ["one", "devbox:far", "two"]);
+    let first = shell_tabs(cx, h)[0].clone();
+    live(cx, h, &first, 1);
+    let mine = open_one(cx, h);
+    let closed = open_one(cx, h);
+    let names = rig.panes().names();
+    disconnect(cx);
+    update(cx, h, |w, window, cx| w.close_shell_tab(&closed, window, cx));
+    assert_eq!(rig.panes().running().len(), 4, "it ends when devbox is back");
+
+    // two was closed there, one is last now, and a5 is open.
+    rig.panes().kill(&names[1]);
+    set(&[&one], &[project_tab("a5"), project_tab("far"), shell_tab(&one)]);
+    connect(cx, h);
+    assert_eq!(labels(cx, h), ["devbox:a5", "devbox:far", "one", "bash"]);
+    assert_eq!(shell_tabs(cx, h), [first.clone(), mine.clone()], "each in the tab it had");
+    assert!(read(cx, h, |w, _| w.shows("devbox:a5")));
+    for id in [&first, &mine] {
+        update(cx, h, |w, window, cx| w.switch_to(id, window, cx));
+        live(cx, h, id, 1);
+    }
+    settle(cx, "the closed one's end", |_| rig.panes().running().len() == 2);
+    assert_eq!(rig.panes().names(), names, "none started again");
+
+    // The machine drops theirs: it goes from here, and still runs.
+    disconnect(cx);
+    set(&[], &[project_tab("far")]);
+    connect(cx, h);
+    assert_eq!(tabs_of(cx, h), ["devbox:far", mine.as_str()]);
+    assert_eq!(rig.panes().running().len(), 2, "leaving a tab out ends nothing");
+}
+
+/// Closed here while devbox is away, and still in its app: it doesn't come
+/// back before its end reaches it.
+#[gpui::test]
+fn a_shell_of_theirs_closed_here_doesnt_come_back(cx: &mut TestAppContext) {
+    let (rig, h) = not_connected(cx, "gc");
+    let (one, _one) = theirs(&rig, "one", 1);
+    let tabs = [project_tab("far"), shell_tab(&one)];
+    rig.far.remote.set_far_tabs(HOST, std::slice::from_ref(&one), &tabs, None);
+    connect(cx, h);
+    let id = shell_tabs(cx, h).pop().unwrap();
+    disconnect(cx);
+    update(cx, h, |w, window, cx| w.close_shell_tab(&id, window, cx));
+    connect(cx, h);
+    assert_eq!(tabs_of(cx, h), ["devbox:far"]);
+    settle(cx, "its end", |_| rig.panes().running().is_empty());
+}
+
+/// A restart: the saved shells show at once, then match, attached to the
+/// sessions they were.
+#[gpui::test]
+fn a_restart_attaches_to_the_shells_open_there(cx: &mut TestAppContext) {
+    let (rig, h) = not_connected(cx, "gd");
+    let (one, _one) = theirs(&rig, "one", 1);
+    let (two, _two) = theirs(&rig, "two", 1);
+    let order = [shell_tab(&one), project_tab("far")];
+    rig.far.remote.set_far_tabs(HOST, std::slice::from_ref(&one), &order, Some(shell_tab(&one)));
+    connect(cx, h);
+    let id = shell_tabs(cx, h).pop().unwrap();
+    live(cx, h, &id, 1);
+    split(cx, h, PaneCommand::SplitRight);
+    live(cx, h, &id, 2);
+    let names = rig.panes().names();
+    let saved = slot(cx, h);
+    assert_eq!(saved.state.far_shell_tabs[0].there.len(), 1, "which are devbox's own");
+    quit(cx, h);
+
+    let order = [project_tab("a3"), shell_tab(&two), shell_tab(&one)];
+    rig.far.remote.set_far_tabs(HOST, &[one, two], &order, Some(order[2].clone()));
+    let h = relaunch(cx, &rig, saved);
+    assert_eq!(read(cx, h, |w, _| w.tabs.order().len()), 2, "as saved until it connects");
+    settle(cx, "devbox", |cx| labels(cx, h) == ["devbox:a3", "two", "one"]);
+    let back = shell_tabs(cx, h).pop().unwrap();
+    assert!(read(cx, h, |w, _| w.shows(&back)));
+    live(cx, h, &back, 2);
+    assert_eq!(rig.panes().names(), names, "with the pane split from here, none started again");
+}
+
+/// Two windows on devbox: a shell of its app is in one of them.
+#[gpui::test]
+fn a_second_window_there_has_none_of_the_firsts_shells(cx: &mut TestAppContext) {
+    let (rig, h) = not_connected(cx, "ge");
+    let (one, _one) = theirs(&rig, "one", 1);
+    let tabs = [project_tab("far"), shell_tab(&one)];
+    rig.far.remote.set_far_tabs(HOST, &[one], &tabs, None);
+    connect(cx, h);
+    let b = open_at(cx, &rig.f, "alpha", 1, frame(1000.0, 0.0), &["alpha"]);
+    connect(cx, b);
+    assert_eq!(tabs_of(cx, b), [NEW_TAB]);
+    assert_eq!(shell_tabs(cx, h).len(), 1);
+}
+
+/// Closing the window, or quitting with nothing to restore, ends the shells
+/// opened from here and none that devbox's own app has open.
+#[gpui::test]
+fn a_window_that_goes_leaves_the_shells_open_there(cx: &mut TestAppContext) {
+    let (rig, h) = not_connected(cx, "gf");
+    cx.update(|cx| cx.on_window_closed(|cx, id| window_closed(id, cx)).detach());
+    let (one, _one) = theirs(&rig, "one", 1);
+    let tabs = [shell_tab(&one), project_tab("far")];
+    rig.far.remote.set_far_tabs(HOST, &[one], &tabs, Some(tabs[0].clone()));
+    connect(cx, h);
+    let id = shell_tabs(cx, h).pop().unwrap();
+    live(cx, h, &id, 1);
+    let theirs = rig.panes().names();
+    open_one(cx, h);
+    cx.update(|cx| cx.global_mut::<Shell>().fresh = true);
+    update(cx, h, |w, _, cx| w.quit_panes(cx));
+    settle(cx, "the end of the one opened here", |_| rig.panes().running() == theirs);
+    cx.update(|cx| cx.global_mut::<Shell>().fresh = false);
+
+    open_at(cx, &rig.f, "alpha", 1, frame(1000.0, 0.0), &["alpha"]);
+    open_one(cx, h);
+    update(cx, h, |_, window, _| window.remove_window());
+    settle(cx, "the end of the other", |_| rig.panes().running() == theirs);
 }
 
 /// "Remote unreachable at launch": the tab stays, on the machine screen;

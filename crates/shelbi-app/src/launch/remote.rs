@@ -241,9 +241,16 @@ pub struct FakeRemote {
     tab_orders: std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
     /// The project selected in each host's own app, where it says.
     selected_tabs: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// The tabs of each host's own app with its shells, where it says.
+    open_tabs: std::sync::Mutex<std::collections::HashMap<String, FakeTabs>>,
     /// Hosts whose `shelbi` is the copy Shelbi manages there.
     managed: std::sync::Mutex<std::collections::HashSet<String>>,
 }
+
+/// What [`FakeRemote::set_far_tabs`] was given: the shells, the order and the
+/// selected tab.
+#[cfg(any(test, feature = "test-support"))]
+type FakeTabs = (Vec<super::RemoteShell>, Vec<super::RemoteTab>, Option<super::RemoteTab>);
 
 #[cfg(any(test, feature = "test-support"))]
 type FakeHost = Result<(String, Vec<RemoteSession>), RemoteError>;
@@ -387,6 +394,29 @@ impl FakeRemote {
         self.selected_tabs.lock().unwrap_or_else(|p| p.into_inner()).insert(host.to_string(), name.to_string());
     }
 
+    /// `host`'s listing says its own app has these `tabs`, shells too, with
+    /// `selected` selected ([`super::RemoteListing::open_tabs`]), and marks
+    /// exactly their projects open. Unset, it says nothing of shells, as an
+    /// older Shelbi.
+    pub fn set_far_tabs(
+        &self,
+        host: &str,
+        shells: &[super::RemoteShell],
+        tabs: &[super::RemoteTab],
+        selected: Option<super::RemoteTab>,
+    ) {
+        {
+            let mut open = self.open.lock().unwrap_or_else(|p| p.into_inner());
+            open.retain(|(h, _)| h != host);
+            open.extend(tabs.iter().filter_map(|tab| match tab {
+                super::RemoteTab::Project(name) => Some((host.to_string(), name.clone())),
+                super::RemoteTab::Shell(_) => None,
+            }));
+        }
+        let theirs = (shells.to_vec(), tabs.to_vec(), selected);
+        self.open_tabs.lock().unwrap_or_else(|p| p.into_inner()).insert(host.to_string(), theirs);
+    }
+
     /// How many times `host` was asked for its listing.
     pub fn listings(&self, host: &str) -> usize {
         self.listed.lock().unwrap_or_else(|p| p.into_inner()).iter().filter(|h| *h == host).count()
@@ -481,6 +511,11 @@ impl RemoteConnector for FakeRemote {
             .cloned()
             .unwrap_or_else(|| (env!("CARGO_PKG_VERSION").to_string(), Some(super::NativeCapability::current())));
         let open = self.open.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let tabs = self.open_tabs.lock().unwrap_or_else(|p| p.into_inner()).get(&host).cloned();
+        let (shells, open_tabs, open_selected) = match tabs {
+            Some((shells, tabs, selected)) => (shells, Some(tabs), selected),
+            None => (Vec::new(), None, None),
+        };
         Ok(super::RemoteListing {
             protocol: super::ssh::REMOTE_PROTOCOL,
             version,
@@ -497,6 +532,9 @@ impl RemoteConnector for FakeRemote {
                 .collect(),
             tab_order: self.tab_orders.lock().unwrap_or_else(|p| p.into_inner()).get(&host).cloned(),
             selected_tab: self.selected_tabs.lock().unwrap_or_else(|p| p.into_inner()).get(&host).cloned(),
+            shells,
+            open_tabs,
+            open_selected,
             native,
             binary: self
                 .managed

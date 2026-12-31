@@ -1,16 +1,18 @@
 //! The part of the desktop app's window file that other programs read: which
-//! project tabs each window has, on which machine.
+//! tabs each window has, on which machine.
 //!
 //! The app writes `~/.shelbi/desktop-windows.json` (its `window_state`
 //! module, whose saved sets are this module's [`SavedMachineTabs`]). `shelbi
 //! remote list --json` reads this machine's own tabs from it ([`own_tabs`]),
-//! so a window on another machine shows this one's projects in the order they
-//! have here, on the one selected here.
+//! so a window on another machine shows this one's projects and shells in the
+//! order they have here, on the one selected here.
 
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use super::ssh::{RemoteShell, RemoteTab};
+use crate::panes::SavedLayout;
 use crate::source::ProjectKey;
 
 /// The desktop app's window slots, under the Shelbi home.
@@ -49,10 +51,40 @@ struct WindowTabs {
     tabs: Vec<ProjectKey>,
     /// Those of the machines it isn't on.
     away: Vec<SavedMachineTabs>,
+    /// This machine's shell tabs, each read by itself ([`OwnShell`]): one
+    /// that doesn't read costs only that one.
+    shell_tabs: Vec<serde_json::Value>,
 }
 
-/// This machine's projects as its own desktop app has them.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// A shell tab, as the app's `SavedShellTab` writes it.
+#[derive(Debug, Deserialize)]
+struct OwnShell {
+    /// Its place among its set's tabs, shells included.
+    index: usize,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    named: Option<bool>,
+    /// Set in a file from before remote shells, for one opened in a window
+    /// on a remote: it runs here all the same, with no place among the tabs.
+    #[serde(default)]
+    set: Option<String>,
+    layout: SavedLayout,
+    #[serde(default)]
+    selected: bool,
+}
+
+impl OwnShell {
+    /// It as the listing has it: named by the first session in its layout
+    /// (`None`: it runs none).
+    fn listed(self) -> Option<RemoteShell> {
+        let session = self.layout.sessions().next()?.clone();
+        Some(RemoteShell { session, label: self.label, named: self.named, layout: self.layout })
+    }
+}
+
+/// This machine's projects and shells as its own desktop app has them.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct OwnTabs {
     /// The names of its windows' local tabs, one window after another. A
     /// window away on another machine counts too, by the set it left here.
@@ -61,6 +93,14 @@ pub struct OwnTabs {
     pub order: Option<Vec<String>>,
     /// The one selected: the first window's that has a project here selected.
     pub selected: Option<String>,
+    /// The same tabs with the shells in their places between the projects.
+    /// `None` when there is neither.
+    pub tabs: Option<Vec<RemoteTab>>,
+    /// The tab selected, a shell's too: the first window's that has one here
+    /// selected.
+    pub shown: Option<RemoteTab>,
+    /// Those shells. Whether they still run isn't looked at.
+    pub shells: Vec<RemoteShell>,
 }
 
 /// [`OwnTabs`] from the app's file.
@@ -76,17 +116,60 @@ pub fn own_tabs_in(path: &Path) -> OwnTabs {
     let is_own = |key: &&ProjectKey| key.is_local() && !key.name.starts_with('/');
     let mut names: Vec<String> = Vec::new();
     let mut selected = None;
-    for window in file.slots.iter().filter(|w| w.open) {
+    let mut tabs: Vec<RemoteTab> = Vec::new();
+    let mut shown = None;
+    let mut shells: Vec<RemoteShell> = Vec::new();
+    for window in file.slots.into_iter().filter(|w| w.open) {
         let left_here = || window.away.iter().filter(|set| set.host.is_none());
+        let mut own: Vec<String> = Vec::new();
         for key in window.tabs.iter().chain(left_here().flat_map(|set| &set.tabs)).filter(is_own) {
-            if !names.contains(&key.name) {
-                names.push(key.name.clone());
+            if !own.contains(&key.name) {
+                own.push(key.name.clone());
             }
         }
-        let shown = window.project.iter().chain(left_here().filter_map(|set| set.selected.as_ref()));
-        selected = selected.or_else(|| shown.into_iter().find(is_own).map(|key| key.name.clone()));
+        let is_selected = window.project.iter().chain(left_here().filter_map(|set| set.selected.as_ref()));
+        let project = is_selected.into_iter().find(is_own).map(|key| key.name.clone());
+
+        // `None` holds the place of a shell that doesn't read, for those
+        // after it.
+        let mut places: Vec<Option<RemoteTab>> = own.iter().cloned().map(RemoteTab::Project).map(Some).collect();
+        let mut shell_shown = None;
+        for value in window.shell_tabs {
+            let place = value.get("index").and_then(serde_json::Value::as_u64);
+            let shell = serde_json::from_value::<OwnShell>(value).ok();
+            let (index, is_shown) = match &shell {
+                Some(shell) if shell.set.is_some() => (usize::MAX, false),
+                Some(shell) => (shell.index, shell.selected),
+                None => (place.map_or(usize::MAX, |at| at as usize), false),
+            };
+            let tab = shell.and_then(OwnShell::listed).filter(|s| !shells.iter().any(|had| had.session == s.session));
+            let entry = tab.as_ref().map(|s| RemoteTab::Shell(s.session.clone()));
+            if is_shown {
+                shell_shown = shell_shown.or_else(|| entry.clone());
+            }
+            places.insert(index.min(places.len()), entry);
+            shells.extend(tab);
+        }
+        for tab in places.into_iter().flatten() {
+            if !tabs.contains(&tab) {
+                tabs.push(tab);
+            }
+        }
+        shown = shown.or(shell_shown).or_else(|| project.clone().map(RemoteTab::Project));
+        selected = selected.or(project);
+        for name in own {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
     }
-    OwnTabs { order: (!names.is_empty()).then_some(names), selected }
+    OwnTabs {
+        order: (!names.is_empty()).then_some(names),
+        selected,
+        tabs: (!tabs.is_empty()).then_some(tabs),
+        shown,
+        shells,
+    }
 }
 
 #[cfg(test)]
@@ -168,5 +251,77 @@ mod tests {
         assert_eq!(order_of(r#"{"slots": {"a": 1}}"#), None, "a newer shape");
         assert_eq!(order_of(r#"{"windows": []}"#), None);
         assert_eq!(order_of(r#"{"slots": [{"open": true}]}"#), None);
+    }
+
+    /// A shell tab at `index` whose pane is `id`, as the app saves it.
+    fn shell(index: usize, id: &str, rest: &str) -> String {
+        format!(
+            r#"{{"index": {index}, "label": "zsh", "named": false, {rest}
+                "layout": {{"root": "{id}", "panes": {{"{id}": {{"kind": "shell", "dir": "/src"}}}}, "focused": "{id}"}}}}"#
+        )
+    }
+
+    /// The combined order, a shell as `$` and its session.
+    fn all(file: &str) -> (Vec<String>, Option<String>) {
+        let say = |tab: &RemoteTab| match tab {
+            RemoteTab::Project(name) => name.clone(),
+            RemoteTab::Shell(session) => format!("${session}"),
+        };
+        let own = tabs_of(file);
+        (own.tabs.iter().flatten().map(say).collect(), own.shown.as_ref().map(say))
+    }
+
+    #[test]
+    fn shells_have_their_places_between_the_projects() {
+        let file = format!(
+            r#"{{"slots": [
+                {{"open": true, "project": null, "tabs": ["web", "api"], "shell_tabs": [{}, {}]}},
+                {{"open": false, "tabs": [], "shell_tabs": [{}]}},
+                {{"open": true, "project": "docs", "tabs": ["docs"], "shell_tabs": [{}]}}
+            ]}}"#,
+            shell(1, "aaaaaaaa", ""),
+            shell(3, "bbbbbbbb", r#""selected": true,"#),
+            shell(0, "cccccccc", ""),
+            shell(0, "dddddddd", ""),
+        );
+        let (tabs, shown) = all(&file);
+        assert_eq!(tabs, ["web", "$aaaaaaaa", "api", "$bbbbbbbb", "$dddddddd", "docs"]);
+        assert_eq!(shown.as_deref(), Some("$bbbbbbbb"));
+        let own = tabs_of(&file);
+        let sessions: Vec<&str> = own.shells.iter().map(|s| s.session.as_str()).collect();
+        assert_eq!(sessions, ["aaaaaaaa", "bbbbbbbb", "dddddddd"]);
+        assert_eq!((own.shells[0].label.as_str(), own.shells[0].named), ("zsh", Some(false)));
+        // What an older client reads has the projects only.
+        assert_eq!(own.order, names(&["web", "api", "docs"]));
+        assert_eq!(own.selected.as_deref(), Some("docs"));
+    }
+
+    #[test]
+    fn a_window_away_on_a_remote_leaves_its_shells_here_too() {
+        let far = shell(0, "ffffffff", r#""set": "devbox","#);
+        let file = format!(
+            r#"{{"slots": [{{"open": true, "machine": "devbox",
+                "project": {{"host": "devbox", "name": "far"}}, "tabs": [{{"host": "devbox", "name": "far"}}],
+                "away": [{{"tabs": ["web", "api"], "selected": "api"}}],
+                "shell_tabs": [{}], "far_shell_tabs": [{far}]}}]}}"#,
+            shell(1, "aaaaaaaa", ""),
+        );
+        assert_eq!(all(&file), (vec!["web".into(), "$aaaaaaaa".into(), "api".into()], Some("api".into())));
+    }
+
+    #[test]
+    fn a_shell_that_doesnt_read_costs_only_itself() {
+        let file = format!(
+            r#"{{"slots": [{{"open": true, "tabs": ["web", "api"],
+                "shell_tabs": [{{"index": 0, "layout": {{"kind": "hologram"}}}}, {}]}}]}}"#,
+            shell(2, "aaaaaaaa", ""),
+        );
+        assert_eq!(all(&file).0, ["web", "$aaaaaaaa", "api"], "the next one keeps its place");
+        // Only a shell open: there is no order of projects to give.
+        let own = tabs_of(&format!(r#"{{"slots": [{{"open": true, "shell_tabs": [{}]}}]}}"#, shell(0, "aaaaaaaa", "")));
+        assert_eq!((own.order, own.tabs.map(|t| t.len())), (None, Some(1)));
+        // A pane still choosing runs nothing.
+        let choosing = shell(0, "aaaaaaaa", "").replace(r#""kind": "shell""#, r#""kind": "choosing""#);
+        assert_eq!(tabs_of(&format!(r#"{{"slots": [{{"open": true, "shell_tabs": [{choosing}]}}]}}"#)), OwnTabs::default());
     }
 }

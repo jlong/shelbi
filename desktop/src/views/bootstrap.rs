@@ -1890,6 +1890,9 @@ mod tests {
                 }],
                 tab_order: None,
                 selected_tab: None,
+                shells: Vec::new(),
+                open_tabs: None,
+                open_selected: None,
                 native: Some(shelbi_app::launch::NativeCapability::current()),
                 binary: None,
             };

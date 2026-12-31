@@ -14,7 +14,7 @@
 //! over a file the user never sees. Only a tab with no pane left to name is
 //! left out whole.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 
 use serde::de::DeserializeOwned;
@@ -151,6 +151,7 @@ impl Reader {
             .flatten()
             .filter_map(|(id, dir)| Some((PaneId::parse(id)?, dir.as_str()?.into())))
             .collect();
+        let there: BTreeSet<PaneId> = part(raw, "there").unwrap_or_default();
         let layouts = match read_layout(raw) {
             Ok(layout) => vec![layout],
             Err(_) => self.side_by_side(raw, &cwds),
@@ -161,6 +162,7 @@ impl Reader {
             named: part(raw, "named"),
             set: set.clone(),
             cwds: cwds.iter().filter(|(id, _)| layout.panes.contains_key(*id)).map(|(id, d)| (id.clone(), d.clone())).collect(),
+            there: there.iter().filter(|id| layout.panes.contains_key(*id)).cloned().collect(),
             layout,
             selected: false,
         };

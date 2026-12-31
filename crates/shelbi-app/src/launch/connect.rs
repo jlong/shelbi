@@ -94,7 +94,7 @@ pub enum Busy {
 }
 
 /// The call the client makes next, the flow already busy with it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Next {
     /// Search this host again.
     Find(String),

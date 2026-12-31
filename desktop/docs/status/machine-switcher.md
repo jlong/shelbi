@@ -844,6 +844,44 @@ takes its tab with it.
   `~/.shelbi/projects/shelbi/scratch/machine-switcher/ms-machine-scope/`
   (a new screen: there is no before).
 
+## `remote-opens-what-is-open`: a remote's tabs are what is open there
+
+Each time the app connects to a machine, a window's tabs on it become the
+projects and shells open in that machine's own app, in its order, with its
+selected tab selected. It replaces the first-visit set, its eight-project
+fallback and the arrangement saved from dragging.
+
+### What landed
+
+- **The listing** (`RemoteListing`) gains `shells` (session, label, layout),
+  `open_tabs` (one order for projects and shells) and `open_selected`. All are
+  optional and read leniently, so either side can be older. The far side reads
+  them from its `desktop-windows.json` (`launch/desktop_windows.rs`), each
+  window's tabs in turn, and leaves out a shell with no session running.
+- **Which connect** (`MachineRegistry::visit`): a number that changes each time a
+  machine is taken hold of. The same link again, or a link that dropped and came
+  back, keeps it.
+- **The match** (`src/app_remote_match.rs`, `match_remote`): once per window and
+  connect, as the machine comes up under the window or the window arrives on it.
+  `machine_tabs::open_there` says what is open. A window opened on a machine that
+  is already up (a torn-off tab, New Window) keeps what it opened with.
+- **Shell tabs know whose panes they have** (`ShellTab::there`, saved as `there`
+  in `far_shell_tabs`).
+- `tab_order.rs`, `ProjectTabs::arrange` and the saved arrangements are gone. An
+  old `desktop-tab-order.json` is neither read nor removed.
+
+### Decisions
+
+- **Shells opened from here come back** after the machine's own tabs, in the
+  order they had here, while their sessions run. The other sessions on that
+  machine aren't listed.
+- **A tab left out ends nothing.** Its panes let go, and its session runs on.
+- **What the user does while it connects stands**: a tab they moved to stays
+  selected if it is still there, and a project they opened stays.
+- **The Connect dialog on a machine a window is on** matches that window again.
+- **A split made here in one of the machine's own tabs** stays in it at the next
+  match, to the right of what is there.
+
 ## `ms-window-machine`: a window is on one machine
 
 A window now shows one machine's tabs. Picking a project on another machine
@@ -860,8 +898,8 @@ There is no switcher yet (`ms-switcher-ui`).
   gives a tab id's machine (`None` for the New tab and shell tabs, which
   belong anywhere). The mixed-tab retention clause is gone.
 - **`machine_tabs.rs`** (new): `MachineTabs { tabs, selected }`, the
-  `Away` map (`MachineId` to set), `first_visit` (plan 2.3 step 3: the
-  listing's open projects minus those tabbed in another window on that
+  `Away` map (`MachineId` to set), `first_visit` (replaced by
+  `remote-opens-what-is-open`, above; plan 2.3 step 3 then: the listing's open projects minus those tabbed in another window on that
   machine, else the listed projects up to 8, else the New tab), and the
   saved shape (`to_saved` / `from_saved`).
 - **`ShelbiWindow.machine` and `away`** (`app.rs`).

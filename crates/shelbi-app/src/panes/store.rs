@@ -207,6 +207,30 @@ impl Layout {
 }
 
 impl SavedLayout {
+    /// The panes that are sessions, by id.
+    pub fn sessions(&self) -> impl Iterator<Item = &PaneId> {
+        let is_session = |pane: &SavedPane| !matches!(pane, SavedPane::Main | SavedPane::Choosing { .. });
+        self.panes.iter().filter(move |(_, pane)| is_session(pane)).map(|(id, _)| id)
+    }
+
+    /// A shell tab's layout with only the sessions `kept` says, and its
+    /// simulators. A pane still choosing runs nothing, and goes too. `None`
+    /// when no session is left, or it doesn't restore.
+    pub fn keeping(&self, kept: impl Fn(&PaneId) -> bool) -> Option<SavedLayout> {
+        self.sessions().find(|id| kept(id))?;
+        let mut layout = self.clone().restore(TabKind::Shell).ok()?;
+        for (id, pane) in &self.panes {
+            let stays = match pane {
+                SavedPane::Choosing { simulator, .. } => simulator.is_some(),
+                _ => kept(id),
+            };
+            if !stays {
+                layout.close(id).ok()?;
+            }
+        }
+        Some(layout.save())
+    }
+
     /// The layout back, for a tab of kind `tab`, when it holds every
     /// invariant ([`Layout::check`]): a saved layout from a hand edit or a
     /// bug is refused, never half-restored.
@@ -521,6 +545,33 @@ mod tests {
         layout.focus_pane(&leaves[2]);
         layout.zoom();
         layout
+    }
+
+    /// Two shell tabs' panes side by side, and what is left of a saved tab
+    /// with some of its sessions gone.
+    #[test]
+    fn shell_tabs_join_and_keep_what_still_runs() {
+        let shell = || Layout::shell_tab(PaneContent::Session(PaneLaunch { kind: LaunchKind::Shell, dir: "/src".into() }));
+        let mut two = shell();
+        let area = Rect::new(0, 0, 400, 120);
+        let second = two.split(SplitDir::Right, "/src".into(), area, &Metrics::cells()).unwrap();
+        two.load(&second, PaneLaunch { kind: LaunchKind::Shell, dir: "/src".into() }).unwrap();
+        let first = two.leaves()[0].clone();
+        let one = shell();
+        let third = one.focused().clone();
+        let joined = two.beside(one).unwrap();
+        assert_eq!(joined.leaves(), [first.clone(), second.clone(), third.clone()]);
+        assert_eq!(joined.focused(), &second, "the focus stays where it was");
+        joined.check().unwrap();
+
+        let saved = joined.save();
+        assert_eq!(saved.sessions().count(), 3);
+        let left = saved.keeping(|id| *id != second).unwrap();
+        assert_eq!(left.clone().restore(TabKind::Shell).unwrap().leaves(), [first, third]);
+        assert_eq!(left.keeping(|_| false), None, "no session left");
+        // Sixteen is all one tab holds.
+        let full = (1..16).try_fold(shell(), |tab, _| tab.beside(shell())).unwrap();
+        assert!(full.beside(shell()).is_err());
     }
 
     impl SavedPane {
