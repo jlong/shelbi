@@ -173,7 +173,7 @@ Useful alone: agents can already run and check an app.
 Its own issue, not part of `simulator-panes`. It starts after the iOS work is on `main`, so iOS ships first.
 
 - [x] `sim-android-spike`: measure both ways of showing an Android emulator on a Mac
-- [ ] `sim-android`: the same through the emulator, on macOS
+- [x] `sim-android`: the same through the emulator, on macOS
 - [ ] Android on Linux: measure first, then build
 
 ### 5. Later
