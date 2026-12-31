@@ -16,7 +16,7 @@ use gpui::{div, img, prelude::*, px, AnyElement, Div, ElementId, Hsla, SharedStr
 use shelbi_app::overlay::palette::{ProjectEntry, ProjectIndicator};
 
 use crate::assets::{heroicon, icons, Icon, ICON_SIZE_MENU};
-use crate::elements::looping::looping;
+use crate::elements::breathing::breathing;
 use crate::project_icons::{self, DrawnIcon};
 use crate::theme::motion::fill_layer;
 use crate::theme::style::{Type, Typography};
@@ -24,10 +24,8 @@ use crate::theme::Theme;
 
 /// A row's height.
 pub const ROW_H: f32 = 26.0;
-/// How often a working dot's breath draws: a slow fade (one breath in
-/// 1.14s) reads as smooth at this rate, and it is on screen for as long as an
-/// agent works, so each frame counts (each redraws the whole window).
-const PULSE_FPS: f32 = 15.0;
+/// The radius of the disc in `circle-solid.svg`, which is as big as the icon.
+const DISC_RADIUS: f32 = 5.3;
 /// A row's corners (Figma's `6`).
 const RADIUS: f32 = 6.0;
 
@@ -46,26 +44,17 @@ pub fn heading(theme: &Theme) -> Div {
 /// A project's dot (16pt, `flex_none`): the `circle-solid` disc in
 /// `icon_green` while it is loaded, a `gray` `circle` ring when it isn't.
 /// While the project has work in progress the disc breathes, its green
-/// fading to fully transparent and back ([`pulse_color`]); `id` keys that
-/// animation. Under Reduce Motion (and in the visual checks, which render
-/// with it) gpui holds a repeating animation at its start, so the disc
-/// holds at the pulse's peak: the resting, fully opaque green.
+/// fading to fully transparent and back ([`breathing`], which macOS animates
+/// itself); `id` keys that animation. Under Reduce Motion (and in the visual
+/// checks, which render with it) the disc holds at the pulse's peak: the
+/// resting, fully opaque green.
 pub fn dot(id: impl Into<ElementId>, indicator: ProjectIndicator, theme: &Theme) -> AnyElement {
     let (icon, color) = dot_drawing(indicator, theme);
     let disc = heroicon(icon).flex_none().text_color(color);
     if !indicator.pulses() {
         return disc.into_any_element();
     }
-    let theme = *theme;
-    looping(
-        disc,
-        id,
-        "project-pulse",
-        shelbi_app::theme::PROJECT_PULSE_PERIOD,
-        PULSE_FPS,
-        move |d, t| d.text_color(pulse_color(&theme, t)),
-    )
-    .into_any_element()
+    breathing(disc, id, px(DISC_RADIUS), color, |d, color| d.text_color(color)).into_any_element()
 }
 
 /// What marks a project's tab: its icon, or its [`dot`] when it has none.
@@ -80,9 +69,9 @@ pub fn mark(id: impl Into<SharedString>, indicator: ProjectIndicator, icon: Opti
     let working = indicator.pulses();
     let image = if working { &icon.notched } else { &icon.whole };
     let side = project_icons::TAB_SIDE;
-    let badge = side * project_icons::BADGE_SIDE;
-    let at = side * project_icons::BADGE_CENTER - badge / 2.0;
-    let theme = *theme;
+    let badge_side = side * project_icons::BADGE_SIDE;
+    let at = side * project_icons::BADGE_CENTER - badge_side / 2.0;
+    let green = theme.icon_green;
     let part = |name: &str| {
         let part = format!("{id}-{name}");
         move || part
@@ -99,26 +88,12 @@ pub fn mark(id: impl Into<SharedString>, indicator: ProjectIndicator, icon: Opti
                 .absolute()
                 .left(px(at))
                 .top(px(at))
-                .size(px(badge))
+                .size(px(badge_side))
                 .rounded_full()
-                .bg(theme.icon_green);
-            d.child(looping(
-                badge,
-                id.clone(),
-                "project-pulse",
-                shelbi_app::theme::PROJECT_PULSE_PERIOD,
-                PULSE_FPS,
-                move |d, t| d.bg(pulse_color(&theme, t)),
-            ))
+                .bg(green);
+            d.child(breathing(badge, id.clone(), px(badge_side / 2.0), green, |d, color| d.bg(color)))
         })
         .into_any_element()
-}
-
-/// The working dot's color `t` (0..1) of the way through its animation.
-/// The breath starts at its peak, so the frame gpui holds under Reduce
-/// Motion (`t` 0) is the brightest, never the trough.
-fn pulse_color(theme: &Theme, t: f32) -> Hsla {
-    theme.project_pulse(t + 0.5)
 }
 
 /// [`dot`]'s drawing and its resting tint.
@@ -257,25 +232,14 @@ mod tests {
         assert_eq!(d.style().size.width, Some(ICON_SIZE_MENU.into()), "the Figma's 16pt");
     }
 
-    /// The working dot is the resting green with its opacity breathing from
-    /// opaque to fully transparent and back, and the frame Reduce Motion
-    /// holds (the animation's start) is its opaque peak.
+    /// The system draws the working dot from [`DISC_RADIUS`], so it is the
+    /// drawn disc's.
     #[test]
-    fn the_working_dot_breathes_from_its_peak() {
-        for theme in [
-            theme(),
-            Theme::resolve(shelbi_state::ThemePreference::Light, gpui::WindowAppearance::Light),
-        ] {
-            let green = theme.icon_green;
-            assert_eq!(green.a, 1.0, "the resting dot is opaque");
-            assert_eq!(pulse_color(&theme, 0.0), green, "held at the peak: the resting green");
-            let trough = pulse_color(&theme, 0.5);
-            assert_eq!(trough.a, 0.0, "fully transparent mid-breath");
-            assert_eq!((trough.h, trough.s, trough.l), (green.h, green.s, green.l), "still green, never gray");
-            let quarter = pulse_color(&theme, 0.25);
-            assert_eq!((quarter.h, quarter.s, quarter.l), (green.h, green.s, green.l), "only alpha moves");
-            assert!(quarter.a > 0.0 && quarter.a < 1.0, "half faded: {}", quarter.a);
-            assert_eq!(pulse_color(&theme, 1.0), pulse_color(&theme, 0.0), "one breath per period");
-        }
+    fn the_breathing_disc_is_the_icons() {
+        let svg = include_str!("../../assets/icons/menu/circle-solid.svg");
+        let side = f32::from(ICON_SIZE_MENU);
+        assert!(svg.contains(&format!("viewBox=\"0 0 {side} {side}\"")), "drawn at its own size");
+        let middle = side / 2.0;
+        assert!(svg.contains(&format!("d=\"M{} {middle}C", middle + DISC_RADIUS)), "a disc in its middle: {svg}");
     }
 }

@@ -477,16 +477,6 @@ impl Theme {
         self.appearance == Appearance::Dark
     }
 
-    /// A working project's dot at animation `phase` (0..1, one breath per
-    /// `shelbi_app::theme::PROJECT_PULSE_PERIOD`): the resting dot's
-    /// `icon_green` with its opacity on the shared raised cosine
-    /// ([`shelbi_app::theme::project_pulse_alpha`]), fully opaque at the peak
-    /// and fully transparent at the trough, so the dot fades into whatever
-    /// is behind it (a tab, a menu, the palette) rather than into a gray.
-    pub fn project_pulse(&self, phase: f32) -> Hsla {
-        self.icon_green.opacity(shelbi_app::theme::project_pulse_alpha(phase))
-    }
-
     /// The color a shared view model names by [`Tone`] (an activity row's
     /// tag, a machines badge): the Figma log color for the TUI hue's
     /// meaning (Activity's `text/ansi_*`).

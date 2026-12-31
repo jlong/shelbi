@@ -1772,8 +1772,10 @@ impl gpui::Render for Tooltip {
         let theme = Theme::of(cx);
         tooltip_box(&theme)
             .debug_selector(|| "tooltip".into())
+            .relative()
             .max_w(px(360.0))
             .child(self.0.clone())
+            .child(crate::elements::breathing::cover())
     }
 }
 

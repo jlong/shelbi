@@ -10909,6 +10909,7 @@ impl SidebarHost for ShelbiWindow {
 impl Render for ShelbiWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::frame_trace::draw(window);
+        crate::elements::breathing::frame(window, cx);
         let theme = Theme::of(cx);
         let weak = cx.entity().downgrade();
         let content = match &self.boot {

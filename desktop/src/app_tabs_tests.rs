@@ -486,6 +486,81 @@ fn a_tab_pulses_while_its_project_has_work_in_progress(cx: &mut TestAppContext) 
     assert_eq!(working_tabs(&mut h), [("alpha".into(), true), ("beta".into(), false)]);
 }
 
+/// macOS animates a working tab's dot itself, over all gpui draws, so the
+/// dot is gpui's again under anything that can be over the tabs.
+#[gpui::test]
+fn a_working_tabs_dot_is_the_systems_only_with_nothing_over_it(cx: &mut TestAppContext) {
+    type Step = fn(&mut Harness);
+    fn on_window(h: &mut Harness, act: impl FnOnce(&mut ShelbiWindow, &mut Window, &mut Context<ShelbiWindow>)) {
+        h.window.update_in(&mut h.cx, |w, window, cx| act(w, window, cx));
+        h.draw();
+    }
+    let layers = crate::elements::breathing::tests::Fakes::on();
+    let mut h = open(cx, &["alpha", "beta"], &[]);
+    h.cx.update(|_, cx| {
+        cx.global::<Catalog>().set_working(&["beta"]);
+        liveness_changed(cx);
+    });
+    h.draw();
+    let wait = |h: &mut Harness| {
+        for _ in 0..12 {
+            h.cx.executor().advance_clock(std::time::Duration::from_millis(50));
+            h.cx.run_until_parked();
+        }
+    };
+    wait(&mut h);
+    assert_eq!(layers.count(), 1, "the system has beta's dot");
+    let dot = bounds(&mut h, "tab-dot-beta");
+    assert_eq!(layers.shown.borrow()[0].1.center, dot.center(), "right over it");
+
+    let over: [(&str, Step, Step); 3] = [
+        ("the palette", |h| on_window(h, |w, window, cx| w.open_palette(window, cx)), |h| {
+            on_window(h, |w, window, cx| w.close_overlay(window, cx))
+        }),
+        (
+            "a tab's menu",
+            |h| {
+                right_click(h, "tab-alpha");
+            },
+            |h| on_window(h, |w, _, _| w.tab_menu.close((w.clock)())),
+        ),
+        ("Contact Us", |h| {
+            on_window(h, |w, window, cx| w.open_feedback(window, cx));
+            assert!(h.window.read_with(&h.cx, |w, _| w.modal_open()));
+        }, |h| {
+            on_window(h, |w, window, cx| w.close_feedback(window, cx))
+        }),
+    ];
+    for (what, open, close) in over {
+        open(&mut h);
+        h.draw();
+        assert_eq!(layers.count(), 0, "under {what} it is gpui's");
+        wait(&mut h);
+        assert_eq!(layers.count(), 0, "for as long as {what} is there");
+        close(&mut h);
+        wait(&mut h);
+        assert_eq!(layers.count(), 1, "the system's again after {what}");
+    }
+
+    // Dragged, the tab's slot is empty: the ghost has its dot.
+    let to = quarter(&mut h, "tab-beta", true);
+    drag_tab(&mut h, "tab-beta", to);
+    assert_eq!(layers.count(), 0, "a dragged tab's dot is gpui's");
+    wait(&mut h);
+    assert_eq!(layers.count(), 0, "for as long as it is dragged");
+    release(&mut h, to);
+    h.cx.simulate_mouse_move(point(px(700.0), px(500.0)), None, Modifiers::none());
+    wait(&mut h);
+    assert_eq!(layers.count(), 1, "the system's again after the drop");
+
+    // The tab's × takes the dot's place under the pointer.
+    let at = dot.center();
+    h.cx.simulate_mouse_move(at, None, Modifiers::none());
+    h.draw();
+    assert!(!drawn(&mut h, "tab-dot-beta"));
+    assert_eq!(layers.count(), 0, "no dot, no layer");
+}
+
 /// Resize the window to `width` wide, its height kept, and draw.
 fn resize(h: &mut Harness, width: Pixels) {
     let height = h.cx.update(|window, _| window.viewport_size().height);

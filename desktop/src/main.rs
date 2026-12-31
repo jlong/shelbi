@@ -405,6 +405,8 @@ fn main() {
             // `desktop.app_icon` in the Dock from the start.
             app_icon::init(cx);
             theme::motion::sync_reduce_motion(cx);
+            // macOS animates the working dots itself.
+            elements::breathing::use_layers();
             assets::load_fonts(cx);
             elements::terminal::TerminalSettings::init(cx);
             // The active Omarchy theme and font, followed live (nothing off

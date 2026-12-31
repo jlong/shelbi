@@ -29,6 +29,7 @@ pub mod app_icons;
 pub mod app_image;
 pub mod blur;
 pub mod bootstrap;
+pub mod breath_layer;
 pub mod control;
 pub mod daemon;
 #[cfg(not(target_os = "macos"))]

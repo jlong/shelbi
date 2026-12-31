@@ -94,10 +94,8 @@ impl<E: IntoElement + 'static> Element for Looping<E> {
         let t = if cx.reduce_motion() {
             0.0
         } else {
-            let now = cx.background_executor().now();
-            let epoch = EPOCH.with(|e| *e.borrow_mut().get_or_insert(now));
-            schedule_tick(window, cx, now, interval(self.fps, window.is_window_active()), self.source);
-            phase(now.saturating_duration_since(epoch), self.period)
+            tick(self.fps, self.source, window, cx);
+            now(self.period, cx)
         };
         let element = self.element.take().expect("layout runs once per frame");
         let mut element = (self.animator)(element, t).into_any_element();
@@ -130,11 +128,36 @@ impl<E: IntoElement + 'static> Element for Looping<E> {
     }
 }
 
-/// How long a loop asking for `fps` waits between frames, in a window that
-/// is (or isn't) `active`.
+/// How long the loops' shared clock has run at `now`. The first to ask
+/// starts it.
+pub(super) fn elapsed(now: Instant) -> Duration {
+    now.saturating_duration_since(EPOCH.with(|e| *e.borrow_mut().get_or_insert(now)))
+}
+
+/// How far through a `period`-long cycle every loop is now (0 to 1).
+pub(super) fn now(period: Duration, cx: &App) -> f32 {
+    phase(elapsed(cx.background_executor().now()), period)
+}
+
+/// Draw the window again when a loop asking for `fps` is due, for `source`.
+pub(super) fn tick(fps: f32, source: &'static str, window: &mut Window, cx: &mut App) {
+    let now = cx.background_executor().now();
+    schedule_tick(window, cx, now, interval(fps, window.is_window_active()), source);
+}
+
+/// How often a loop asking for `fps` draws, in a window that is (or isn't)
+/// `active`.
+pub(super) fn pace(fps: f32, active: bool) -> f32 {
+    if active {
+        fps
+    } else {
+        fps.min(INACTIVE_FPS)
+    }
+}
+
+/// How long such a loop waits between frames.
 fn interval(fps: f32, active: bool) -> Duration {
-    let fps = if active { fps } else { fps.min(INACTIVE_FPS) };
-    Duration::from_secs_f32(1.0 / fps.max(1.0))
+    Duration::from_secs_f32(1.0 / pace(fps, active).max(1.0))
 }
 
 /// How far through a `period`-long cycle a loop is, `elapsed` since the
