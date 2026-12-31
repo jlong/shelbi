@@ -12,11 +12,13 @@
 //! isn't loaded. The dot never marks the current project: that one wears
 //! the check ([`ProjectEntry::current`]).
 
-use gpui::{div, img, prelude::*, px, AnyElement, Div, ElementId, Hsla, SharedString, Stateful};
+use gpui::{
+    div, img, point, prelude::*, px, size, AnyElement, Bounds, Div, ElementId, Hsla, Pixels, SharedString, Stateful,
+};
 use shelbi_app::overlay::palette::{ProjectEntry, ProjectIndicator};
 
 use crate::assets::{heroicon, icons, Icon, ICON_SIZE_MENU};
-use crate::elements::breathing::breathing;
+use crate::elements::breathing::{breathing, Behind};
 use crate::project_icons::{self, DrawnIcon};
 use crate::theme::motion::fill_layer;
 use crate::theme::style::{Type, Typography};
@@ -59,7 +61,8 @@ pub fn dot(id: impl Into<ElementId>, indicator: ProjectIndicator, theme: &Theme)
 
 /// What marks a project's tab: its icon, or its [`dot`] when it has none.
 /// While it works, a small dot breathes on the icon's corner, in room cut from
-/// the icon. The same 16pt box either way. Its parts are `{id}-icon` and
+/// the icon, which fills in as the dot fades: the whole icon shows once it's
+/// gone. It's as wide as [`mark_side`] says. Its parts are `{id}-icon` and
 /// `{id}-badge`.
 pub fn mark(id: impl Into<SharedString>, indicator: ProjectIndicator, icon: Option<&DrawnIcon>, theme: &Theme) -> AnyElement {
     let id: SharedString = id.into();
@@ -67,6 +70,8 @@ pub fn mark(id: impl Into<SharedString>, indicator: ProjectIndicator, icon: Opti
         return dot(id, indicator, theme);
     };
     let working = indicator.pulses();
+    // The icon's own pixels fade, not a disc of the tab's color over them: a
+    // tab's fill slides, fades and can be see-through.
     let image = if working { &icon.notched } else { &icon.whole };
     let side = project_icons::TAB_SIDE;
     let badge_side = side * project_icons::BADGE_SIDE;
@@ -83,17 +88,21 @@ pub fn mark(id: impl Into<SharedString>, indicator: ProjectIndicator, icon: Opti
         .size(px(side))
         .child(img(image.clone()).size(px(side)))
         .when(working, |d| {
-            let badge = div()
-                .debug_selector(part("badge"))
-                .absolute()
-                .left(px(at))
-                .top(px(at))
-                .size(px(badge_side))
-                .rounded_full()
-                .bg(green);
-            d.child(breathing(badge, id.clone(), px(badge_side / 2.0), green, |d, color| d.bg(color)))
+            let badge = div().debug_selector(part("badge")).size(px(badge_side)).rounded_full().bg(green);
+            let piece = Behind {
+                image: icon.piece.clone(),
+                bounds: Bounds::new(point(px(-at), px(-at)), size(px(side), px(side))),
+                reach: px(side * project_icons::BADGE_ROOM),
+            };
+            let dot = breathing(badge, id.clone(), px(badge_side / 2.0), green, |d, color| d.bg(color)).behind(piece);
+            d.child(div().absolute().left(px(at)).top(px(at)).child(dot))
         })
         .into_any_element()
+}
+
+/// The side of the box [`mark`] fills: an icon's, or a dot's.
+pub fn mark_side(icon: Option<&DrawnIcon>) -> Pixels {
+    icon.map_or(ICON_SIZE_MENU, |_| px(project_icons::TAB_SIDE))
 }
 
 /// [`dot`]'s drawing and its resting tint.

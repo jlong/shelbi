@@ -18,6 +18,14 @@
 //!   palette. A tooltip blocks nothing, so it says where it is ([`cover`]);
 //! - is in a window where something is being dragged.
 //!
+//! While one draws the dot and the other has yet to stop, both are on screen
+//! for a frame, so a dot is handed over at the end of a breath in or out, where
+//! two of it look like one ([`turning`]).
+//!
+//! A picture can be [`behind`](Breathing::behind) a dot, showing as much as the
+//! dot doesn't (the piece of a project's icon its dot takes the place of). It
+//! breathes with the dot, against it, whoever draws the two.
+//!
 //! One that wasn't drawn is gone at once. gpui's dots are [`looping`]'s:
 //! same tick, clock and pace. So are all of them on Linux and Windows, in
 //! tests and in offscreen renders ([`use_layers`] wasn't called). Under
@@ -27,16 +35,17 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    canvas, point, prelude::*, AnyElement, App, Bounds, Element, ElementId, GlobalElementId, Hitbox, HitboxBehavior,
-    Hsla, InspectorElementId, IntoElement, LayoutId, Pixels, Size, Window, WindowId,
+    canvas, div, img, point, prelude::*, AnyElement, App, Bounds, Element, ElementId, GlobalElementId, Hitbox,
+    HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId, Pixels, RenderImage, Size, Window, WindowId,
 };
 use shelbi_app::theme::{project_pulse_alpha, PROJECT_PULSE_PERIOD};
 
 use crate::elements::looping;
-use crate::platform::breath_layer::{self, Breath, Disc};
+use crate::platform::breath_layer::{self, Breath, Disc, Picture};
 
 /// How often a dot draws: a slow fade (one breath in 1.14s) reads as smooth
 /// at this rate.
@@ -63,7 +72,16 @@ pub fn breathing<E: IntoElement + 'static>(
     color: Hsla,
     tint: impl Fn(E, Hsla) -> E + 'static,
 ) -> Breathing<E> {
-    Breathing { id: id.into(), element: Some(element), radius, color, tint: Box::new(tint) }
+    Breathing { id: id.into(), element: Some(element), radius, color, tint: Box::new(tint), behind: None }
+}
+
+/// A picture behind a dot, as opaque as the dot is not.
+pub struct Behind {
+    pub image: Arc<RenderImage>,
+    /// Where it is, from the top left of the dot's element.
+    pub bounds: Bounds<Pixels>,
+    /// How far from the dot's middle there is anything in it.
+    pub reach: Pixels,
 }
 
 /// The element [`breathing`] returns.
@@ -73,6 +91,14 @@ pub struct Breathing<E> {
     radius: Pixels,
     color: Hsla,
     tint: Box<dyn Fn(E, Hsla) -> E>,
+    behind: Option<Behind>,
+}
+
+impl<E> Breathing<E> {
+    /// With `picture` behind the dot, fading in as the dot fades out.
+    pub fn behind(self, picture: Behind) -> Self {
+        Breathing { behind: Some(picture), ..self }
+    }
 }
 
 /// An invisible element filling its parent (which needs `.relative()`) that
@@ -121,9 +147,10 @@ struct Dots {
 }
 
 /// Where a dot is, and all else its layer was made for.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Spot {
     disc: Disc,
+    behind: Option<Picture>,
     viewport: Size<Pixels>,
     scale: f32,
 }
@@ -132,6 +159,8 @@ struct Drawn {
     id: GlobalElementId,
     spot: Spot,
     hitbox: Hitbox,
+    /// How far from its middle it and what's behind it go.
+    reach: Pixels,
     /// Some of it is cut off (scrolled out of view).
     cut: bool,
     /// gpui painted it.
@@ -142,6 +171,8 @@ struct Layered {
     spot: Spot,
     layer: Layer,
     fps: f32,
+    /// It goes once gpui has painted the dot again.
+    leaving: bool,
 }
 
 /// The window is about to draw: called by its root view, once for each draw.
@@ -150,6 +181,8 @@ pub fn frame(window: &mut Window, cx: &mut App) {
     if !LAYERS.with(Cell::get) {
         return;
     }
+    #[cfg(test)]
+    tests::Fakes::count_frame();
     let id = window.window_handle().window_id();
     let new = DOTS.with(|dots| !dots.borrow().contains_key(&id));
     if new {
@@ -194,8 +227,8 @@ fn settle(window: &mut Window, cx: &mut App) {
                         shown.layer.set_fps(fps);
                     }
                 }
-                Some(_) => {
-                    layers.remove(&dot.id);
+                Some(shown) => {
+                    shown.leaving = true;
                     still.remove(&dot.id);
                     redraw = true;
                 }
@@ -206,18 +239,18 @@ fn settle(window: &mut Window, cx: &mut App) {
                     let since = match still.get(&dot.id) {
                         Some((spot, since)) if *spot == dot.spot => *since,
                         _ => {
-                            still.insert(dot.id.clone(), (dot.spot, now));
+                            still.insert(dot.id.clone(), (dot.spot.clone(), now));
                             now
                         }
                     };
-                    if now.saturating_duration_since(since) < STILL {
+                    let into = looping::elapsed(now);
+                    if now.saturating_duration_since(since) < STILL || !turning(into, fps) {
                         continue;
                     }
                     let alphas: Vec<f32> = (0..=STEPS).map(|i| alpha(i as f32 / STEPS as f32)).collect();
-                    let breath =
-                        Breath { period: PROJECT_PULSE_PERIOD, into: looping::elapsed(now), alphas: &alphas, fps };
-                    if let Some(layer) = Layer::show(window, &dot.spot.disc, &breath) {
-                        layers.insert(dot.id.clone(), Layered { spot: dot.spot, layer, fps });
+                    let breath = Breath { period: PROJECT_PULSE_PERIOD, into, alphas: &alphas, fps };
+                    if let Some(layer) = Layer::show(window, &dot.spot.disc, dot.spot.behind.as_ref(), &breath) {
+                        layers.insert(dot.id.clone(), Layered { spot: dot.spot.clone(), layer, fps, leaving: false });
                         still.remove(&dot.id);
                         redraw = true;
                     }
@@ -233,17 +266,30 @@ fn settle(window: &mut Window, cx: &mut App) {
     }
 }
 
-/// Whether anything is drawn over `dot`: at its middle or its edges.
+/// Whether a breath `into` its run is as near its fullest or its faintest as
+/// one drawn `fps` times a second gets. The dot is then opaque or gone, and
+/// what's behind it the other way round, so drawn twice they look the same.
+fn turning(into: Duration, fps: f32) -> bool {
+    let halves = into.as_secs_f32() / (PROJECT_PULSE_PERIOD.as_secs_f32() / 2.0);
+    let away = (halves - halves.round()).abs() * PROJECT_PULSE_PERIOD.as_secs_f32() / 2.0;
+    // Half a draw to either side, and some for one that's late.
+    away <= 0.6 / fps
+}
+
+/// Whether anything is drawn over `dot`: at its middle or its edges, what's
+/// behind it included.
 fn covered(dot: &Drawn, covers: &[Bounds<Pixels>], window: &Window) -> bool {
-    let Disc { center, radius, .. } = dot.spot.disc;
-    let around = Bounds::centered_at(center, gpui::size(radius * 2.0, radius * 2.0));
+    let center = dot.spot.disc.center;
+    let around = Bounds::centered_at(center, gpui::size(dot.reach * 2.0, dot.reach * 2.0));
+    let around = around.intersect(&dot.hitbox.bounds);
     if covers.iter().any(|c| c.intersects(&around)) {
         return true;
     }
-    let r = radius * 0.9;
-    [(0.0, 0.0), (-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)]
+    let inside = around.inset(dot.reach * 0.1);
+    let (left, right, top, bottom) = (inside.left(), inside.right(), inside.top(), inside.bottom());
+    [(center.x, center.y), (left, center.y), (right, center.y), (center.x, top), (center.x, bottom)]
         .into_iter()
-        .any(|(x, y)| !dot.hitbox.is_hovered_at(point(center.x + r * x, center.y + r * y), window))
+        .any(|(x, y)| !dot.hitbox.is_hovered_at(point(x, y), window))
 }
 
 impl<E: IntoElement + 'static> IntoElement for Breathing<E> {
@@ -275,7 +321,16 @@ impl<E: IntoElement + 'static> Element for Breathing<E> {
     ) -> (LayoutId, AnyElement) {
         let t = if cx.reduce_motion() { 0.0 } else { looping::now(PROJECT_PULSE_PERIOD, cx) };
         let element = self.element.take().expect("layout runs once per frame");
-        let mut element = (self.tint)(element, self.color.opacity(alpha(t))).into_any_element();
+        let alpha = alpha(t);
+        let element = (self.tint)(element, self.color.opacity(alpha));
+        let mut element = match &self.behind {
+            None => element.into_any_element(),
+            Some(Behind { image, bounds, .. }) => {
+                let Bounds { origin, size } = *bounds;
+                let picture = img(image.clone()).absolute().left(origin.x).top(origin.y).w(size.width).h(size.height);
+                div().relative().child(picture.opacity(1.0 - alpha)).child(element).into_any_element()
+            }
+        };
         (element.request_layout(window, cx), element)
     }
 
@@ -289,8 +344,9 @@ impl<E: IntoElement + 'static> Element for Breathing<E> {
         cx: &mut App,
     ) -> Hitbox {
         element.prepaint(window, cx);
+        let around = self.behind.as_ref().map_or(bounds, |b| bounds.union(&(b.bounds + bounds.origin)));
         // Lets the pointer through; what doesn't, and is over it, shows here.
-        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+        window.insert_hitbox(around, HitboxBehavior::Normal)
     }
 
     fn paint(
@@ -304,7 +360,17 @@ impl<E: IntoElement + 'static> Element for Breathing<E> {
         cx: &mut App,
     ) {
         let disc = Disc { center: bounds.center(), radius: self.radius, color: self.color };
-        let spot = Spot { disc, viewport: window.viewport_size(), scale: window.scale_factor() };
+        // The pixels gpui draws it on.
+        let snapped = |b: Bounds<Pixels>| {
+            let snap = |p| window.pixel_snap_point(p);
+            Bounds::from_corners(snap(b.origin), snap(b.bottom_right()))
+        };
+        let behind = self
+            .behind
+            .as_ref()
+            .map(|b| Picture { image: b.image.clone(), bounds: snapped(b.bounds + bounds.origin) });
+        let reach = self.behind.as_ref().map_or(self.radius, |b| b.reach.max(self.radius));
+        let spot = Spot { disc, behind, viewport: window.viewport_size(), scale: window.scale_factor() };
         let still_motion = cx.reduce_motion();
         let window_id = window.window_handle().window_id();
         let mask = window.content_mask().bounds;
@@ -313,12 +379,13 @@ impl<E: IntoElement + 'static> Element for Breathing<E> {
             let (Some(dots), Some(id)) = (dots.get_mut(&window_id), id) else {
                 return true;
             };
-            let painted = still_motion || dots.layers.get(id).is_none_or(|shown| shown.spot != spot);
+            let painted = still_motion || dots.layers.get(id).is_none_or(|shown| shown.leaving || shown.spot != spot);
             dots.drawn.push(Drawn {
                 id: id.clone(),
                 spot,
                 hitbox: hitbox.clone(),
-                cut: mask.intersect(&bounds) != bounds,
+                reach,
+                cut: mask.intersect(&hitbox.bounds) != hitbox.bounds,
                 painted,
             });
             painted
@@ -341,12 +408,12 @@ enum Layer {
 }
 
 impl Layer {
-    fn show(window: &Window, disc: &Disc, breath: &Breath) -> Option<Self> {
+    fn show(window: &Window, disc: &Disc, behind: Option<&Picture>, breath: &Breath) -> Option<Self> {
         #[cfg(test)]
-        if let Some(layer) = tests::FakeLayer::show(window, disc, breath) {
+        if let Some(layer) = tests::FakeLayer::show(disc, behind, breath) {
             return Some(Layer::Fake(layer));
         }
-        breath_layer::show(window, disc, breath).map(Layer::System)
+        breath_layer::show(window, disc, behind, breath).map(Layer::System)
     }
 
     fn set_fps(&self, fps: f32) {
@@ -372,9 +439,13 @@ pub(crate) mod tests {
     pub(crate) struct Fakes {
         /// On a window now, by the disc each shows.
         pub(crate) shown: RefCell<Vec<(u64, Disc, f32)>>,
+        /// The picture each has behind its disc.
+        pub(crate) behind: RefCell<Vec<(u64, Option<Picture>)>>,
         /// How far into its breath each was when it was put there.
         into: RefCell<Vec<Duration>>,
         next: Cell<u64>,
+        /// How often windows have drawn.
+        pub(crate) frames: Cell<usize>,
     }
 
     thread_local! {
@@ -390,6 +461,10 @@ pub(crate) mod tests {
             fakes
         }
 
+        pub(super) fn count_frame() {
+            FAKES.with(|f| f.borrow().iter().for_each(|f| f.frames.set(f.frames.get() + 1)));
+        }
+
         pub(crate) fn count(&self) -> usize {
             self.shown.borrow().len()
         }
@@ -401,10 +476,11 @@ pub(crate) mod tests {
     }
 
     impl FakeLayer {
-        pub(super) fn show(_: &Window, disc: &Disc, breath: &Breath) -> Option<Self> {
+        pub(super) fn show(disc: &Disc, behind: Option<&Picture>, breath: &Breath) -> Option<Self> {
             let fakes = FAKES.with(|f| f.borrow().clone())?;
             let id = fakes.next.replace(fakes.next.get() + 1);
             fakes.shown.borrow_mut().push((id, *disc, breath.fps));
+            fakes.behind.borrow_mut().push((id, behind.cloned()));
             fakes.into.borrow_mut().push(breath.into);
             Some(FakeLayer { id, fakes })
         }
@@ -417,8 +493,13 @@ pub(crate) mod tests {
     impl Drop for FakeLayer {
         fn drop(&mut self) {
             self.fakes.shown.borrow_mut().retain(|(id, ..)| *id != self.id);
+            self.fakes.behind.borrow_mut().retain(|(id, _)| *id != self.id);
         }
     }
+
+    /// Longer than a still dot ever stays gpui's: [`STILL`], then the end of a
+    /// breath in or out.
+    const SETTLED: u64 = 1100;
 
     const GREEN: Hsla = Hsla { h: 0.33, s: 1.0, l: 0.5, a: 1.0 };
 
@@ -430,7 +511,13 @@ pub(crate) mod tests {
         left: f32,
         color: Hsla,
         dot: bool,
+        behind: Option<Arc<RenderImage>>,
         over: Over,
+    }
+
+    /// A picture of 20pt on a side.
+    fn picture() -> Arc<RenderImage> {
+        Arc::new(RenderImage::new([image::Frame::new(image::RgbaImage::new(20, 20))]))
     }
 
     #[derive(Clone, Copy, PartialEq)]
@@ -442,6 +529,8 @@ pub(crate) mod tests {
         Tooltip,
         /// Blocks nothing and is beside the dot.
         TooltipBeside,
+        /// Blocks nothing and is over the edge of what's behind the dot alone.
+        TooltipOnPicture,
     }
 
     impl Render for Page {
@@ -455,22 +544,26 @@ pub(crate) mod tests {
                 .relative()
                 .size_full()
                 .when(self.dot, |d| {
-                    d.child(div().absolute().top(px(10.0)).left(px(self.left)).child(breathing(
-                        div().size(px(16.0)),
-                        "dot",
-                        px(5.0),
-                        self.color,
-                        move |d, color| {
-                            let painted = painted.clone();
-                            d.child(canvas(|_, _, _| {}, move |_, _, _, _| painted.set(Some(color.a))).size_full())
-                        },
-                    )))
+                    let mut dot = breathing(div().size(px(16.0)), "dot", px(5.0), self.color, move |d, color| {
+                        let painted = painted.clone();
+                        d.child(canvas(|_, _, _| {}, move |_, _, _, _| painted.set(Some(color.a))).size_full())
+                    });
+                    if let Some(image) = &self.behind {
+                        dot = dot.behind(Behind {
+                            image: image.clone(),
+                            bounds: Bounds::new(point(px(-6.0), px(-6.0)), gpui::size(px(20.0), px(20.0))),
+                            reach: px(7.0),
+                        });
+                    }
+                    d.child(div().absolute().top(px(10.0)).left(px(self.left)).child(dot))
                 })
                 .map(|d| match self.over {
                     Over::Nothing => d,
                     Over::Dialog => d.child(over(0.0).occlude()),
                     Over::Tooltip => d.child(over(0.0).child(cover())),
                     Over::TooltipBeside => d.child(over(200.0).child(cover())),
+                    // The dot ends at 23, what's behind it at 24.
+                    Over::TooltipOnPicture => d.child(over(23.5).child(cover())),
                 })
         }
     }
@@ -495,6 +588,7 @@ pub(crate) mod tests {
                 left: 10.0,
                 color: GREEN,
                 dot: true,
+                behind: None,
                 over: Over::Nothing,
             });
             window.update(cx, |_, window, _| window.activate_window()).unwrap();
@@ -525,7 +619,7 @@ pub(crate) mod tests {
         /// A page whose dot the system has.
         fn handed_over(cx: &'a mut TestAppContext) -> Self {
             let mut rig = Self::open(cx);
-            rig.wait(600);
+            rig.wait(SETTLED);
             assert_eq!(rig.fakes.count(), 1, "the system has the dot");
             assert_eq!(rig.painted.get(), None, "and gpui doesn't paint it");
             rig
@@ -539,7 +633,7 @@ pub(crate) mod tests {
         assert!(rig.painted.get().is_some());
         assert!((3..=6).contains(&rig.wait(300)), "15 a second meanwhile");
 
-        rig.wait(300);
+        rig.wait(SETTLED);
         let (_, disc, fps) = rig.fakes.shown.borrow()[0];
         assert_eq!((disc.center, disc.radius), (point(px(18.0), px(18.0)), px(5.0)), "right where it was");
         assert_eq!((disc.color, fps), (GREEN, FPS));
@@ -552,7 +646,74 @@ pub(crate) mod tests {
         let rig = Rig::handed_over(cx);
         let epoch = rig.fakes.into.borrow()[0];
         // The clock the loops share, not the moment the layer was made.
-        assert!((STILL..STILL + Duration::from_millis(150)).contains(&epoch), "{epoch:?}");
+        assert!((STILL..Duration::from_millis(SETTLED)).contains(&epoch), "{epoch:?}");
+    }
+
+    /// Both are on screen for a frame: gpui's last one and the first with the
+    /// layer. With `a` of each, that is `1 - (1 - a)²` of a dot.
+    #[gpui::test]
+    fn a_dot_is_handed_over_when_two_of_it_look_like_one(cx: &mut TestAppContext) {
+        let mut rig = Rig::handed_over(cx);
+        for step in 0..12 {
+            rig.change(|p| p.left = 20.0 + step as f32);
+            rig.wait(SETTLED + 37 * step);
+            assert_eq!(rig.fakes.count(), 1);
+            let into = *rig.fakes.into.borrow().last().unwrap();
+            let a = alpha((into.as_secs_f32() / PROJECT_PULSE_PERIOD.as_secs_f32()).fract());
+            assert!(a * (1.0 - a) < 0.02, "handed over at {a}");
+        }
+        for fps in [FPS, INACTIVE_FPS] {
+            let interval = 1.0 / fps;
+            let hit = |start: f32| {
+                let draws = (PROJECT_PULSE_PERIOD.as_secs_f32() / 2.0 / interval).ceil() as usize + 1;
+                (0..draws).any(|n| turning(Duration::from_secs_f32(start + n as f32 * interval), fps))
+            };
+            assert!((0..100).all(|start| hit(start as f32 * 0.011)), "whenever the draws at {fps} fall");
+        }
+    }
+
+    #[gpui::test]
+    fn what_is_behind_a_dot_goes_to_the_system_and_back_with_it(cx: &mut TestAppContext) {
+        let mut rig = Rig::open(cx);
+        let (one, other) = (picture(), picture());
+        rig.change(|p| p.behind = Some(one.clone()));
+        rig.wait(SETTLED);
+        let shown = |rig: &Rig| rig.fakes.behind.borrow().first().and_then(|(_, b)| b.clone());
+        let at = Bounds::new(point(px(4.0), px(4.0)), gpui::size(px(20.0), px(20.0)));
+        assert_eq!(shown(&rig), Some(Picture { image: one, bounds: at }), "right where gpui had it");
+        assert_eq!((rig.fakes.count(), rig.painted.get()), (1, None));
+        assert_eq!(rig.wait(10_000), 0, "no draws in 10 s");
+
+        // Another picture in its place is gpui's in that very frame.
+        rig.change(|p| p.behind = Some(other.clone()));
+        assert_eq!(rig.fakes.count(), 0);
+        assert!(rig.painted.get().is_some());
+        rig.wait(SETTLED);
+        assert_eq!(shown(&rig).map(|b| b.image), Some(other));
+
+        rig.change(|p| p.over = Over::TooltipOnPicture);
+        assert_eq!(rig.fakes.count(), 0, "its edge is covered, the dot isn't");
+        assert!(rig.painted.get().is_some());
+    }
+
+    /// A dot taken back is never missing: its layer stays until gpui has
+    /// painted it.
+    #[gpui::test]
+    fn a_layer_stays_until_gpui_has_painted_its_dot(cx: &mut TestAppContext) {
+        let rig = Rig::handed_over(cx);
+        let (fakes, painted) = (rig.fakes.clone(), rig.painted.clone());
+        rig.cx
+            .update_window(rig.window.into(), |page, window, cx| {
+                page.downcast::<Page>().unwrap().update(cx, |page, _| page.over = Over::Dialog);
+                window.draw(cx).clear(cx);
+                settle(window, cx);
+                assert_eq!((fakes.count(), painted.get()), (1, None), "the frame that covers it");
+                window.draw(cx).clear(cx);
+                assert!(painted.get().is_some(), "the next has it from gpui");
+                settle(window, cx);
+                assert_eq!(fakes.count(), 0);
+            })
+            .unwrap();
     }
 
     #[gpui::test]
@@ -562,7 +723,7 @@ pub(crate) mod tests {
             rig.change(change);
             assert!(rig.painted.get().is_some(), "painted at once");
             assert_eq!(rig.fakes.count(), 0, "its old layer gone with it");
-            rig.wait(600);
+            rig.wait(SETTLED);
             assert_eq!((rig.fakes.count(), rig.painted.get()), (1, None), "the system's again, still");
             assert_eq!(rig.wait(1000), 0);
         }
@@ -580,7 +741,7 @@ pub(crate) mod tests {
             assert!((13..=16).contains(&draws), "breathing: {draws} draws in 1 s");
             assert_eq!(rig.fakes.count(), 0, "for as long as it's there");
             rig.change(|p| p.over = Over::Nothing);
-            rig.wait(600);
+            rig.wait(SETTLED);
             assert_eq!((rig.fakes.count(), rig.painted.get()), (1, None));
         }
         rig.change(|p| p.over = Over::TooltipBeside);
@@ -615,7 +776,7 @@ pub(crate) mod tests {
         assert_eq!((rig.fakes.count(), rig.painted.get()), (0, Some(1.0)), "gpui's, fully opaque");
         assert_eq!(rig.wait(1000), 0);
         rig.cx.update(|cx| cx.set_reduce_motion(false));
-        rig.wait(600);
+        rig.wait(SETTLED);
         assert_eq!(rig.fakes.count(), 1);
     }
 

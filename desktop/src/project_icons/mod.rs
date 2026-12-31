@@ -35,8 +35,8 @@ const TICK: Duration = Duration::from_secs(1);
 /// How many ticks apart a project on another machine is asked about.
 const FAR_TICKS: u32 = 15;
 
-/// An icon's side in a tab, in points: the dot's box.
-pub const TAB_SIDE: f32 = 16.0;
+/// An icon's side in a tab, in points.
+pub const TAB_SIDE: f32 = 20.0;
 /// And in Settings.
 pub const PREVIEW_SIDE: f32 = 20.0;
 
@@ -44,25 +44,31 @@ pub const PREVIEW_SIDE: f32 = 20.0;
 /// middle, across and down, its width, and the radius of the room round it.
 pub const BADGE_CENTER: f32 = 13.0 / 16.0;
 pub const BADGE_SIDE: f32 = 6.0 / 16.0;
-const BADGE_ROOM: f32 = 4.5 / 16.0;
+pub const BADGE_ROOM: f32 = 4.5 / 16.0;
 
-/// An icon drawn at one size.
+/// An icon drawn at one size, with a macOS app icon's corners.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DrawnIcon {
     pub whole: Arc<RenderImage>,
     /// With room in its corner for the working dot.
     pub notched: Arc<RenderImage>,
+    /// What was cut for it, in its place: over [`Self::notched`], the whole
+    /// icon.
+    pub piece: Arc<RenderImage>,
 }
 
 impl DrawnIcon {
     fn new(image: RgbaImage) -> DrawnIcon {
+        let image = draw::rounded(image);
         let notched = draw::notched(&image, BADGE_CENTER, BADGE_ROOM);
-        DrawnIcon { whole: texture(image), notched: texture(notched) }
+        let piece = draw::piece(&image, &notched);
+        DrawnIcon { whole: texture(image), notched: texture(notched), piece: texture(piece) }
     }
 
     fn release(self, cx: &mut App) {
         cx.drop_image(self.whole, None);
         cx.drop_image(self.notched, None);
+        cx.drop_image(self.piece, None);
     }
 }
 

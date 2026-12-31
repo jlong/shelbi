@@ -1,5 +1,5 @@
 //! Project icons (`project-icons`) in the tabs: an icon takes the dot's place
-//! and nothing else moves, on the smoke test's headless window; the files
+//! and its tab grows by what it is wider, on the smoke test's headless window; the files
 //! behind them, followed from a real project's settings; and a remote
 //! project's, over the in-process far host ([`FarHost`]), whose side answers
 //! with the real `far_files::answer`.
@@ -24,7 +24,8 @@ const BLUE: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8'><c
 fn middle(project: &ProjectKey, dark: bool, cx: &App) -> Option<[u8; 3]> {
     let icon = project_icons::icon(project, dark, TAB_SIDE, 1.0, cx)?;
     let bytes = icon.whole.as_bytes(0).unwrap();
-    let at = (8 * 16 + 8) * 4;
+    let side = TAB_SIDE as usize;
+    let at = (side / 2 * side + side / 2) * 4;
     Some([bytes[at], bytes[at + 1], bytes[at + 2]])
 }
 
@@ -52,14 +53,20 @@ fn stage(h: &mut super::smoke::Harness, project: &str, light: Option<&str>, dark
 }
 
 #[gpui::test]
-fn an_icon_takes_the_dots_place_and_nothing_moves(cx: &mut TestAppContext) {
+fn an_icon_takes_the_dots_place_and_its_name_keeps_the_gap(cx: &mut TestAppContext) {
     let mut h = open(cx, &["alpha", "beta"], &[]);
     let parts = ["tab-alpha", "tab-dot-alpha", "tab-name-alpha", "tab-beta", "tab-plus"];
-    let before = parts.map(|part| bounds(&mut h, part));
+    let plain = parts.map(|part| bounds(&mut h, part));
+    assert_eq!(plain[1].size, size(px(16.0), px(16.0)));
     assert!(!drawn(&mut h, "tab-dot-alpha-icon"), "no icon: the dot");
     stage(&mut h, "alpha", Some(RED), None);
-    assert_eq!(bounds(&mut h, "tab-dot-alpha-icon"), before[1], "the dot's box");
-    assert_eq!(parts.map(|part| bounds(&mut h, part)), before, "no tab changed width");
+    let before = parts.map(|part| bounds(&mut h, part));
+    let icon = bounds(&mut h, "tab-dot-alpha-icon");
+    assert_eq!((icon.size, icon.left()), (size(px(20.0), px(20.0)), plain[1].left()), "20pt, from where the dot was");
+    assert_eq!(icon.center().y, plain[1].center().y, "in the middle of the pill");
+    assert_eq!(before[2].left() - icon.right(), plain[2].left() - plain[1].right(), "the name's gap");
+    assert_eq!(before[0].size, plain[0].size + size(px(4.0), px(0.0)), "the tab as tall, and as much wider");
+    assert_eq!(before[3].size, plain[3].size, "a tab with a dot as it was");
     assert!(!drawn(&mut h, "tab-dot-beta-icon"), "beta has none");
 
     // Working: a dot on its corner, and the dot itself where there's no icon.
@@ -68,20 +75,52 @@ fn an_icon_takes_the_dots_place_and_nothing_moves(cx: &mut TestAppContext) {
     h.window.update(&mut h.cx, |_, cx| cx.notify());
     let (icon, badge) = (bounds(&mut h, "tab-dot-alpha-icon"), bounds(&mut h, "tab-dot-alpha-badge"));
     assert_eq!(badge.bottom_right(), icon.bottom_right());
-    assert_eq!(badge.size, size(px(6.0), px(6.0)));
+    assert_eq!(badge.size, size(px(7.5), px(7.5)));
     assert!(!drawn(&mut h, "tab-dot-beta-badge"));
     assert_eq!(parts.map(|part| bounds(&mut h, part)), before);
 
     // Hovered, the ×, which closes; closing, the spinner.
     h.cx.simulate_mouse_move(before[0].center(), None, Modifiers::none());
     h.cx.run_until_parked();
-    assert_eq!(bounds(&mut h, "tab-close-alpha"), before[1]);
+    let close = bounds(&mut h, "tab-close-alpha");
+    assert_eq!((close.center(), close.size), (icon.center(), size(px(16.0), px(16.0))));
+    assert_eq!(bounds(&mut h, "tab-name-alpha"), before[2], "the name stays put");
     assert!(!drawn(&mut h, "tab-dot-alpha-icon"));
     h.window.update(&mut h.cx, |w, cx| {
         w.closing_tabs.insert("alpha".into());
         cx.notify();
     });
     assert!(drawn(&mut h, "tab-closing-alpha") && !drawn(&mut h, "tab-dot-alpha-icon"));
+    assert_eq!(bounds(&mut h, "tab-beta"), before[3]);
+}
+
+/// The system fades the piece of the icon with the dot, so the window draws
+/// nothing for either.
+#[gpui::test]
+fn a_working_tab_with_an_icon_draws_nothing_between_changes(cx: &mut TestAppContext) {
+    let layers = crate::elements::breathing::tests::Fakes::on();
+    let mut h = open(cx, &["alpha", "beta"], &[]);
+    stage(&mut h, "beta", Some(RED), None);
+    h.cx.update(|_, cx| cx.global::<Catalog>().set_working(&["beta"]));
+    h.window.update(&mut h.cx, |_, cx| cx.notify());
+    let wait = |h: &mut super::smoke::Harness, ms: u64| {
+        for _ in 0..ms / 20 {
+            h.cx.executor().advance_clock(Duration::from_millis(20));
+            h.cx.run_until_parked();
+        }
+    };
+    wait(&mut h, 1200);
+    assert_eq!(layers.count(), 1, "the system has beta's dot");
+    let icon = bounds(&mut h, "tab-dot-beta-icon");
+    let behind = layers.behind.borrow()[0].1.clone().expect("and the piece of its icon");
+    assert_eq!(behind.bounds, icon);
+    let held = h.cx.update(|_, cx| project_icons::icon(&ProjectKey::local("beta"), false, TAB_SIDE, 1.0, cx)).unwrap();
+    assert_eq!(behind.image, held.piece);
+
+    let draws = layers.frames.get();
+    assert!(draws > 0);
+    wait(&mut h, 5000);
+    assert_eq!(layers.frames.get(), draws, "no draws in 5 s");
 }
 
 #[gpui::test]
@@ -90,7 +129,9 @@ fn a_dragged_and_a_renamed_tab_keep_their_icon(cx: &mut TestAppContext) {
     stage(&mut h, "alpha", Some(RED), None);
     let to = bounds(&mut h, "tab-beta").center();
     drag_tab(&mut h, "tab-alpha", to);
-    assert!(drawn(&mut h, "tab-drag-ghost-dot-icon"), "the ghost carries it");
+    let (icon, ghost) = (bounds(&mut h, "tab-drag-ghost-dot-icon"), bounds(&mut h, "tab-drag-ghost"));
+    assert_eq!((icon.size, icon.center().y), (size(px(20.0), px(20.0)), ghost.center().y), "the ghost carries it");
+    assert_eq!(icon.left() - ghost.left(), px(16.0), "as far in as in its tab");
     release(&mut h, to);
     // Off the tab, which shows its × under the pointer.
     h.cx.simulate_mouse_move(point(px(600.0), px(400.0)), None, Modifiers::none());
@@ -126,7 +167,7 @@ fn a_dark_icon_shows_in_dark_mode_and_one_serves_both(cx: &mut TestAppContext) {
     h.cx.update(|_, cx| {
         project_icons::stage(&alpha, Some(RED.as_bytes()), Some(BLUE.as_bytes()), 2.0, cx);
         let icon = project_icons::icon(&alpha, false, TAB_SIDE, 2.0, cx).unwrap();
-        assert_eq!(icon.whole.size(0), size(gpui::DevicePixels(32), gpui::DevicePixels(32)));
+        assert_eq!(icon.whole.size(0), size(gpui::DevicePixels(40), gpui::DevicePixels(40)));
         project_icons::stage(&alpha, Some(RED.as_bytes()), Some(BLUE.as_bytes()), 1.0, cx);
     });
 

@@ -37,6 +37,12 @@ const SVG_STACK: usize = 32 * 1024 * 1024;
 /// The most memory a decoder may take: a [`MAX_SIDE`] square of 16-bit color.
 const MAX_DECODE: u64 = MAX_SIDE as u64 * MAX_SIDE as u64 * 8 + 1024 * 1024;
 
+/// An app icon's corners on macOS, as a share of its side: Apple's grid has
+/// 185.4 on an 824 square (as `crate::elements::controls`' app icons do).
+const CORNER: f32 = 185.4 / 824.0;
+/// How many times finer than the icon its outline is drawn, to smooth it.
+const FINER: u32 = 8;
+
 type Floats = ImageBuffer<Rgba<f32>, Vec<f32>>;
 
 /// The icon in `bytes`, `side` pixels square, in straight (not premultiplied)
@@ -126,6 +132,68 @@ fn fit(image: &DynamicImage, side: u32) -> RgbaImage {
     })
 }
 
+/// `icon` in the shape of a macOS app icon, a squircle as big as its box. That
+/// only takes away: an icon's own edge inside the shape stays as it is.
+pub fn rounded(mut icon: RgbaImage) -> RgbaImage {
+    let side = icon.width();
+    let Some(shape) = tiny_skia::Mask::new(side * FINER, side * FINER).zip(squircle((side * FINER) as f32)) else {
+        return icon;
+    };
+    let (mut mask, outline) = shape;
+    mask.fill_path(&outline, tiny_skia::FillRule::Winding, true, tiny_skia::Transform::identity());
+    let row = mask.width() as usize;
+    for (x, y, pixel) in icon.enumerate_pixels_mut() {
+        let (left, top) = ((x * FINER) as usize, (y * FINER) as usize);
+        let fine = FINER as usize;
+        let sum: u32 = (top..top + fine)
+            .flat_map(|y| &mask.data()[y * row + left..][..fine])
+            .map(|inside| u32::from(*inside))
+            .sum();
+        // The smaller, not their product: an icon already in this shape isn't
+        // thinned at its edge.
+        pixel[3] = pixel[3].min((sum / (FINER * FINER)) as u8);
+    }
+    icon
+}
+
+/// Apple's continuous corners on a square of `side`: each starts about half
+/// again as far along the edge as a round one would, and eases into it.
+fn squircle(side: f32) -> Option<tiny_skia::Path> {
+    // A corner in shares of its radius: how far each point is back along the
+    // edge it comes in on, and on along the one it goes out on. It eases in,
+    // turns, and eases out as it came.
+    const START: f32 = 1.528_665;
+    const EASE: [(f32, f32); 3] = [(1.088_493, 0.0), (0.868_407, 0.0), (0.631_494, 0.074_911)];
+    const ROUND: (f32, f32) = (0.372_824, 0.169_060);
+    let r = side * CORNER;
+    // Clockwise: where each corner is, the way back along the edge into it, and
+    // the way on along the edge out of it.
+    let corners = [
+        ((side, 0.0), (-1.0, 0.0), (0.0, 1.0)),
+        ((side, side), (0.0, -1.0), (-1.0, 0.0)),
+        ((0.0, side), (1.0, 0.0), (0.0, -1.0)),
+        ((0.0, 0.0), (0.0, 1.0), (1.0, 0.0)),
+    ];
+    let mut path = tiny_skia::PathBuilder::new();
+    for (n, ((x, y), back, on)) in corners.into_iter().enumerate() {
+        let at = |(back_by, on_by): (f32, f32)| {
+            (x + r * (back.0 * back_by + on.0 * on_by), y + r * (back.1 * back_by + on.1 * on_by))
+        };
+        let turned = |(a, b): (f32, f32)| at((b, a));
+        let start = at((START, 0.0));
+        match n {
+            0 => path.move_to(start.0, start.1),
+            _ => path.line_to(start.0, start.1),
+        }
+        let mut curve = |a: (f32, f32), b: (f32, f32), to: (f32, f32)| path.cubic_to(a.0, a.1, b.0, b.1, to.0, to.1);
+        curve(at(EASE[0]), at(EASE[1]), at(EASE[2]));
+        curve(at(ROUND), turned(ROUND), turned(EASE[2]));
+        curve(turned(EASE[1]), turned(EASE[0]), turned((START, 0.0)));
+    }
+    path.close();
+    path.finish()
+}
+
 /// `icon` with room made in its bottom right corner for the dot that says its
 /// project is working: the tab shows round the dot, whatever its background.
 /// `center` and `radius` are the room's, as shares of the side.
@@ -136,6 +204,17 @@ pub fn notched(icon: &RgbaImage, center: f32, radius: f32) -> RgbaImage {
         let away = |v: u32| v as f32 + 0.5 - center * side;
         let outside = (away(x).hypot(away(y)) - radius * side + 0.5).clamp(0.0, 1.0);
         pixel[3] = (f32::from(pixel[3]) * outside).round() as u8;
+    }
+    out
+}
+
+/// What [`notched`] took from `whole`: drawn over `notched` it gives `whole`
+/// back, and drawn over it at some opacity, the room filled in by that much.
+pub fn piece(whole: &RgbaImage, notched: &RgbaImage) -> RgbaImage {
+    let mut out = whole.clone();
+    for (pixel, left) in out.pixels_mut().zip(notched.pixels()) {
+        let (all, left) = (f32::from(pixel[3]), f32::from(left[3]));
+        pixel[3] = if all > left { (255.0 * (all - left) / (255.0 - left)).round() as u8 } else { 0 };
     }
     out
 }

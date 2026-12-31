@@ -81,8 +81,6 @@ pub const CARD_RADIUS: f32 = 8.0;
 pub const MORPH: Duration = motion::MENU_IN;
 /// The tab ghost's height: its slot's, the pill inset in it as in the bar.
 const TAB_H: f32 = super::tab_bar::SLOT_H;
-/// The room the dot is centered in, as in a tab.
-const DOT_BOX: f32 = 16.0;
 /// The card's padding around its name.
 const CARD_PAD: f32 = 16.0;
 /// The floating ghost window's room around the ghost, for its shadow.
@@ -466,6 +464,8 @@ pub fn ghost(
     let tab_w = if tab_w > 0.0 { tab_w } else { TAB_MAX_W };
     let card = m > 0.0;
     let dot_room = lerp(1.0, 0.0, m);
+    // The room the dot or the icon has, as in a tab.
+    let lead = project_menu::mark_side(icon);
     let (pl, pr) = if card {
         (lerp(TAB_PAD_LEFT, CARD_PAD, m), lerp(TAB_PAD_RIGHT, CARD_PAD, m))
     } else {
@@ -491,7 +491,7 @@ pub fn ghost(
                 .flex()
                 .flex_none()
                 .items_center()
-                .w(px((DOT_BOX + TAB_GAP) * dot_room))
+                .w((lead + px(TAB_GAP)) * dot_room)
                 .overflow_hidden()
                 .opacity(dot_room)
                 .child(
@@ -499,7 +499,7 @@ pub fn ghost(
                         .flex()
                         .flex_none()
                         .justify_center()
-                        .w(px(DOT_BOX))
+                        .w(lead)
                         .child(project_menu::mark("tab-drag-ghost-dot", indicator, icon, theme)),
                 ),
         )
