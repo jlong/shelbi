@@ -273,85 +273,384 @@ fn a_project_switch_changes_the_pills_with_it(cx: &mut TestAppContext) {
     assert_eq!(shown(cx, h), ["j2"]);
 }
 
-/// The job whose sheet the Jobs screen has open.
-fn sheet(cx: &mut TestAppContext, h: Win) -> Option<String> {
-    draw(cx, h);
-    read(cx, h, |w, cx| w.offscreen_jobs(cx)?.read(cx).sheet_text(cx).map(|(id, _)| id))
+/// A home whose project alpha has jobs in its store.
+fn job_home() -> shelbi_app::settings::agents::fixture::Home {
+    shelbi_app::settings::agents::fixture::Home::new("dt-job-pills", "alpha", crate::test_env::lock())
 }
 
-/// Draw until the Jobs screen has a sheet open, and say whose.
-fn sheet_opens(cx: &mut TestAppContext, h: Win) -> Option<String> {
-    for _ in 0..500 {
-        if let Some(id) = sheet(cx, h) {
-            return Some(id);
-        }
-        // The view's poll is on the executor's clock, its reads on a thread.
-        cx.executor().advance_clock(Duration::from_millis(250));
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    None
-}
-
-/// A click shows the Jobs screen with that job open: the first time, over
-/// another job left open there, and for one that has just finished.
-#[gpui::test]
-fn a_pill_opens_its_own_job_on_the_jobs_screen(cx: &mut TestAppContext) {
-    let _home = shelbi_app::settings::agents::fixture::Home::new("dt-job-pills", "alpha", crate::test_env::lock());
-    let now = Utc::now();
-    let job = |id: &str, by: Option<&str>| Job {
+/// Command job `id` in alpha's store, having printed `out`.
+fn stored(id: &str, out: &str) -> Job {
+    let log = shelbi_state::awareness::job_output_path("alpha", id).unwrap();
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(log, format!("{out}\n")).unwrap();
+    Job {
         id: id.into(),
-        kind: JobKind::Pid,
-        target: "1".into(),
+        kind: JobKind::Command,
+        target: "make".into(),
         label: Some(format!("{id}'s label")),
-        started_at: now - chrono::Duration::minutes(1),
+        started_at: Utc::now() - chrono::Duration::minutes(1),
         runner_pid: None,
         estimate: None,
         next_alert_at: None,
-        started_by: by.map(|ws| JobStarter { workspace: ws.into(), agent: None, task: Some(task_of(ws)) }),
+        started_by: None,
         started_in: None,
         remote: None,
-    };
-    let store = |list: Vec<Job>| {
-        update_awareness("alpha", |s| {
-            s.jobs = list;
-            Ok(())
-        })
-        .unwrap()
-    };
-    store(vec![job("j1", None), job("j2", None)]);
+    }
+}
+
+fn store(list: Vec<Job>) {
+    update_awareness("alpha", |s| {
+        s.jobs = list;
+        Ok(())
+    })
+    .unwrap()
+}
+
+/// The job whose panel is open over a pane.
+fn panel(cx: &mut TestAppContext, h: Win) -> Option<String> {
+    draw(cx, h);
+    read(cx, h, |w, cx| w.offscreen_job_panel()?.read(cx).open_job().map(str::to_string))
+}
+
+/// Draw until the panel's job shows `want` in its terminal.
+fn panel_shows(cx: &mut TestAppContext, h: Win, want: &str) -> bool {
+    until(cx, h, |cx| {
+        let text = read(cx, h, |w, cx| w.offscreen_job_panel()?.read(cx).text(cx)?.1);
+        text.is_some_and(|t| t.contains(want))
+    })
+}
+
+fn until(cx: &mut TestAppContext, h: Win, mut done: impl FnMut(&mut TestAppContext) -> bool) -> bool {
+    for _ in 0..500 {
+        draw(cx, h);
+        if done(cx) {
+            return true;
+        }
+        // The panel's poll is on the executor's clock, its reads on a thread.
+        cx.executor().advance_clock(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+/// Let its slide finish, in or out.
+fn slid(cx: &mut TestAppContext, h: Win) {
+    draw(cx, h);
+    cx.executor().advance_clock(crate::views::column_swap::SLIDE * 2);
+    cx.run_until_parked();
+    draw(cx, h);
+}
+
+/// What has the keyboard.
+fn keyboard(cx: &mut TestAppContext, h: Win) -> Option<gpui::FocusHandle> {
+    update(cx, h, |_, window, cx| window.focused(cx))
+}
+
+fn in_panel(cx: &mut TestAppContext, h: Win) -> bool {
+    update(cx, h, |w, window, cx| w.job_panel_has_keys(window, cx))
+}
+
+fn click_at(cx: &mut TestAppContext, h: Win, at: gpui::Point<gpui::Pixels>) {
+    vcx(cx, h).simulate_click(at, gpui::Modifiers::none());
+    cx.run_until_parked();
+    draw(cx, h);
+}
+
+/// On the orchestrator, a workspace and a review slot: the panel opens over
+/// the page, which stays with its place in the sidebar, and takes the
+/// keyboard until it is closed.
+#[gpui::test]
+fn a_pill_opens_its_jobs_panel_over_the_page_it_is_on(cx: &mut TestAppContext) {
+    let _home = job_home();
+    store(["j1", "j2", "j3"].map(|id| stored(id, &format!("{id} printed this"))).to_vec());
     let (_f, h, _, _s) = pages(cx);
-    jobs(cx, h, &[running("j1", "j1's label", None), running("j2", "j2's label", None)]);
+    let slot = read(cx, h, |w, _| w.model.reviews[0].workspace.clone()).expect("r-1 is loaded on a slot");
+    works_on(cx, h, "one", Some(&task_of("one")));
+    let all = [running("j1", "orch's", None), running("j2", "one's", Some("one")), for_task("j3", "review's", &slot, "r-1")];
+    jobs(cx, h, &all);
+    for (page, id, pill) in
+        [(Page::Orchestrator, "j1", "job-pill-j1"), (ws("one"), "j2", "job-pill-j2"), (rv("r-1"), "j3", "job-pill-j3")]
+    {
+        go(cx, h, &page);
+        assert!(read(cx, h, |w, _| w.offscreen_job_panel()).is_none(), "{page:?}: nothing reads before a click");
+        let area = bounds_in(cx, h, "main-area").unwrap();
+        let row = bounds_in(cx, h, "job-pills").unwrap();
+        let (selected, keys_were) = (read(cx, h, |w, cx| w.selected(cx)), keyboard(cx, h));
+        assert!(selected.is_some() && keys_were.is_some());
+
+        click_in(cx, h, pill);
+        assert_eq!(panel(cx, h).as_deref(), Some(id), "{page:?}: at once");
+        assert_eq!(at(cx, h).as_ref(), Some(&page), "the page stays");
+        assert_eq!(read(cx, h, |w, cx| w.selected(cx)), selected, "and its row in the sidebar");
+        assert!(in_panel(cx, h), "{page:?}: it has the keyboard");
+        assert!(panel_shows(cx, h, &format!("{id} printed this")));
+        slid(cx, h);
+        let sheet = bounds_in(cx, h, "job-sheet").unwrap();
+        let edge = px(crate::views::floating_pane::EDGE);
+        assert_eq!((sheet.top(), sheet.right()), (area.top() + edge, area.right() - edge), "{page:?}");
+        assert_eq!(sheet.bottom(), row.top() - edge, "clear of the pills");
+        assert_eq!(bounds_in(cx, h, "job-pills").unwrap(), row, "which stay where they were");
+        assert!(bounds_in(cx, h, "job-sheet-cancel").is_some() && bounds_in(cx, h, "job-sheet-status").is_some());
+
+        // The palette takes the keyboard for a while, and gives it back.
+        update(cx, h, |w, window, cx| w.open_palette(window, cx));
+        keys(cx, h, "escape");
+        assert!(in_panel(cx, h) && panel(cx, h).is_some(), "Escape was the palette's");
+
+        // ✕ on one page, Escape on the others.
+        if page == Page::Orchestrator {
+            click_in(cx, h, "job-sheet-close");
+        } else {
+            keys(cx, h, "escape");
+        }
+        assert_eq!(panel(cx, h), None);
+        assert_eq!(keyboard(cx, h), keys_were, "{page:?}: the keyboard is the page's again");
+        assert!(bounds_in(cx, h, "job-sheet-closing").is_some(), "it slides out");
+        slid(cx, h);
+        assert!(bounds_in(cx, h, "job-sheet-closing").is_none());
+        assert!(read(cx, h, |w, _| w.offscreen_job_panel()).is_none(), "gone, and its reads with it");
+        assert_eq!(at(cx, h).as_ref(), Some(&page));
+    }
+}
+
+/// Over a split pane it is inside that pane, whose session keeps its size,
+/// its scroll and its connection under it. Another pill shows its job there;
+/// the open job's closes it.
+#[gpui::test]
+fn a_split_panes_pill_opens_the_panel_over_that_pane(cx: &mut TestAppContext) {
+    let _home = job_home();
+    store(["j1", "j2", "j3"].map(|id| stored(id, &format!("{id} printed this"))).to_vec());
+    let (_f, h, state, _s) = pages(cx);
+    let shell = shell_pane(cx, h);
+    let region = leak(format!("pane-{shell}"));
+    jobs(cx, h, &[in_pane("j1", "one", &shell), in_pane("j2", "two", &shell), running("j3", "three", None)]);
+    for n in 0..200 {
+        state.output(&shell, &format!("line {n}\r\n"));
+    }
+    cx.run_until_parked();
+    draw(cx, h);
+    let pane = bounds_in(cx, h, region).unwrap();
+    let view = read(cx, h, |w, cx| w.shown_panes().unwrap().sessions[&shell].view.read(cx).pane().unwrap().clone());
+    let (grid, ..) = view.read_with(cx, |p, _| p.last_frame()).expect("it is drawn");
+    let over = grid.origin + point(px(40.0), px(40.0));
+    // Nothing is hovered until the pointer moves: the last input was a key.
+    vcx(cx, h).simulate_mouse_move(over, None, gpui::Modifiers::none());
+    vcx(cx, h).simulate_event(gpui::ScrollWheelEvent {
+        position: over,
+        delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(300.0))),
+        ..Default::default()
+    });
+    let session = |cx: &mut TestAppContext| {
+        draw(cx, h);
+        let (frame, rows) = view.read_with(cx, |p, _| (p.last_frame().map(|(b, size, ..)| (b, size)), p.shown_rows()));
+        (frame, rows, state.connects(&shell), state.resizes())
+    };
+    // The split's own resize goes out a moment after its slide.
+    slid(cx, h);
+    slid(cx, h);
+    let before = session(cx);
+    assert!(before.0.is_some() && !before.1.iter().any(|r| r == "line 199"), "scrolled back: {:?}", before.1);
+
+    // On the first click, though the pane isn't the focused one.
+    let main = bounds_in(cx, h, "pane-main").unwrap();
+    click_at(cx, h, main.center());
+    assert!(!pane_has_keys(cx, h, &shell), "the main pane has the keyboard");
+    click_in(cx, h, "job-pill-j1");
+    assert_eq!(panel(cx, h).as_deref(), Some("j1"));
+    assert_eq!((focused(cx, h), in_panel(cx, h)), (shell.clone(), true));
+    slid(cx, h);
+    let sheet = bounds_in(cx, h, "job-sheet").unwrap();
+    assert!(pane.contains(&sheet.origin) && sheet.right() < pane.right(), "{sheet:?} in {pane:?}");
+    assert!(sheet.bottom() < bounds_in(cx, h, "job-pill-j1").unwrap().top());
+    assert_eq!(session(cx), before, "the session under it is as it was");
+
+    // Another's, in the same place without sliding again.
+    click_in(cx, h, "job-pill-j2");
+    assert_eq!(panel(cx, h).as_deref(), Some("j2"));
+    assert_eq!(bounds_in(cx, h, "job-sheet").unwrap(), sheet);
+    assert!(panel_shows(cx, h, "j2 printed this") && in_panel(cx, h));
+    // Its own closes it.
+    click_in(cx, h, "job-pill-j2");
+    assert_eq!(panel(cx, h), None);
+    assert!(pane_has_keys(cx, h, &shell), "the shell has the keyboard again");
+    // Opened again before it has slid out, it stays.
+    click_in(cx, h, "job-pill-j1");
+    slid(cx, h);
+    assert_eq!(panel(cx, h).as_deref(), Some("j1"));
+    assert_eq!(session(cx), before);
+
+    // The other pane's pill moves it there, and only there.
+    click_in(cx, h, "job-pill-j3");
+    slid(cx, h);
+    assert_eq!(panel(cx, h).as_deref(), Some("j3"));
+    let sheet = bounds_in(cx, h, "job-sheet").unwrap();
+    assert!(main.contains(&sheet.origin) && sheet.right() < main.right(), "{sheet:?} in {main:?}");
+    assert!(!pane_has_keys(cx, h, &shell) && in_panel(cx, h));
+
+    // The keyboard goes where the user presses, the panel staying up: to the
+    // other pane, back into the panel, and Escape is whoever's has it.
+    click_at(cx, h, pane.center());
+    assert!(pane_has_keys(cx, h, &shell) && panel(cx, h).is_some());
+    assert_eq!(session(cx), before);
+    keys(cx, h, "escape");
+    assert_eq!(panel(cx, h).as_deref(), Some("j3"), "the shell's Escape");
+    click_in(cx, h, "job-sheet-title");
+    assert!(in_panel(cx, h) && focused(cx, h) == main_id(cx, h));
+    keys(cx, h, "escape");
+    assert_eq!(panel(cx, h), None);
+    assert_eq!(state.resizes(), before.3, "nothing was ever resized for it");
+}
+
+/// As narrow as a pane goes, the panel is as wide as it has room for.
+#[gpui::test]
+fn the_panel_shrinks_into_a_narrow_pane(cx: &mut TestAppContext) {
+    let _home = job_home();
+    store(vec![stored("j1", "out")]);
+    let (_f, h, _, _s) = pages(cx);
+    let _shell = shell_pane(cx, h);
+    for _ in 0..40 {
+        chord(cx, h, PaneCommand::Resize(Direction::Left));
+    }
+    jobs(cx, h, &[running("j1", "one", None)]);
+    click_in(cx, h, "job-pill-j1");
+    slid(cx, h);
+    let (sheet, main) = (bounds_in(cx, h, "job-sheet").unwrap(), bounds_in(cx, h, "pane-main").unwrap());
+    let edge = px(crate::views::floating_pane::EDGE);
+    assert_eq!((sheet.left(), sheet.right()), (main.left() + edge, main.right() - edge));
+}
+
+/// Its job ends: the pill goes, the panel stays and says how.
+#[gpui::test]
+fn the_panel_outlives_its_jobs_pill_and_shows_the_result(cx: &mut TestAppContext) {
+    let _home = job_home();
+    let job = stored("j1", "halfway");
+    store(vec![job.clone()]);
+    let (_f, h, _, _s) = pages(cx);
+    let keys_were = keyboard(cx, h);
+    jobs(cx, h, &[running("j1", "j1's label", None)]);
+    click_in(cx, h, "job-pill-j1");
+    assert!(panel_shows(cx, h, "halfway"));
+
+    let now = Utc::now();
+    store(vec![]);
+    let failed = JobRecord { exit_code: Some(3), ..JobRecord::finished(&job, JobStatus::Failed, now) };
+    record_finished_jobs("alpha", vec![failed], now).unwrap();
+    slid(cx, h);
+    let sheet = bounds_in(cx, h, "job-sheet").unwrap();
+    cx.update(|cx| cx.set_reduce_motion(false));
+    jobs(cx, h, &[]);
+    assert!(anywhere(cx, h).is_empty(), "no pill");
+    // It takes the row's room without jumping there.
+    let edge = px(crate::views::floating_pane::EDGE);
+    let end = bounds_in(cx, h, "main-area").unwrap().bottom() - edge;
+    let mut bottom = bounds_in(cx, h, "job-sheet").unwrap().bottom();
+    assert_eq!(bottom, sheet.bottom(), "where it was, at first");
+    let mut steps = 0;
+    while bottom < end && steps < 60 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        let next = bounds_in(cx, h, "job-sheet").unwrap();
+        assert!(next.bottom() >= bottom && next.bottom() <= end, "{:?} after {bottom:?}, to {end:?}", next.bottom());
+        assert_eq!((next.origin, next.right()), (sheet.origin, sheet.right()), "only its bottom moves");
+        (bottom, steps) = (next.bottom(), steps + 1);
+    }
+    assert!(bottom == end && steps > 3, "{bottom:?} of {end:?} in {steps} frames");
+    let status = |cx: &mut TestAppContext| {
+        read(cx, h, |w, cx| w.offscreen_job_panel().and_then(|p| p.read(cx).row().map(|r| r.status_label())))
+    };
+    update(cx, h, |w, _, cx| w.offscreen_job_panel().unwrap().update(cx, |p, _| p.refresh()));
+    assert!(until(cx, h, |cx| status(cx).as_deref() == Some("Failed · exit 3")), "{:?}", status(cx));
+    assert!(bounds_in(cx, h, "job-sheet-cancel").is_none(), "nothing to cancel");
+    assert!(panel_shows(cx, h, "halfway") && in_panel(cx, h));
+    keys(cx, h, "escape");
+    assert_eq!((panel(cx, h), keyboard(cx, h)), (None, keys_were));
+}
+
+/// A job that finished between the sidebar's read and the click is found in
+/// the history; one that is nowhere says so.
+#[gpui::test]
+fn a_pill_of_a_job_that_just_ended_still_opens(cx: &mut TestAppContext) {
+    let _home = job_home();
+    let (job, now) = (stored("j1", "all done"), Utc::now());
+    record_finished_jobs("alpha", vec![JobRecord::finished(&job, JobStatus::Ok, now)], now).unwrap();
+    let (_f, h, _, _s) = pages(cx);
+    jobs(cx, h, &[running("j1", "one", None), running("j2", "two", None)]);
+    click_in(cx, h, "job-pill-j1");
+    assert!(panel_shows(cx, h, "all done"));
+    click_in(cx, h, "job-pill-j2");
+    let title = read(cx, h, |w, cx| w.offscreen_job_panel().unwrap().read(cx).title());
+    assert_eq!(title.as_deref(), Some("j2 · two"), "by its pill's label");
+    let said = |cx: &mut TestAppContext| read(cx, h, |w, cx| w.offscreen_job_panel().unwrap().read(cx).message());
+    // The next read is a few real seconds off.
+    let again = |cx: &mut TestAppContext| {
+        update(cx, h, |w, _, cx| w.offscreen_job_panel().unwrap().update(cx, |p, _| p.refresh()))
+    };
+    assert!(until(cx, h, |cx| {
+        again(cx);
+        said(cx).as_deref() == Some(shelbi_app::jobs::GONE_TEXT)
+    }));
+}
+
+/// It goes with what it is over, as an issue's pane does, and isn't there on
+/// the way back: another page, another project, its split pane closing.
+#[gpui::test]
+fn the_panel_goes_when_its_page_or_pane_does(cx: &mut TestAppContext) {
+    let _home = job_home();
+    store(vec![stored("j1", "one"), stored("j2", "two")]);
+    let (_f, h, _, _s) = pages(cx);
+    let shell = shell_pane(cx, h);
+    let both = [running("j1", "one", None), in_pane("j2", "two", &shell)];
+    jobs(cx, h, &both);
+    let gone = |cx: &mut TestAppContext| {
+        draw(cx, h);
+        read(cx, h, |w, _| w.offscreen_job_panel()).is_none()
+    };
+    for pill in ["job-pill-j1", "job-pill-j2"] {
+        click_in(cx, h, pill);
+        assert!(panel(cx, h).is_some());
+        go(cx, h, &ws("one"));
+        assert!(gone(cx), "{pill}: with its page");
+        go(cx, h, &Page::Orchestrator);
+        assert!(gone(cx), "{pill}: and it doesn't come back");
+    }
 
     click_in(cx, h, "job-pill-j2");
-    assert_eq!(at(cx, h), Some(Page::Jobs));
-    assert_eq!(sheet_opens(cx, h).as_deref(), Some("j2"), "before the screen had read anything");
-
-    go(cx, h, &Page::Orchestrator);
-    click_in(cx, h, "job-pill-j1");
-    assert_eq!(at(cx, h), Some(Page::Jobs));
-    assert_eq!(sheet(cx, h).as_deref(), Some("j1"), "at once, in place of j2");
-
-    // j3 started since the screen's last read, and finished since the
-    // sidebar's: it is in the history.
-    works_on(cx, h, "one", Some(&task_of("one")));
-    go(cx, h, &ws("one"));
-    jobs(cx, h, &[running("j3", "j3's label", Some("one"))]);
-    store(vec![]);
-    record_finished_jobs("alpha", vec![JobRecord::finished(&job("j3", Some("one")), JobStatus::Ok, now)], now).unwrap();
-    click_in(cx, h, "job-pill-j3");
-    assert_ne!(sheet(cx, h).as_deref(), Some("j1"), "not the job that was open");
-    assert_eq!(sheet_opens(cx, h).as_deref(), Some("j3"));
-
-    // A split pane's, on the first click though the pane isn't focused.
-    go(cx, h, &Page::Orchestrator);
-    let pane = shell_pane(cx, h);
-    let main = bounds_in(cx, h, "pane-main").unwrap().center();
-    vcx(cx, h).simulate_click(main, gpui::Modifiers::none());
+    update(cx, h, |w, window, cx| {
+        let at = w.pane_home().unwrap();
+        w.pane_close(&at, &shell, window, cx)
+    });
     draw(cx, h);
-    assert!(!pane_has_keys(cx, h, &pane), "the main pane has the keyboard");
-    store(vec![job("j4", None)]);
-    jobs(cx, h, &[in_pane("j4", "j4's label", &pane)]);
-    click_in(cx, h, "job-pill-j4");
-    assert_eq!(at(cx, h), Some(Page::Jobs));
-    assert_eq!(sheet_opens(cx, h).as_deref(), Some("j4"));
+    assert!(gone(cx), "with its pane");
+    assert!(keyboard(cx, h).is_some(), "the keyboard isn't lost with it");
+
+    click_in(cx, h, "job-pill-j1");
+    assert!(panel(cx, h).is_some());
+    update(cx, h, |w, window, cx| w.switch_to("beta", window, cx));
+    draw(cx, h);
+    assert!(gone(cx), "with its project");
+    update(cx, h, |w, window, cx| w.switch_to("alpha", window, cx));
+    draw(cx, h);
+    draw(cx, h);
+    assert!(gone(cx));
+}
+
+/// Its width is the window's, like every floating pane's.
+#[gpui::test]
+fn a_drag_of_the_panels_edge_is_the_windows_width(cx: &mut TestAppContext) {
+    let _home = job_home();
+    store(vec![stored("j1", "one")]);
+    let (_f, h, _, _s) = pages(cx);
+    update(cx, h, |w, _, _| w.window_state.task_pane_width = 600.0);
+    jobs(cx, h, &[running("j1", "one", None)]);
+    click_in(cx, h, "job-pill-j1");
+    slid(cx, h);
+    assert_eq!(bounds_in(cx, h, "job-sheet").unwrap().size.width, px(600.0));
+    let edge = bounds_in(cx, h, "job-sheet-resize").unwrap().center();
+    let to = point(edge.x - px(100.0), edge.y);
+    let mut v = vcx(cx, h);
+    v.simulate_mouse_down(edge, gpui::MouseButton::Left, gpui::Modifiers::none());
+    v.simulate_mouse_move(to, Some(gpui::MouseButton::Left), gpui::Modifiers::none());
+    v.simulate_mouse_up(to, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(bounds_in(cx, h, "job-sheet").unwrap().size.width, px(700.0));
+    assert_eq!(read(cx, h, |w, _| w.window_state.task_pane_width), 700.0);
 }

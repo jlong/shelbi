@@ -15,7 +15,7 @@
 //! orchestrator's, or a worker's while its workspace or review slot is on the
 //! task it started them for), and a session split beside it has those started
 //! in it ([`pane_jobs`]). A job that is nobody's here is on the Jobs screen
-//! alone. A click opens the job there.
+//! alone. A click opens the job's panel over the pane (`app_job_panel.rs`).
 //!
 //! The row takes its height from what is over it, and is there only while a
 //! job runs. It is one line however many jobs there are and however narrow
@@ -27,7 +27,7 @@
 //! right-click menu do is `app_sim_pills.rs`'s. A remote window's jobs and
 //! simulators are its host's, which its sidebar carries.
 
-use gpui::{div, px, AnyElement, ClickEvent, Context, Div, Role, SharedString, Stateful, Window};
+use gpui::{div, px, AnyElement, ClickEvent, Context, Div, Role, SharedString, Stateful};
 use gpui::{MouseButton, MouseDownEvent};
 use shelbi_app::panes::pages::{pane_jobs, pane_sims};
 use shelbi_app::panes::PaneId;
@@ -50,6 +50,8 @@ const DOT: f32 = 6.0;
 /// The row's room under it, and at its sides (a header's name starts there).
 const FOOT: f32 = 12.0;
 const SIDE: f32 = 16.0;
+/// What the row takes from the pane over it.
+pub(super) const ROW_H: f32 = PILL_H + FOOT;
 /// A simulator pill's phone.
 const PHONE: f32 = 12.0;
 /// How often a starting simulator's phone breathes draws (the project dot's).
@@ -57,17 +59,39 @@ const PULSE_FPS: f32 = 15.0;
 
 impl ShelbiWindow {
     /// `body`, the main pane's view, over the pills of the jobs running for
-    /// it. `body` as it is with none.
+    /// it, and under the panel of the job that is open. `body` as it is with
+    /// neither.
     pub(super) fn over_job_pills(&self, body: AnyElement, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(page) = self.pane_home().and_then(|at| at.page) else {
             return body;
         };
         let main = self.shown_panes().and_then(|set| set.layout.main_pane().cloned());
         let sims = page.sims(&self.model, main.as_ref());
-        match row(&page.key(), "job-pills", page.jobs(&self.model), sims, main, theme, cx) {
-            Some(row) => over(body, row).into_any_element(),
-            None => body,
+        let row = row(&page.key(), "job-pills", page.jobs(&self.model), sims, main, theme, cx);
+        let panel = self.job_panel_over(None);
+        if row.is_none() && panel.is_none() {
+            return body;
         }
+        over(body, panel, row).into_any_element()
+    }
+
+    /// Whether `pane` of the page that shows (`None`: its main pane) has a row
+    /// of pills.
+    pub(super) fn has_pills(&self, pane: Option<&PaneId>) -> bool {
+        if let Some(id) = pane {
+            return !pane_jobs(&self.model, id).is_empty() || !pane_sims(&self.model, id).is_empty();
+        }
+        let Some(page) = self.pane_home().and_then(|at| at.page) else {
+            return false;
+        };
+        let main = self.shown_panes().and_then(|set| set.layout.main_pane());
+        !page.jobs(&self.model).is_empty() || !page.sims(&self.model, main).is_empty()
+    }
+
+    /// The focused split pane (offscreen pictures).
+    #[cfg(feature = "visual-check")]
+    pub(crate) fn offscreen_focused_pane(&self) -> Option<PaneId> {
+        self.shown_panes().map(|set| set.layout.focused().clone())
     }
 
     /// Job `id` runs, started in the focused split pane (offscreen pictures).
@@ -99,19 +123,6 @@ impl ShelbiWindow {
         });
         cx.notify();
     }
-
-    /// Open job `id` on the Jobs screen, as its row there does.
-    pub(super) fn open_job(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        // A split Jobs page gives the keyboard to the pane the job opens in.
-        self.picked = Some(Page::Jobs);
-        self.run(CommandKind::ShowView(View::Jobs), window, cx);
-        if !matches!(self.client.view(), View::Jobs) {
-            return;
-        }
-        if let Some(screen) = &self.jobs_reminders {
-            screen.update(cx, |v, cx| v.open_job(id, cx));
-        }
-    }
 }
 
 /// The pills of the jobs and simulators started in split pane `id` (or, for
@@ -126,7 +137,8 @@ pub(crate) fn split_pane_row(
     row(id.as_str(), &format!("job-pills-{id}"), pane_jobs(model, id), pane_sims(model, id), Some(id.clone()), theme, cx)
 }
 
-fn over(body: AnyElement, row: Stateful<Div>) -> Div {
+/// `body` over `row`, with `panel` over the body and clear of the row.
+fn over(body: AnyElement, panel: Option<AnyElement>, row: Option<Stateful<Div>>) -> Div {
     div()
         .flex()
         .flex_col()
@@ -134,14 +146,14 @@ fn over(body: AnyElement, row: Stateful<Div>) -> Div {
         .size_full()
         .min_h_0()
         .min_w_0()
-        .child(div().flex().flex_1().min_h_0().min_w_0().child(body))
-        .child(row)
+        .child(div().relative().flex().flex_1().min_h_0().min_w_0().overflow_hidden().child(body).children(panel))
+        .children(row)
 }
 
 /// The row of `jobs`' pills then `sims`', or none without any. `key` is whose
 /// it is: each pane's row keeps its own scroll. `pane` is the pane it is
-/// under, which a simulator opens beside (`None`: the main pane of a page
-/// that isn't split).
+/// under, which a job's panel opens over and a simulator beside (`None`: the
+/// main pane of a page that isn't split).
 fn row(
     key: &str,
     selector: &str,
@@ -155,7 +167,7 @@ fn row(
         return None;
     }
     let selector = selector.to_string();
-    let mut pills: Vec<AnyElement> = jobs.into_iter().map(|job| pill(job, theme, cx).into_any_element()).collect();
+    let mut pills: Vec<AnyElement> = jobs.into_iter().map(|job| pill(job, pane.clone(), theme, cx).into_any_element()).collect();
     pills.extend(sims.into_iter().map(|sim| sim_pill(sim, pane.clone(), theme, cx)));
     let row = div()
         .id(SharedString::from(format!("job-pills-{key}")))
@@ -175,11 +187,12 @@ fn row(
     Some(row)
 }
 
-/// One job's pill: a dot in the color of a running job, and its label.
-fn pill(job: &RunningJob, theme: &Theme, cx: &mut Context<ShelbiWindow>) -> impl IntoElement {
+/// One job's pill: a dot in the color of a running job, and its label. A
+/// click opens the job's panel over `pane`, or closes it.
+fn pill(job: &RunningJob, pane: Option<PaneId>, theme: &Theme, cx: &mut Context<ShelbiWindow>) -> impl IntoElement {
     let id = SharedString::from(format!("job-pill-{}", job.id));
     let selector = id.clone();
-    let open = job.id.clone();
+    let (open, label) = (job.id.clone(), job.label.clone());
     let dot: Div = div().flex_none().size(px(DOT)).rounded_full().bg(theme.progress);
     let el = div()
         .id(id.clone())
@@ -199,7 +212,7 @@ fn pill(job: &RunningJob, theme: &Theme, cx: &mut Context<ShelbiWindow>) -> impl
         .text_color(theme.text_loud)
         .cursor_pointer()
         .tooltip(style::tooltip(format!("{} · {}", job.id, job.label)))
-        .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| w.open_job(&open, window, cx)));
+        .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| w.job_pill_clicked(&open, &label, pane.clone(), window, cx)));
     motion::fill_layer(el, id, px(PILL_H / 2.0), [theme.background, theme.background_hover, theme.background_active])
         .child(dot)
         .child(div().min_w_0().truncate().child(job.label.clone()))

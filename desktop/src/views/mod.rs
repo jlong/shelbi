@@ -118,6 +118,7 @@ pub mod issues_settings;
 pub mod docs;
 pub mod docs_onboarding;
 pub mod docs_settings;
+pub mod job_panel;
 pub mod jobs;
 pub mod jobs_reminders;
 pub mod list_screen;

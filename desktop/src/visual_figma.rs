@@ -2332,7 +2332,11 @@ impl Run {
             }
             let jobs = handle.update(&mut self.cx, |w, _, cx| w.offscreen_jobs(cx)).unwrap();
             if let Some(v) = jobs {
-                v.update(&mut self.cx, |v, cx| v.poll(cx));
+                v.update(&mut self.cx, |v, cx| v.panel().clone().update(cx, |p, cx| p.poll(cx)));
+            }
+            let job_panel = handle.update(&mut self.cx, |w, _, _| w.offscreen_job_panel()).unwrap();
+            if let Some(p) = job_panel {
+                p.update(&mut self.cx, |p, cx| p.poll(cx));
             }
             let reminders = handle.update(&mut self.cx, |w, _, cx| w.offscreen_reminders(cx)).unwrap();
             if let Some(v) = reminders {
@@ -3385,9 +3389,9 @@ impl Run {
         let handle = self.open();
         self.click(handle, View::Jobs);
         let jobs = handle.update(&mut self.cx, |w, _, cx| w.offscreen_jobs(cx)).unwrap().expect("the Jobs view");
-        let loaded = self.wait(handle, Duration::from_secs(10), |cx| jobs.read_with(cx, |v, _| v.model().rows().len() == 8));
+        let loaded = self.wait(handle, Duration::from_secs(10), |cx| jobs.read_with(cx, |v, cx| v.model(cx).rows().len() == 8));
         self.expect("jobs: the eight fixture jobs load", loaded);
-        let ids: Vec<String> = jobs.read_with(&self.cx, |v, _| v.model().rows().iter().map(|r| r.id.clone()).collect());
+        let ids: Vec<String> = jobs.read_with(&self.cx, |v, cx| v.model(cx).rows().iter().map(|r| r.id.clone()).collect());
         self.expect("jobs: running newest first, then finished", ids == ["j7", "j6", "j5", "j4", "j3", "j2", "j1", "j0"]);
         self.save(handle, "jobs");
         self.jobs_nav_count(4);
@@ -3399,13 +3403,13 @@ impl Run {
         let handle = self.open();
         self.click(handle, View::Jobs);
         let jobs = handle.update(&mut self.cx, |w, _, cx| w.offscreen_jobs(cx)).unwrap().expect("the Jobs view");
-        let loaded = self.wait(handle, Duration::from_secs(10), |cx| jobs.read_with(cx, |v, _| v.model().rows().len() == 8));
+        let loaded = self.wait(handle, Duration::from_secs(10), |cx| jobs.read_with(cx, |v, cx| v.model(cx).rows().len() == 8));
         self.expect("jobs-sheet: the jobs load", loaded);
         handle
-            .update(&mut self.cx, |_, _, cx| jobs.update(cx, |v, cx| v.open_job("j7", cx)))
+            .update(&mut self.cx, |_, _, cx| jobs.update(cx, |v, cx| v.offscreen_open("j7", cx)))
             .unwrap();
         let shown = self.wait(handle, Duration::from_secs(10), |cx| {
-            jobs.read_with(cx, |v, _| v.sheet_has_terminal())
+            jobs.read_with(cx, |v, cx| v.panel().read(cx).has_terminal())
         });
         self.expect("jobs-sheet: the sheet shows the job's output", shown);
         // The slide runs on the executor's clock, not the one `settle` moves.
@@ -3420,7 +3424,7 @@ impl Run {
         self.click(handle, View::Jobs);
         let jobs = handle.update(&mut self.cx, |w, _, cx| w.offscreen_jobs(cx)).unwrap().expect("the Jobs view");
         let empty = self.wait(handle, Duration::from_secs(10), |cx| {
-            jobs.read_with(cx, |v, _| *v.model() == shelbi_app::jobs::JobsModel::Empty)
+            jobs.read_with(cx, |v, cx| *v.model(cx) == shelbi_app::jobs::JobsModel::Empty)
         });
         self.expect("jobs-empty: no jobs says so", empty);
         self.save(handle, "jobs-empty");
@@ -3432,7 +3436,8 @@ impl Run {
     /// its first simulator's menu (`job-pills-sim-menu`), beside a shell with
     /// a job and a simulator of its own (`job-pills-split`), in a main pane as
     /// narrow as it goes (`job-pills-narrow`), and charlie's
-    /// (`job-pills-workspace`).
+    /// (`job-pills-workspace`). A job's panel is open from its pill over the
+    /// orchestrator (`job-panel`) and over that shell (`job-panel-split`).
     fn job_pills(&mut self) {
         use shelbi_app::panes::{Direction, LaunchKind, PaneCommand};
         use shelbi_app::view::{RunningJob, RunningSim};
@@ -3481,6 +3486,10 @@ impl Run {
             .unwrap();
         self.capture(handle, "job-pills-sim-menu");
         handle.update(&mut self.cx, |w, _, cx| w.close_sim_pill_menu(cx)).unwrap();
+        let stored = shelbi_state::awareness::read_awareness(PROJECT).expect("the fixture's jobs").jobs;
+        self.job_panel(handle, "j4", "Desktop build");
+        self.capture(handle, "job-panel");
+        handle.update(&mut self.cx, |w, _, cx| w.drop_job_panel(cx)).unwrap();
         let command = |run: &mut Self, cmd: PaneCommand| {
             handle.update(&mut run.cx, |w, window, cx| w.run_pane_command(cmd, window, cx)).unwrap();
             run.settle(handle);
@@ -3493,6 +3502,9 @@ impl Run {
         handle.update(&mut self.cx, |w, _, cx| w.offscreen_pane_sim("s5", "iPhone 16e", cx)).unwrap();
         self.settle(handle);
         self.capture(handle, "job-pills-split");
+        self.job_panel(handle, "j8", "Pane tests");
+        self.capture(handle, "job-panel-split");
+        handle.update(&mut self.cx, |w, _, cx| w.drop_job_panel(cx)).unwrap();
         for _ in 0..12 {
             command(self, PaneCommand::Resize(Direction::Left));
         }
@@ -3502,8 +3514,54 @@ impl Run {
         self.click(handle, View::Session("charlie".into()));
         self.settle(handle);
         self.save(handle, "job-pills-workspace");
+        shelbi_state::awareness::update_awareness(PROJECT, |store| {
+            store.jobs = stored;
+            Ok(())
+        })
+        .expect("put the fixture's jobs back");
         self.sidebar.running_jobs = was;
         self.sidebar.running_sims = sims_were;
+    }
+
+    /// Click the pill of job `id`, which has printed a few lines: its panel is
+    /// open over the pane the pill is on.
+    fn job_panel(&mut self, handle: WindowHandle<ShelbiWindow>, id: &str, label: &str) {
+        use shelbi_state::awareness::{job_output_path, update_awareness, Job, JobKind};
+        let log = job_output_path(PROJECT, id).expect("the output path");
+        std::fs::create_dir_all(log.parent().expect("the job dir")).expect("make the job dir");
+        let printed = "   Compiling acme-web v0.4.0\r\n    Finished `test` profile in 48.21s\r\n     Running unittests src/main.rs\r\n\r\nrunning 214 tests\r\ntest views::orders::tests::a_filter_narrows_the_list ... \x1b[32mok\x1b[m\r\ntest views::orders::tests::an_empty_page_says_so ... \x1b[32mok\x1b[m\r\ntest views::cart::tests::the_total_follows_the_rows ... \x1b[32mok\x1b[m\r\n";
+        std::fs::write(&log, printed).expect("write the job's output");
+        let mut job = Job {
+            id: id.into(),
+            kind: JobKind::Command,
+            target: "cargo test".into(),
+            label: Some(label.into()),
+            started_at: pinned_now() - chrono::Duration::minutes(4),
+            runner_pid: None,
+            estimate: None,
+            next_alert_at: None,
+            started_by: None,
+            started_in: None,
+            remote: None,
+        };
+        job.set_estimate(std::time::Duration::from_secs(12 * 60));
+        update_awareness(PROJECT, |store| {
+            store.jobs = vec![job];
+            Ok(())
+        })
+        .expect("write the job");
+        let pane = (id == "j8").then(|| {
+            handle.update(&mut self.cx, |w, _, _| w.offscreen_focused_pane()).unwrap().expect("a split pane")
+        });
+        handle
+            .update(&mut self.cx, |w, window, cx| w.job_pill_clicked(id, label, pane, window, cx))
+            .unwrap();
+        let panel = handle.update(&mut self.cx, |w, _, _| w.offscreen_job_panel()).unwrap().expect("the job's panel");
+        let shown = self.wait(handle, Duration::from_secs(10), |cx| panel.read_with(cx, |p, _| p.has_terminal()));
+        self.expect("job-panel: it shows the job's output", shown);
+        // The slide runs on the executor's clock, not the one `settle` moves.
+        self.cx.advance_clock(crate::views::column_swap::SLIDE);
+        self.settle(handle);
     }
 
     /// The Jobs & Reminders nav row counting the `running` jobs the Jobs

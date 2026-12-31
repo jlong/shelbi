@@ -20,6 +20,10 @@ use super::*;
 use crate::remote_fixture::{FarHost, FarSims, PROJECT};
 use crate::views::sim_view::TEST_SHOTS;
 
+/// The host's jobs, from their pills (`job-pill-panel`).
+#[path = "app_far_job_tests.rs"]
+mod jobs;
+
 const IPHONE: (&str, &str) = ("iPhone 17", "iOS 26.3");
 const PHONE: (&str, &str) = ("Medium Phone", "Android 17");
 

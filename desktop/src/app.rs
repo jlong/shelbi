@@ -2094,6 +2094,9 @@ pub struct ShelbiWindow {
     /// The Jobs and Reminders screen (palette-only; Reminders is found by
     /// typing), created the first time either segment is shown.
     jobs_reminders: Option<Entity<JobsRemindersView>>,
+    /// The panel of the job whose pill was clicked, over its pane
+    /// (`app_job_panel.rs`).
+    job_over: Option<job_panel::JobOver>,
     /// The Changelog page, created the first time it is shown.
     changelog: Option<Entity<ChangelogView>>,
     /// The Documentation (its tree in the leading column, its document in the main
@@ -3838,6 +3841,7 @@ impl ShelbiWindow {
             prefetch_activity: false,
             machines: None,
             jobs_reminders: None,
+            job_over: None,
             changelog: None,
             docs: None,
             docs_return: None,
@@ -5055,6 +5059,7 @@ impl ShelbiWindow {
         if let Some(machines) = self.machines.take() {
             machines.update(cx, |v, _| v.stop_workers());
         }
+        self.drop_job_panel(cx);
         if let Some(jobs_reminders) = self.jobs_reminders.take() {
             jobs_reminders.update(cx, |v, cx| v.stop_workers(cx));
         }
@@ -7433,8 +7438,8 @@ impl ShelbiWindow {
         screen
     }
 
-    /// A drag of a floating pane's edge (the task pane, the job and reminder
-    /// sheets) ended on `width`: the window keeps it, like the sidebar's,
+    /// A drag of a floating pane's edge (the task pane, a job's panel, a
+    /// reminder's sheet) ended on `width`: the window keeps it, like the sidebar's,
     /// and every pane it shows takes it.
     fn pane_width_chosen(&mut self, width: f32, cx: &mut Context<Self>) {
         self.window_state.task_pane_width = width;
@@ -7444,6 +7449,7 @@ impl ShelbiWindow {
         if let Some(jobs_reminders) = &self.jobs_reminders {
             jobs_reminders.update(cx, |v, cx| v.set_pane_width(width, cx));
         }
+        self.set_job_panel_width(width, cx);
         self.schedule_save(cx);
     }
 
@@ -7547,6 +7553,8 @@ impl ShelbiWindow {
         }
         let issues = self.ensure_issues(window, cx);
         issues.update(cx, |v, cx| v.open_task_over(id, cx));
+        // One floating pane at a time.
+        self.drop_job_panel(cx);
         self.detail_over = Some(shown);
         cx.notify();
     }
@@ -8787,6 +8795,7 @@ impl ShelbiWindow {
         self.client.open_overlay(overlay.nav());
         if self.overlay.is_none() {
             self.overlay_opened = Some((self.clock)());
+            self.note_job_panel_keys(window, cx);
         }
         self.overlay = Some(overlay);
         self.tab_menu.close((self.clock)());
@@ -8874,6 +8883,7 @@ impl ShelbiWindow {
         let closed = self.overlay.take();
         self.client.close_overlay();
         match self.client.focus() {
+            Focus::Main if self.give_job_panel_keys(cx) => {}
             Focus::Main => self.focus_main_view(window, cx),
             Focus::Sidebar => self.focus_handle.focus(window, cx),
         }
@@ -10500,6 +10510,8 @@ impl ShelbiWindow {
                     &self.model,
                     surfaces,
                     &self.pane_menu,
+                    // Over a split pane, not the main one: that is in `body`.
+                    &|id| self.job_panel_over(Some(id)),
                     &self.surface.track,
                     self.lifted_pane().as_ref(),
                     cx.background_executor().now(),
@@ -10957,6 +10969,7 @@ impl ShelbiWindow {
             self.sync_chat(window, cx);
         }
         self.settle_detail_over(cx);
+        self.settle_job_panel(window, cx);
         if self.rename.is_some() && !self.renaming() {
             let this = cx.entity().downgrade();
             window.defer(cx, move |window, cx| {
@@ -11416,7 +11429,7 @@ impl ShelbiWindow {
                 .get(&tab)
                 .map(|set| {
                     let now = cx.background_executor().now();
-                    crate::panes::render::render(set, &tab, div().into_any_element(), &self.model, &surfaces, &self.pane_menu, &card_track, self.lifted_pane().as_ref(), now, cx)
+                    crate::panes::render::render(set, &tab, div().into_any_element(), &self.model, &surfaces, &self.pane_menu, &|_| None, &card_track, self.lifted_pane().as_ref(), now, cx)
                 });
             let laid_out = self.panes.get(&tab).is_some_and(|set| set.lays_out());
             let main = div()
@@ -12133,6 +12146,9 @@ pub(crate) mod surface_host;
 
 #[path = "app_pane_menu.rs"]
 mod pane_menu_host;
+
+#[path = "app_job_panel.rs"]
+mod job_panel;
 
 #[path = "app_job_pills.rs"]
 pub(crate) mod job_pills;

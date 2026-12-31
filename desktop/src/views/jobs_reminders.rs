@@ -121,7 +121,7 @@ impl JobsRemindersView {
                 if let Some(jobs) = &self.jobs {
                     jobs.update(cx, |v, cx| {
                         v.dismiss_sheet(cx);
-                        v.set_active(false);
+                        v.set_active(false, cx);
                     });
                 }
             }
@@ -139,8 +139,8 @@ impl JobsRemindersView {
         match segment {
             Segment::Jobs => {
                 if let Some(jobs) = &self.jobs {
-                    jobs.update(cx, |v, _| {
-                        v.set_active(true);
+                    jobs.update(cx, |v, cx| {
+                        v.set_active(true, cx);
                         v.request_focus();
                     });
                 }
@@ -224,19 +224,11 @@ impl JobsRemindersView {
         }
     }
 
-    /// Open job `id` on the Jobs segment, which shows
-    /// ([`JobsView::open_job`]).
-    pub fn open_job(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(jobs) = &self.jobs {
-            jobs.update(cx, |v, cx| v.open_job(id, cx));
-        }
-    }
-
     /// The window is dropping the screen (a project switch): stop both
     /// segments' reads without waiting on one in flight.
     pub fn stop_workers(&mut self, cx: &mut Context<Self>) {
         if let Some(jobs) = &self.jobs {
-            jobs.update(cx, |v, _| v.stop_workers());
+            jobs.update(cx, |v, cx| v.stop_workers(cx));
         }
         if let Some(reminders) = &self.reminders {
             reminders.update(cx, |v, _| v.stop_workers());
@@ -258,7 +250,7 @@ impl JobsRemindersView {
     /// The selected segment's counts.
     fn summary(&self, cx: &gpui::App) -> Option<String> {
         match self.segment {
-            Segment::Jobs => self.jobs.as_ref().and_then(|v| v.read(cx).summary()),
+            Segment::Jobs => self.jobs.as_ref().and_then(|v| v.read(cx).summary(cx)),
             Segment::Reminders => self.reminders.as_ref().and_then(|v| v.read(cx).summary()),
         }
     }
@@ -432,7 +424,7 @@ mod tests {
         let reminders = view.read_with(&vcx, |v, _| v.reminders()).unwrap();
         assert!(reminders.read_with(&vcx, |v, _| !v.sheet_open() && !v.is_active()));
         let jobs = view.read_with(&vcx, |v, _| v.jobs()).expect("the Jobs segment, built");
-        assert!(jobs.read_with(&vcx, |v, _| v.is_active()));
+        assert!(jobs.read_with(&vcx, |v, cx| v.panel().read(cx).is_active()));
         let control = vcx.debug_bounds("jobs-reminders-segments").expect("the control");
         assert!((center_x(control) - 500.0).abs() < 0.5, "still centered: {control:?}");
 
@@ -441,7 +433,7 @@ mod tests {
         click(&mut vcx, at);
         assert_eq!(*selected.borrow(), vec![View::Jobs, View::Reminders]);
         assert!(vcx.debug_bounds("reminder-row-r1").is_some() && vcx.debug_bounds("reminder-sheet").is_none());
-        assert!(reminders.read_with(&vcx, |v, _| v.is_active()) && jobs.read_with(&vcx, |v, _| !v.is_active()));
+        assert!(reminders.read_with(&vcx, |v, _| v.is_active()) && jobs.read_with(&vcx, |v, cx| !v.panel().read(cx).is_active()));
         // The selected segment again changes nothing.
         let at = vcx.debug_bounds("reminders-segment").unwrap().center();
         click(&mut vcx, at);

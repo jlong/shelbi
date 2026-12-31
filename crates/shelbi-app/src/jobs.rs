@@ -35,6 +35,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Datelike, Local, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
 use shelbi_state::awareness::{job_id_number, short_sha, Job, JobKind, JobPlace, JobRecord, JobStarter, JobStatus};
 
 use crate::estimate::{EstimateProgress, OVERDUE_TONE};
@@ -77,22 +78,24 @@ const TAIL_READ: u64 = 8 * 1024;
 /// The longest last line a row keeps (a client cuts it to its width).
 const TAIL_MAX_CHARS: usize = 400;
 
-/// What the screen says in a remote project's window: its store is on the
-/// far machine and nothing reads it over the link yet.
-pub const REMOTE_TEXT: &str = "Jobs aren't available for remote projects yet.";
+/// What the screen says in a remote project's window whose host runs a Shelbi
+/// from before it could send its jobs.
+pub const REMOTE_TEXT: &str = "The Shelbi on the other machine is too old to show its jobs. Update it there.";
 
 /// How often a client re-reads the store while the screen is open. Also the
 /// cadence the running Duration and the Finished ages tick over at.
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(3);
 
 /// One read of a project's jobs ([`crate::source::ProjectSource::jobs`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum JobsRead {
     /// The running jobs (store order) and the finished ones (the history),
     /// with each running command's last output line by job id (`tails`: a
     /// job missing from it has printed nothing yet).
     Jobs { running: Vec<Job>, finished: Vec<JobRecord>, tails: BTreeMap<String, String> },
-    /// The source can't read the store (a remote project's window).
+    /// The source can't read the store (a host too old to send it,
+    /// [`REMOTE_TEXT`]).
     Unavailable,
     /// The store couldn't be read or parsed.
     Failed(String),
@@ -669,14 +672,27 @@ pub const SAVED_OUTPUT_MAX: u64 = 256 * 1024;
 /// terminal of a running command, the saved output of a finished one, or a
 /// line saying why there is neither. Both clients open a sheet from a row
 /// with [`sheet_output`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SheetOutput {
     /// Attach (read-only) to the session of this name: the job's terminal.
     Live { session: String },
     /// The saved output, ready to feed a terminal emulator ([`saved_output`]).
-    Saved(Vec<u8>),
+    Saved(#[serde(with = "crate::base64::bytes")] Vec<u8>),
     /// Nothing to show, and why.
     Message(String),
+}
+
+/// What the sheet says for a job whose output, or whose record, is gone.
+pub const GONE_TEXT: &str = "Its output is no longer kept.";
+
+/// [`sheet_output`] for job `id` of the local project `project`, by its record
+/// as it is now: what a far machine answers a remote window's sheet.
+pub fn sheet_output_of(project: &str, id: &str) -> SheetOutput {
+    match JobsModel::from_read(read_local(project)).rows().iter().find(|r| r.id == id) {
+        Some(row) => sheet_output(project, row),
+        None => SheetOutput::Message(GONE_TEXT.to_string()),
+    }
 }
 
 /// What the sheet for `row` (a job of the local project `project`) shows. A
@@ -702,7 +718,7 @@ pub fn sheet_output(project: &str, row: &JobRow) -> SheetOutput {
         Ok(Ok(bytes)) if !bytes.is_empty() => SheetOutput::Saved(bytes),
         Ok(Ok(_)) => SheetOutput::Message("No output.".to_string()),
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            SheetOutput::Message("Its output is no longer kept.".to_string())
+            SheetOutput::Message(GONE_TEXT.to_string())
         }
         Ok(Err(e)) => SheetOutput::Message(format!("Couldn't read its output: {e}")),
         Err(e) => SheetOutput::Message(format!("Couldn't read its output: {e}")),
@@ -772,6 +788,33 @@ pub fn open_sheet(project: &str, row: &JobRow) -> SheetLoad {
         SheetOutput::Saved(bytes) => SheetLoad::Saved(bytes),
         SheetOutput::Message(m) => SheetLoad::Message(m),
     }
+}
+
+/// [`open_sheet`] for a job on `link`'s host: `output` asks there what its
+/// sheet shows, and a live terminal is attached to over the link. Blocking.
+pub(crate) fn open_sheet_over(
+    link: &dyn crate::source::remote::RelayLink,
+    output: impl Fn() -> SheetOutput,
+) -> SheetLoad {
+    use crate::session::{remote::attach_named_over, ConnectFailure};
+    let mut last = String::new();
+    for _ in 0..ATTACH_TRIES {
+        let session = match output() {
+            SheetOutput::Live { session } => session,
+            SheetOutput::Saved(bytes) => return SheetLoad::Saved(bytes),
+            SheetOutput::Message(why) => return SheetLoad::Message(why),
+        };
+        match attach_named_over(link, &session) {
+            Ok(connected) => return SheetLoad::Live(connected),
+            Err(ConnectFailure::Unreachable(why)) => return SheetLoad::Message(why),
+            // Only just started, its socket isn't answering yet; or it ended
+            // since, and asking again says how far it got.
+            Err(ConnectFailure::Starting(why) | ConnectFailure::Awaiting(why) | ConnectFailure::Message(why)) => last = why,
+            Err(ConnectFailure::Idle(_)) => {}
+        }
+        std::thread::sleep(ATTACH_RETRY);
+    }
+    SheetLoad::Message(last)
 }
 
 /// The end of a plain-text log at `path` as terminal input: at most

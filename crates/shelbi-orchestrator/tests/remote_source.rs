@@ -75,6 +75,38 @@ fn fixture() -> Home {
     home
 }
 
+/// Two of the project's commands: `j1` runs (its terminal gone), `j2` failed.
+fn jobs() {
+    use shelbi_state::awareness::{
+        job_output_path, record_finished_jobs, update_awareness, Job, JobKind, JobPlace, JobRecord, JobStatus,
+    };
+    let now = chrono::Utc::now();
+    let job = |id: &str| {
+        let log = job_output_path(PROJECT, id).unwrap();
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, format!("{id} printed this\n")).unwrap();
+        Job {
+            id: id.into(),
+            kind: JobKind::Command,
+            target: "make".into(),
+            label: Some("build".into()),
+            started_at: now,
+            runner_pid: None,
+            estimate: Some(std::time::Duration::from_secs(60)),
+            next_alert_at: None,
+            started_by: None,
+            started_in: Some(JobPlace::Orchestrator),
+            remote: None,
+        }
+    };
+    update_awareness(PROJECT, |s| {
+        s.jobs = vec![job("j1")];
+        Ok(())
+    })
+    .unwrap();
+    record_finished_jobs(PROJECT, vec![JobRecord::finished(&job("j2"), JobStatus::Failed, now)], now).unwrap();
+}
+
 /// Equal as the wire sees them (most answers have no `PartialEq`).
 #[track_caller]
 fn same<T: Serialize>(what: &str, local: T, remote: T) {
@@ -136,6 +168,27 @@ fn every_query_answers_over_the_relay_what_the_local_source_does() {
     same("changelog (unchanged)", local.changelog(Some(&stamp)), remote.changelog(Some(&stamp)));
     same("errors", local.errors(), remote.errors());
     same("zen_state", local.zen_state(), remote.zen_state());
+
+    // --- jobs: one running, one finished with its output kept
+    jobs();
+    let shelbi_app::jobs::JobsRead::Jobs { running, finished, .. } = local.jobs() else {
+        panic!("the fixture's jobs read");
+    };
+    assert_eq!((running.len(), finished.len()), (1, 1));
+    same("jobs", local.jobs(), remote.jobs());
+    let rows = shelbi_app::jobs::JobsModel::from_read(remote.jobs());
+    for row in rows.rows() {
+        let shown = |load| match load {
+            shelbi_app::jobs::SheetLoad::Saved(bytes) => String::from_utf8(bytes).unwrap(),
+            _ => panic!("{} has saved output", row.id),
+        };
+        let (here, there) = (shown(local.open_job(row)), shown(remote.open_job(row)));
+        assert!(here.contains(&format!("{} printed this", row.id)), "{here}");
+        assert_eq!(here, there);
+    }
+    let older = remote_answering(PROJECT, older_than("jobs"));
+    assert_eq!(older.jobs(), shelbi_app::jobs::JobsRead::Unavailable, "the screen says to update it");
+    assert!(older.project_exists());
 
     // --- workspaces and machines
     same("workspace_details", local.workspace_details("alpha"), remote.workspace_details("alpha"));

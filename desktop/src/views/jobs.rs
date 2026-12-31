@@ -46,73 +46,32 @@
 //! With no jobs at all the screen says what jobs are and offers the
 //! command that starts one, in the bootstrap screen's copyable command box.
 //!
-//! Clicking a row opens the job's sheet, drawn exactly like the issue pane
-//! (the shared [`super::floating_pane`]): floating over the table's right,
-//! [`EDGE`](super::floating_pane::EDGE) in from the top, right and bottom,
-//! at the window's task pane width (its left edge resizes it, and the board's
-//! pane follows), sliding in and back out. The table keeps its full width,
-//! scroll and selection under it; clicking another row shows that job in the
-//! pane.
+//! Clicking a row opens the job's panel ([`super::job_panel`]) floating over
+//! the table's right. The table keeps its full width, scroll and selection
+//! under it; clicking another row shows that job in the panel.
 //!
-//! ```text
-//! ┌ Jobs ──────────────────────────────────────────────────────┐
-//! │ j7 bundle …  running  4m 12s / 12m  ┌──────────────────────┐ │
-//! │ j6 checks …  overdue  …             │ j7 · bundle desktop ✕│ │
-//! │ (the table, full width under the    │ Status    ● Running  │ │
-//! │  pane, visible in its margins)      │ Duration  4m / 12m ▬ │ │
-//! │                                     │ Command   zsh -c …   │ │
-//! │                                     │ ┌ terminal ────────┐ │ │
-//! │                                     │ │ …                │ │ │
-//! │                                     │ └──────────────────┘ │ │
-//! │                                     │         [Cancel job] │ │
-//! │                                     └──────────────────────┘ │
-//! └────────────────────────────────────────────────────────────┘
-//! ```
-//!
-//! The Header reads `id · label`, then ✕. Under it, the job's Status (its
-//! glyph and tone), Duration (with the estimate bar while it runs against
-//! one), when it started and who started it, and its Command as property
-//! rows, then a running command's live
-//! terminal (watched, never typed into) or a finished one's saved output in
-//! a framed well, and Cancel while it runs. Escape or ✕ closes it. The loads
-//! are [`shelbi_app::jobs::open_sheet`]'s, the TUI's too.
-//!
-//! The awareness store and the history have no change notification, so the
-//! view re-reads them every [`REFRESH_INTERVAL`] while it is open, off the UI
-//! thread through the window's [`ProjectSource`] (a remote window's source
-//! says the far store isn't readable yet, and the view shows that line).
-//! Each read also repaints, which is what ticks the running durations and
-//! the Finished ages over.
-
-use std::time::{Duration, Instant};
+//! The reads are the panel's too ([`JobPanel`]): it re-reads the project's
+//! jobs while this view shows, and the list draws from them.
 
 use gpui::{
-    div, prelude::*, px, relative, AnyElement, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, Hsla,
-    KeyDownEvent, ScrollHandle, SharedString, Task, Window,
+    div, prelude::*, px, relative, AnyElement, App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, Hsla,
+    KeyDownEvent, ScrollHandle, SharedString, Subscription, Window,
 };
 use shelbi_app::jobs::{
-    clock_label, one_line, JobRow, JobsModel, JobsRead, SheetLoad, CANCEL_LABEL, EMPTY_COMMAND, EMPTY_DETAIL,
-    EMPTY_TITLE, REFRESH_INTERVAL, RUNNING_HEADING,
+    clock_label, one_line, JobRow, JobsModel, EMPTY_COMMAND, EMPTY_DETAIL, EMPTY_TITLE, RUNNING_HEADING,
 };
-use shelbi_app::source::{ProjectHandle, ProjectSource};
+use shelbi_app::source::ProjectHandle;
 use shelbi_app::theme::Tone;
 use shelbi_state::awareness::{JobKind, JobPlace, JobStatus};
 
 use super::estimate_bar;
-use super::floating_pane::{
-    self, header_button, property_row, value_text, PaneFrame, PaneHost, PaneIds, PaneMotion, SlideOut, INSET,
-};
+use super::job_panel::{JobPanel, JobPanelEvent};
 use super::list_screen::{self, section_heading, tint, CARD_RADIUS};
-use super::session_view::MAIN_AREA_SURFACE;
 use crate::assets::{glyph, glyphs, heroicon, icons};
 use crate::elements::spinner::spinner_sized;
 use crate::elements::terminal::metrics::PRIMARY_FAMILY;
-use crate::elements::terminal::{session as term_session, TerminalPane};
 use crate::theme::style::{self, Type, Typography};
 use crate::theme::Theme;
-
-/// How often the view drains its refresher.
-const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// A running card's padding.
 const CARD_PAD: f32 = 14.0;
@@ -138,33 +97,18 @@ const MONO_LINE: f32 = 18.0;
 const TIP_CHARS: usize = 40;
 
 pub struct JobsView {
-    project: String,
-    source: std::sync::Arc<dyn ProjectSource>,
-    model: JobsModel,
-    /// The open job's sheet.
-    sheet: Option<JobSheet>,
-    /// A job to open the sheet of once a read has it ([`Self::open_job`]).
-    wanted: Option<String>,
-    /// A closed sheet sliding back out.
-    closing: SlideOut<JobSheet>,
-    /// The sheet's width (the window's task pane width) and a drag of its
-    /// edge.
-    pane_frame: PaneFrame,
+    /// The reads, and the open job's panel over the list.
+    panel: Entity<JobPanel>,
     focus: FocusHandle,
     needs_focus: bool,
-    refresher: shelbi_app::Refresher<JobsRead>,
-    last_refresh: Instant,
-    /// Whether its segment of the Jobs and Reminders screen shows: hidden,
-    /// it asks for no reads (the shown segment's poll is the only one).
-    active: bool,
     scroll: ScrollHandle,
-    _poll: Task<()>,
+    _panel_events: [Subscription; 2],
 }
 
 /// Something the window acts on.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JobsEvent {
-    /// A drag of the sheet's left edge ended on this width: the window saves
+    /// A drag of the panel's left edge ended on this width: the window saves
     /// it as its task pane width (`WindowState::task_pane_width`), which the
     /// board's pane follows too.
     PaneWidth(f32),
@@ -172,91 +116,32 @@ pub enum JobsEvent {
 
 impl EventEmitter<JobsEvent> for JobsView {}
 
-impl PaneHost for JobsView {
-    fn pane_frame(&mut self) -> &mut PaneFrame {
-        &mut self.pane_frame
-    }
-
-    fn pane_resized(&mut self, width: f32, cx: &mut Context<Self>) {
-        cx.emit(JobsEvent::PaneWidth(width));
-    }
-}
-
-/// The sheet's ids: tests and the visual check find it by them.
-const IDS: PaneIds = PaneIds {
-    pane: "job-sheet",
-    closing: "job-sheet-closing",
-    resize: "job-sheet-resize",
-    inert: "job-sheet-inert",
-    slide_in: "job-sheet-in",
-    slide_out: "job-sheet-out",
-};
-
-/// The terminal well's corners.
-const WELL_RADIUS: f32 = 8.0;
-/// The terminal well's room around the grid.
-const WELL_PAD: f32 = 8.0;
-/// The Duration row's estimate bar.
-const BAR_W: f32 = 96.0;
-const BAR_THICK: f32 = 4.0;
-
-/// One job's side sheet.
-struct JobSheet {
-    id: String,
-    /// The row it opened on, for when the job leaves the model (pruned).
-    opened: JobRow,
-    body: SheetBody,
-    /// A cancel was asked for and the row still says running.
-    canceling: bool,
-    /// Why the cancel failed, when it did.
-    cancel_error: Option<String>,
-    _load: Option<Task<()>>,
-}
-
-enum SheetBody {
-    Loading,
-    /// The live terminal, or the saved output replayed.
-    Terminal(Entity<TerminalPane>),
-    Message(String),
-}
-
 impl JobsView {
     pub fn new(handle: &ProjectHandle, cx: &mut Context<Self>) -> Self {
-        Self::over(handle.name().to_string(), handle.source.clone(), cx)
-    }
-
-    fn over(project: String, source: std::sync::Arc<dyn ProjectSource>, cx: &mut Context<Self>) -> Self {
-        let reader = source.clone();
-        let refresher = shelbi_app::spawn_worker(move |_| reader.jobs());
-        refresher.request();
-        let poll = cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(POLL_INTERVAL).await;
-            if this.update(cx, |view, cx| view.tick(cx)).is_err() {
-                break;
+        let panel = cx.new(|cx| JobPanel::new(handle, cx));
+        let events = cx.subscribe(&panel, |view: &mut Self, _, ev: &JobPanelEvent, cx| match ev {
+            JobPanelEvent::PaneWidth(width) => cx.emit(JobsEvent::PaneWidth(*width)),
+            JobPanelEvent::Closed => {
+                view.needs_focus = true;
+                cx.notify();
             }
+            JobPanelEvent::Pressed | JobPanelEvent::Gone => {}
         });
+        // The list draws from its reads.
+        let reads = cx.observe(&panel, |_, _, cx| cx.notify());
         JobsView {
-            project,
-            source,
-            model: JobsModel::Loading,
-            sheet: None,
-            wanted: None,
-            closing: SlideOut::default(),
-            pane_frame: PaneFrame::default(),
+            panel,
             focus: cx.focus_handle(),
             needs_focus: true,
-            refresher,
-            last_refresh: Instant::now(),
-            active: true,
             scroll: ScrollHandle::new(),
-            _poll: poll,
+            _panel_events: [events, reads],
         }
     }
 
     /// The window is dropping this view (a project switch): stop its reads
     /// without waiting on one in flight.
-    pub fn stop_workers(&mut self) {
-        self.refresher.stop_without_waiting();
+    pub fn stop_workers(&mut self, cx: &mut Context<Self>) {
+        self.panel.update(cx, |p, _| p.stop_workers());
     }
 
     pub fn request_focus(&mut self) {
@@ -265,324 +150,67 @@ impl JobsView {
 
     /// Show or hide its segment of the Jobs and Reminders screen. Hidden, it
     /// stops asking for reads; shown again, it reads at once.
-    pub fn set_active(&mut self, active: bool) {
-        if active && !self.active {
-            self.refresh();
-        }
-        self.active = active;
+    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.panel.update(cx, |p, _| p.set_active(active));
     }
 
     /// The counts the toolbar shows while its segment is selected.
-    pub fn summary(&self) -> Option<String> {
-        self.model.summary()
+    pub fn summary(&self, cx: &App) -> Option<String> {
+        self.panel.read(cx).model().summary()
     }
 
-    /// Drop the sheet at once, without sliding it out (a switch to the
+    /// Drop the panel at once, without sliding it out (a switch to the
     /// other segment: nothing would see it go).
     pub fn dismiss_sheet(&mut self, cx: &mut Context<Self>) {
-        self.wanted = None;
-        self.pane_frame.cancel_resize();
-        self.closing.clear();
-        if self.sheet.take().is_some() {
-            cx.notify();
-        }
+        self.panel.update(cx, |p, cx| p.dismiss(cx));
     }
 
-    /// Whether it asks for reads (its segment shows).
-    #[cfg(test)]
-    pub fn is_active(&self) -> bool {
-        self.active
-    }
-
-    /// The window's saved task pane width, which the sheet shares.
+    /// The window's saved task pane width, which the panel shares.
     pub fn set_pane_width(&mut self, width: f32, cx: &mut Context<Self>) {
-        if self.pane_frame.set_saved(width) {
-            cx.notify();
-        }
+        self.panel.update(cx, |p, cx| p.set_pane_width(width, cx));
     }
 
-    /// The sheet's chosen width.
-    #[cfg(test)]
-    pub fn pane_width(&self) -> f32 {
-        self.pane_frame.wanted()
-    }
-
-    /// Whether a closed sheet is still sliding out.
-    #[cfg(test)]
-    pub fn sheet_closing(&self) -> bool {
-        self.closing.get().is_some()
-    }
-
-    /// Open job `id`'s sheet from elsewhere (its pill on the pane it runs
-    /// for), as a click on its row does. The view may be new, or its last
-    /// read older than the job: the sheet opens on the first frame that has
-    /// the job, running or finished since. Another job's sheet goes at once.
-    pub fn open_job(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.needs_focus = true;
-        if self.sheet.as_ref().is_none_or(|s| s.id != id) {
-            self.dismiss_sheet(cx);
-            self.wanted = Some(id.to_string());
-            self.refresh();
-        }
-        cx.notify();
-    }
-
-    /// Open the sheet of the job that is wanted, once the model has it.
-    fn open_wanted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(row) = self.wanted.as_ref().and_then(|id| self.model.rows().iter().find(|r| r.id == *id)) else {
-            return;
-        };
-        let id = row.id.clone();
-        // The running jobs' cards head the list.
-        if row.is_running() {
-            self.scroll.set_offset(gpui::Point::default());
-        }
-        self.open_sheet(&id, window, cx);
+    /// The panel, for tests and the visual check.
+    #[cfg(any(test, feature = "visual-check"))]
+    pub fn panel(&self) -> &Entity<JobPanel> {
+        &self.panel
     }
 
     /// What the view shows.
     #[cfg(any(test, feature = "visual-check"))]
-    pub fn model(&self) -> &JobsModel {
-        &self.model
+    pub fn model<'a>(&self, cx: &'a App) -> &'a JobsModel {
+        self.panel.read(cx).model()
     }
 
-    fn tick(&mut self, cx: &mut Context<Self>) {
-        if let Some(read) = self.refresher.latest() {
-            self.model = JobsModel::from_read(read);
-            // Also when nothing changed: the ages tick over.
-            cx.notify();
-        }
-        if self.active && self.last_refresh.elapsed() >= REFRESH_INTERVAL {
-            self.refresher.request();
-            self.last_refresh = Instant::now();
-        }
-    }
-
-    /// Read now and fold the read in (the offscreen check's dispatcher
-    /// doesn't run the poll timer, and tests don't wait out the cadence).
-    #[cfg(any(test, feature = "visual-check"))]
-    pub fn poll(&mut self, cx: &mut Context<Self>) {
-        self.tick(cx);
-    }
-
-    /// Whether the open sheet has its terminal (loaded, not a message).
+    /// Open the panel on job `id`, as a click on its row does.
     #[cfg(feature = "visual-check")]
-    pub fn sheet_has_terminal(&self) -> bool {
-        self.sheet.as_ref().is_some_and(|s| matches!(s.body, SheetBody::Terminal(_)))
+    pub fn offscreen_open(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.open_row(id, cx);
     }
 
-    /// The open sheet's job and what its terminal shows (`None` while it
-    /// loads or shows a message), for tests.
-    #[cfg(test)]
-    pub fn sheet_text(&self, cx: &gpui::App) -> Option<(String, Option<String>)> {
-        let sheet = self.sheet.as_ref()?;
-        let text = match &sheet.body {
-            SheetBody::Terminal(pane) => Some(pane.read(cx).terminal_text()),
-            _ => None,
-        };
-        Some((sheet.id.clone(), text))
-    }
-
-    /// The open sheet's Header title.
-    #[cfg(test)]
-    pub fn sheet_title(&self) -> Option<String> {
-        let row = self.sheet_row()?;
-        Some(format!("{} · {}", row.id, one_line(&row.description)))
-    }
-
-    /// Ask for a read now.
-    pub fn refresh(&mut self) {
-        self.refresher.request();
-        self.last_refresh = Instant::now();
-    }
-
-    /// Open job `id`'s sheet (replacing an open one) and load what it shows
-    /// off the UI thread.
-    fn open_sheet(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        // Its own row again: the sheet stays as it is.
-        if self.sheet.as_ref().is_some_and(|s| s.id == id) {
-            return;
+    /// Open the panel on job `id`, or show it there in place of another's.
+    /// Its own row again keeps it as it is.
+    fn open_row(&mut self, id: &str, cx: &mut Context<Self>) {
+        let row = self.panel.read(cx).model().rows().iter().find(|r| r.id == id).cloned();
+        if let Some(row) = row {
+            self.panel.update(cx, |p, cx| p.open_row(row, cx));
         }
-        let Some(row) = self.model.rows().iter().find(|r| r.id == id).cloned() else {
-            return;
-        };
-        self.wanted = None;
-        // A sheet opened while another slides out shows at once.
-        self.closing.clear();
-        let (project, load_row) = (self.project.clone(), row.clone());
-        let id = row.id.clone();
-        let background = cx.background_executor().clone();
-        let load = cx.spawn_in(window, async move |this, cx| {
-            let load = background
-                .spawn(async move { shelbi_app::jobs::open_sheet(&project, &load_row) })
-                .await;
-            let _ = this.update_in(cx, |view, window, cx| view.sheet_loaded(&id, load, window, cx));
-        });
-        self.sheet = Some(JobSheet {
-            id: row.id.clone(),
-            opened: row,
-            body: SheetBody::Loading,
-            canceling: false,
-            cancel_error: None,
-            _load: Some(load),
-        });
-        cx.notify();
-    }
-
-    fn sheet_loaded(&mut self, id: &str, load: SheetLoad, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(sheet) = self.sheet.as_mut().filter(|s| s.id == id) else {
-            return;
-        };
-        let name = shelbi_state::awareness::job_session_name(&self.project, id);
-        sheet.body = match load {
-            SheetLoad::Live(c) => {
-                let size = shelbi_term::Size::new(c.size.cols, c.size.rows);
-                match term_session::wire(c.conn, c.events, size, name) {
-                    Ok(connected) => SheetBody::Terminal(cx.new(|cx| TerminalPane::watching(connected, window, cx))),
-                    Err(e) => SheetBody::Message(e),
-                }
-            }
-            SheetLoad::Saved(bytes) => SheetBody::Terminal(cx.new(|cx| TerminalPane::replay(name, bytes, window, cx))),
-            SheetLoad::Message(m) => SheetBody::Message(m),
-        };
-        if let SheetBody::Terminal(pane) = &sheet.body {
-            pane.update(cx, |p, _| p.set_surface(MAIN_AREA_SURFACE));
-        }
-        sheet._load = None;
-        cx.notify();
-    }
-
-    /// Close the sheet (✕, Escape): it slides back out, inert.
-    fn close_sheet(&mut self, cx: &mut Context<Self>) {
-        let Some(sheet) = self.sheet.take() else {
-            return;
-        };
-        // A drag of its edge goes with it.
-        self.pane_frame.cancel_resize();
-        self.closing.start(sheet, |this: &mut Self| &mut this.closing, |_, _| {}, cx);
-        self.needs_focus = true;
-        cx.notify();
-    }
-
-    /// The open sheet's row, current from the model.
-    fn sheet_row(&self) -> Option<&JobRow> {
-        self.row_of(self.sheet.as_ref()?)
-    }
-
-    /// `sheet`'s row, current from the model.
-    fn row_of<'a>(&'a self, sheet: &'a JobSheet) -> Option<&'a JobRow> {
-        Some(self.model.rows().iter().find(|r| r.id == sheet.id).unwrap_or(&sheet.opened))
-    }
-
-    /// `shelbi job cancel` for the open sheet's job, off the UI thread: its
-    /// row moves under Finished on the next read.
-    fn cancel(&mut self, cx: &mut Context<Self>) {
-        let running = self.sheet_row().is_some_and(JobRow::can_cancel);
-        let Some(sheet) = self.sheet.as_mut().filter(|s| running && !s.canceling) else {
-            return;
-        };
-        sheet.canceling = true;
-        sheet.cancel_error = None;
-        let (source, id) = (self.source.clone(), sheet.id.clone());
-        let background = cx.background_executor().clone();
-        cx.spawn(async move |this, cx| {
-            let done = background.spawn(async move { source.cancel_job(&id).map(|()| id) }).await;
-            let _ = this.update(cx, |view, cx| {
-                if let (Err(e), Some(sheet)) = (done, view.sheet.as_mut()) {
-                    sheet.canceling = false;
-                    sheet.cancel_error = Some(e);
-                }
-                // Read now, so the row moves without waiting out the cadence.
-                view.refresher.request();
-                view.last_refresh = Instant::now();
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    /// The sheet, while one is open or sliding out: the floating pane with
-    /// its Header (`id · label`, ✕), the job's properties, the terminal,
-    /// and Cancel while the job runs.
-    fn render_sheet(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (sheet, motion) = match (&self.sheet, self.closing.get()) {
-            (Some(sheet), _) => (sheet, PaneMotion::In),
-            (None, Some(sheet)) => (sheet, PaneMotion::Out),
-            (None, None) => return None,
-        };
-        let row = self.row_of(sheet)?.clone();
-        // The pane floats over the table, so it is solid, on the main
-        // area's surface, as the issue pane is.
-        let theme = &theme.solid();
-        let now = super::activity::now();
-        let close = header_button("job-sheet-close", icons::X_MARK, false, theme)
-            .tooltip(style::tooltip("Close (Esc)"))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_sheet(cx)));
-        let title = format!("{} · {}", row.id, one_line(&row.description));
-        let header = floating_pane::header("job-sheet-title", title, vec![close.into_any_element()], theme);
-        let terminal = match &sheet.body {
-            SheetBody::Loading => message_body("Loading…", theme),
-            SheetBody::Message(m) => message_body(m, theme),
-            SheetBody::Terminal(pane) => div()
-                .debug_selector(|| "job-sheet-terminal".into())
-                .flex()
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .child(pane.clone())
-                .into_any_element(),
-        };
-        // The terminal in its well: the sheet's own canvas, framed.
-        let well = div()
-            .debug_selector(|| "job-sheet-well".into())
-            .flex()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .mx(px(INSET))
-            .overflow_hidden()
-            .rounded(px(WELL_RADIUS))
-            .border_1()
-            .border_color(theme.divider)
-            .bg(theme.canvas)
-            // The grid clear of the frame.
-            .p(px(WELL_PAD))
-            .child(terminal);
-        let footer = row.can_cancel().then(|| {
-            list_screen::action(
-                "job",
-                CANCEL_LABEL,
-                sheet.canceling,
-                sheet.cancel_error.clone(),
-                cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx)),
-                theme,
-            )
-        });
-        let body = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .pb(px(INSET))
-            .child(sheet_properties(&row, sheet.canceling, now, theme))
-            .child(well)
-            .children(footer)
-            .into_any_element();
-        Some(floating_pane::render(&self.pane_frame, IDS, motion, header, body, |pane, _| pane, theme, cx))
     }
 
     fn render_body(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        if self.model == JobsModel::Empty {
+        let (model, open_id) = {
+            let panel = self.panel.read(cx);
+            (panel.shared_model(), panel.open_job().map(str::to_string))
+        };
+        if *model == JobsModel::Empty {
             return list_screen::empty_state("jobs-empty", icons::QUEUE_LIST, EMPTY_TITLE, EMPTY_DETAIL, EMPTY_COMMAND, theme);
         }
-        if let Some(message) = self.model.message() {
+        if let Some(message) = model.message() {
             return list_screen::message("jobs-empty", message, theme);
         }
         let now = super::activity::now();
-        let open = |row: &JobRow| self.sheet.as_ref().is_some_and(|s| s.id == row.id);
-        let (running, finished) = (self.model.running(), self.model.finished());
+        let open = |row: &JobRow| open_id.as_deref() == Some(row.id.as_str());
+        let (running, finished) = (model.running(), model.finished());
         let mut column = list_screen::content();
         if !running.is_empty() {
             column = column.child(section_heading("jobs-running-heading", RUNNING_HEADING.to_string(), Some(running.len()), false, theme));
@@ -590,7 +218,7 @@ impl JobsView {
                 column = column.child(running_card(row, now, open(row), theme, cx));
             }
         }
-        let days = self.model.finished_days(now, &chrono::Local);
+        let days = model.finished_days(now, &chrono::Local);
         for (n, (start, label)) in days.iter().enumerate() {
             let end = days.get(n + 1).map_or(finished.len(), |(next, _)| *next);
             let spaced = n > 0 || !running.is_empty();
@@ -829,7 +457,7 @@ fn running_card(
             style::card_shadow(theme)
         })
         .cursor_pointer()
-        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_sheet(&click_id, window, cx)))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_row(&click_id, cx)))
         .child(title)
         .children(bar)
         .child(meta)
@@ -905,7 +533,7 @@ fn history_row(
         None => div().id(SharedString::from(format!("job-detail-{}", row.id))).flex_1(),
     };
     list_screen::compact_row(format!("job-row-{}", row.id), open, theme)
-        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_sheet(&click_id, window, cx)))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_row(&click_id, cx)))
         .child(status_mark(row, theme))
         .child(
             div()
@@ -966,20 +594,17 @@ impl Render for JobsView {
             self.needs_focus = false;
             window.focus(&self.focus, cx);
         }
-        self.open_wanted(window, cx);
         let theme = Theme::of(cx);
         let table = self.render_body(&theme, cx);
-        let sheet = self.render_sheet(&theme, cx);
         div()
             .id("jobs")
             .debug_selector(|| "jobs".into())
             .track_focus(&self.focus)
             .key_context("Jobs")
-            // Escape closes the sheet, wherever focus is in the view: ahead
-            // of the terminal, which would otherwise take the key.
+            // Escape closes the panel, wherever focus is in the view.
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" && this.sheet.is_some() {
-                    this.close_sheet(cx);
+                if ev.keystroke.key == "escape" && this.panel.read(cx).is_open() {
+                    this.panel.update(cx, |p, cx| p.close(cx));
                     cx.stop_propagation();
                 }
             }))
@@ -992,112 +617,20 @@ impl Render for JobsView {
             .bg(theme.nested(theme.canvas))
             .type_style(Type::Base)
             .text_color(theme.foreground)
-            // The table at its full width, whether or not the sheet is open:
-            // the sheet floats over it.
+            // The table at its full width, whether or not the panel is open:
+            // the panel floats over it.
             .child(div().flex().flex_col().flex_1().min_h_0().min_w_0().child(table))
-            .children(sheet)
+            .child(self.panel.clone())
     }
-}
-
-/// The sheet's properties, at the content's inset: Status (its glyph, in
-/// its tone), Duration (against the estimate, with its bar while the job
-/// runs against one) and Command (cut to one line, whole in a tooltip).
-fn sheet_properties(row: &JobRow, canceling: bool, now: chrono::DateTime<chrono::Utc>, theme: &Theme) -> AnyElement {
-    let status = if canceling && row.is_running() {
-        "● Canceling…".to_string()
-    } else {
-        row.status_glyph_label(now)
-    };
-    let duration_color = row.duration_tone(now).map_or(theme.foreground, |t| theme.tone(t));
-    let bar = row.bar(now).map(|bar| {
-        let fill = estimate_bar::fill_color(&bar, theme);
-        div()
-            .debug_selector(|| "job-sheet-bar".into())
-            .flex_none()
-            .w(px(BAR_W))
-            .h(px(BAR_THICK))
-            .rounded_full()
-            .bg(theme.search)
-            .child(div().h_full().w(relative(bar.fraction())).rounded_full().bg(fill))
-    });
-    let command = row.command.clone();
-    div()
-        .debug_selector(|| "job-sheet-properties".into())
-        .flex()
-        .flex_col()
-        .flex_none()
-        .gap(px(6.0))
-        .w_full()
-        .min_w_0()
-        .p(px(INSET))
-        .child(property_row(
-            theme,
-            "Status",
-            value_text(theme)
-                .debug_selector(|| "job-sheet-status".into())
-                .when(row.failed() || row.overdue(now), |d| d.type_style(Type::SmallMedium))
-                .text_color(theme.tone(row.status_tone_at(now)))
-                .child(status),
-        ))
-        .child(property_row(
-            theme,
-            "Duration",
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .min_w_0()
-                .child(
-                    value_text(theme)
-                        .debug_selector(|| "job-sheet-duration".into())
-                        .text_color(duration_color)
-                        .child(row.duration(now)),
-                )
-                .children(bar),
-        ))
-        .child(property_row(
-            theme,
-            "Started",
-            value_text(theme).debug_selector(|| "job-sheet-started".into()).child(row.started(now)),
-        ))
-        .child(property_row(
-            theme,
-            "Started by",
-            value_text(theme).debug_selector(|| "job-sheet-started-by".into()).child(row.started_by_detail()),
-        ))
-        .child(property_row(
-            theme,
-            "Command",
-            value_text(theme)
-                .id("job-sheet-command")
-                .debug_selector(|| "job-sheet-command".into())
-                .font_family(PRIMARY_FAMILY)
-                .text_size(px(12.0))
-                .line_height(px(18.0))
-                .tooltip(style::tooltip(command))
-                .child(one_line(&row.command)),
-        ))
-        .into_any_element()
-}
-
-/// A line in place of the sheet's terminal.
-fn message_body(text: &str, theme: &Theme) -> AnyElement {
-    div()
-        .debug_selector(|| "job-sheet-message".into())
-        .flex_1()
-        .p(px(4.0))
-        .type_style(Type::Small)
-        .text_color(theme.muted)
-        .child(text.to_string())
-        .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::views::column_swap::SLIDE;
-    use crate::views::floating_pane::EDGE;
+    use crate::views::floating_pane::{self, EDGE};
     use crate::views::pane_width::DEFAULT_W;
     use chrono::{DateTime, Utc};
     use gpui::{Entity, TestAppContext, VisualTestContext};
@@ -1145,12 +678,12 @@ mod tests {
 
     /// Ask for a read and wait for it to land and draw.
     fn read_until(view: &Entity<JobsView>, cx: &mut VisualTestContext, done: impl Fn(&JobsModel) -> bool) -> bool {
-        view.update(cx, |v, _| v.refresh());
+        view.update(cx, |v, cx| v.panel().clone().update(cx, |p, _| p.refresh()));
         for _ in 0..200 {
-            view.update(cx, |v, cx| v.poll(cx));
+            view.update(cx, |v, cx| v.panel().clone().update(cx, |p, cx| p.poll(cx)));
             cx.update(|window, cx| window.draw(cx).clear(cx));
             cx.run_until_parked();
-            if view.read_with(cx, |v, _| done(v.model())) {
+            if view.read_with(cx, |v, cx| done(v.model(cx))) {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -1168,7 +701,7 @@ mod tests {
         ]);
         let (view, mut vcx) = open(cx, shelbi_orchestrator::source::local_handle(PROJECT));
         assert!(read_until(&view, &mut vcx, |m| m.rows().len() == 2), "the first read lands");
-        let ids: Vec<String> = view.read_with(&vcx, |v, _| v.model().rows().iter().map(|r| r.id.clone()).collect());
+        let ids: Vec<String> = view.read_with(&vcx, |v, cx| v.model(cx).rows().iter().map(|r| r.id.clone()).collect());
         assert_eq!(ids, ["j2", "j1"], "newest first");
         assert!(vcx.debug_bounds("jobs-list").is_some());
         assert!(vcx.debug_bounds("jobs-running-heading").is_some());
@@ -1204,8 +737,8 @@ mod tests {
         assert!(vcx.debug_bounds("jobs-empty").is_some());
         assert!(vcx.debug_bounds("jobs-list").is_none());
         assert!(vcx.debug_bounds("jobs-empty-command").is_some(), "the empty state offers the command");
-        assert_eq!(view.read_with(&vcx, |v, _| v.model().message()).as_deref(), Some(EMPTY_TEXT));
-        view.update(&mut vcx, |v, _| v.stop_workers());
+        assert_eq!(view.read_with(&vcx, |v, cx| v.model(cx).message()).as_deref(), Some(EMPTY_TEXT));
+        view.update(&mut vcx, |v, cx| v.stop_workers(cx));
     }
 
     #[gpui::test]
@@ -1226,7 +759,7 @@ mod tests {
         .unwrap();
         let (view, mut vcx) = open(cx, shelbi_orchestrator::source::local_handle(PROJECT));
         assert!(read_until(&view, &mut vcx, |m| m.rows().len() == 3), "the first read lands");
-        let ids: Vec<String> = view.read_with(&vcx, |v, _| v.model().rows().iter().map(|r| r.id.clone()).collect());
+        let ids: Vec<String> = view.read_with(&vcx, |v, cx| v.model(cx).rows().iter().map(|r| r.id.clone()).collect());
         assert_eq!(ids, ["j9", "j8", "j7"], "running, then newest finished first");
         let mut tops = Vec::new();
         for sel in ["jobs-running-heading", "job-row-j9", "jobs-day-0-heading", "job-row-j8", "job-row-j7"] {
@@ -1247,8 +780,8 @@ mod tests {
         assert!(vcx.debug_bounds("job-failure-j7").is_some());
         assert!(vcx.debug_bounds("job-failure-j8").is_none() && vcx.debug_bounds("job-command-j8").is_some());
         // The counts the toolbar shows.
-        assert_eq!(view.read_with(&vcx, |v, _| v.summary()).as_deref(), Some("1 running · 2 finished"));
-        let model = view.read_with(&vcx, |v, _| v.model().clone());
+        assert_eq!(view.read_with(&vcx, |v, cx| v.summary(cx)).as_deref(), Some("1 running · 2 finished"));
+        let model = view.read_with(&vcx, |v, cx| v.model(cx).clone());
         let failed = &model.rows()[2];
         assert_eq!(failed.status_label(), "Failed · exit 3");
         assert_eq!(failed.failure_detail().as_deref(), Some("exit 3"));
@@ -1256,7 +789,7 @@ mod tests {
         let theme = vcx.update(|_, cx| *cx.global::<Theme>());
         assert_eq!(theme.tone(failed.status_tone()), theme.red, "a failure reads red");
         assert!(vcx.debug_bounds("job-status-j7").is_some());
-        view.update(&mut vcx, |v, _| v.stop_workers());
+        view.update(&mut vcx, |v, cx| v.stop_workers(cx));
     }
 
     #[gpui::test]
@@ -1288,7 +821,7 @@ mod tests {
         assert!(bar.top() > title.bottom(), "under the title: {bar:?}");
         assert!(bar.size.width > row.size.width / 2.0, "most of the card's width: {bar:?}");
         assert!(vcx.debug_bounds("job-bar-label-j1").is_some());
-        let model = view.read_with(&vcx, |v, _| v.model().clone());
+        let model = view.read_with(&vcx, |v, cx| v.model(cx).clone());
         let quarter = model.rows().iter().find(|r| r.id == "j1").unwrap().bar(Utc::now()).unwrap();
         assert!((quarter.fraction() - 0.25).abs() < 0.02, "a quarter full: {}", quarter.fraction());
 
@@ -1312,7 +845,7 @@ mod tests {
         assert!(vcx.debug_bounds("job-duration-j0").is_some());
         let row = vcx.debug_bounds("job-row-j2").unwrap();
         assert!(row.right() <= px(1000.0), "no sideways scroll");
-        view.update(&mut vcx, |v, _| v.stop_workers());
+        view.update(&mut vcx, |v, cx| v.stop_workers(cx));
     }
 
     #[gpui::test]
@@ -1332,7 +865,7 @@ mod tests {
             read_until(&view, &mut vcx, |m| m.rows().iter().any(|r| r.last_line.is_some())),
             "the first read lands, with the job's output"
         );
-        let model = view.read_with(&vcx, |v, _| v.model().clone());
+        let model = view.read_with(&vcx, |v, cx| v.model(cx).clone());
         // The command started 2m ago, the watch 5m ago: newest first.
         let (cmd, pr) = (&model.rows()[0], &model.rows()[1]);
         assert_eq!((cmd.id.as_str(), pr.id.as_str()), ("j1", "j2"));
@@ -1350,7 +883,7 @@ mod tests {
         }
         // A watch has no command line to show; the command job does.
         assert!(vcx.debug_bounds("job-command-j1").is_some() && vcx.debug_bounds("job-command-j2").is_none());
-        view.update(&mut vcx, |v, _| v.stop_workers());
+        view.update(&mut vcx, |v, cx| v.stop_workers(cx));
     }
 
     #[gpui::test]
@@ -1376,7 +909,7 @@ mod tests {
             let b = vcx.debug_bounds(sel).unwrap_or_else(|| panic!("{sel} drawn"));
             assert!(b.right() <= root.right(), "{sel} stays in the window: {b:?} in {root:?}");
         }
-        view.update(&mut vcx, |v, _| v.stop_workers());
+        view.update(&mut vcx, |v, cx| v.stop_workers(cx));
     }
 
     #[gpui::test]
@@ -1385,8 +918,8 @@ mod tests {
         let (view, mut vcx) = open(cx, handle);
         assert!(read_until(&view, &mut vcx, |m| *m == JobsModel::Unavailable));
         assert!(vcx.debug_bounds("jobs-empty").is_some());
-        assert_eq!(view.read_with(&vcx, |v, _| v.model().message()).as_deref(), Some(REMOTE_TEXT));
-        view.update(&mut vcx, |v, _| v.stop_workers());
+        assert_eq!(view.read_with(&vcx, |v, cx| v.model(cx).message()).as_deref(), Some(REMOTE_TEXT));
+        view.update(&mut vcx, |v, cx| v.stop_workers(cx));
     }
 
     fn write_log(id: &str, text: &str) {
@@ -1413,7 +946,7 @@ mod tests {
         for _ in 0..300 {
             cx.update(|window, cx| window.draw(cx).clear(cx));
             cx.run_until_parked();
-            let text = cx.update(|_, cx| view.read(cx).sheet_text(cx));
+            let text = cx.update(|_, cx| view.read(cx).panel().read(cx).text(cx));
             if text.and_then(|(_, t)| t).is_some_and(|t| t.contains(want)) {
                 return true;
             }
@@ -1448,20 +981,20 @@ mod tests {
 
         vcx.simulate_keystrokes("escape");
         vcx.run_until_parked();
-        assert!(view.read_with(&vcx, |v, cx| v.sheet_text(cx)).is_none(), "Escape closes the sheet");
+        assert!(view.read_with(&vcx, |v, cx| v.panel().read(cx).text(cx)).is_none(), "Escape closes the sheet");
         // It slides out, then goes.
-        assert!(view.read_with(&vcx, |v, _| v.sheet_closing()));
+        assert!(view.read_with(&vcx, |v, cx| v.panel().read(cx).is_closing()));
         vcx.executor().advance_clock(SLIDE);
         vcx.run_until_parked();
-        assert!(!view.read_with(&vcx, |v, _| v.sheet_closing()));
+        assert!(!view.read_with(&vcx, |v, cx| v.panel().read(cx).is_closing()));
         assert!(vcx.debug_bounds("job-sheet-closing").is_none());
 
         click(&mut vcx, "job-row-j4");
         assert!(sheet_shows(&view, &mut vcx, "running 3 tests"));
         slid_in(&mut vcx);
         click(&mut vcx, "job-sheet-close");
-        assert!(view.read_with(&vcx, |v, cx| v.sheet_text(cx)).is_none(), "✕ closes the sheet");
-        view.update(&mut vcx, |v, _| v.stop_workers());
+        assert!(view.read_with(&vcx, |v, cx| v.panel().read(cx).text(cx)).is_none(), "✕ closes the sheet");
+        view.update(&mut vcx, |v, cx| v.stop_workers(cx));
     }
 
     fn two_finished_jobs() {
@@ -1512,24 +1045,24 @@ mod tests {
         assert!(sheet.left() < row.right(), "the sheet covers the table's right");
         let heading = vcx.debug_bounds("job-sheet-title").unwrap();
         assert_eq!(heading.top() - sheet.top() + heading.size.height / 2.0, px(floating_pane::HEADER_H / 2.0));
-        let title = view.read_with(&vcx, |v, _| v.sheet_title());
+        let title = view.read_with(&vcx, |v, cx| v.panel().read(cx).title());
         assert_eq!(title.as_deref(), Some("j2 · desktop tests"), "the Header reads id · label");
         assert!(vcx.debug_bounds("job-sheet-well").is_some_and(|w| w.left() > sheet.left() && w.right() < sheet.right()));
 
         // Another row, where the sheet leaves it uncovered, shows that job.
         click_left(&mut vcx, "job-row-j1");
         assert!(sheet_shows(&view, &mut vcx, "built the site"), "the sheet follows the click");
-        assert_eq!(view.read_with(&vcx, |v, _| v.sheet_title()).as_deref(), Some("j1 · site build"));
+        assert_eq!(view.read_with(&vcx, |v, cx| v.panel().read(cx).title()).as_deref(), Some("j1 · site build"));
         assert_eq!(vcx.debug_bounds("job-sheet").unwrap(), sheet, "in the same place");
         // Its own row again keeps it as it is.
         click_left(&mut vcx, "job-row-j1");
-        assert_eq!(view.read_with(&vcx, |v, cx| v.sheet_text(cx)).map(|(id, _)| id).as_deref(), Some("j1"));
+        assert_eq!(view.read_with(&vcx, |v, cx| v.panel().read(cx).text(cx)).map(|(id, _)| id).as_deref(), Some("j1"));
 
         // Reduce Motion: closing leaves nothing sliding.
         click(&mut vcx, "job-sheet-close");
-        assert!(!view.read_with(&vcx, |v, _| v.sheet_closing()));
+        assert!(!view.read_with(&vcx, |v, cx| v.panel().read(cx).is_closing()));
         assert!(vcx.debug_bounds("job-sheet").is_none() && vcx.debug_bounds("job-sheet-closing").is_none());
-        view.update(&mut vcx, |v, _| v.stop_workers());
+        view.update(&mut vcx, |v, cx| v.stop_workers(cx));
     }
 
     /// The terminal's well is the sheet's own canvas inside its frame, at a
@@ -1562,7 +1095,7 @@ mod tests {
                 assert!(painted::same(fill, theme.canvas), "{what}: {fill:?}");
             }
         });
-        view.update(&mut vcx, |v, _| v.stop_workers());
+        view.update(&mut vcx, |v, cx| v.stop_workers(cx));
     }
 
     #[gpui::test]
@@ -1576,7 +1109,7 @@ mod tests {
             vcx.update(|window, cx| window.draw(cx).clear(cx));
         };
 
-        vcx.update(|_, cx| view.update(cx, |v, cx| v.open_job("j2", cx)));
+        vcx.update(|_, cx| view.update(cx, |v, cx| v.open_row("j2", cx)));
         draw(&mut vcx);
         let start = vcx.debug_bounds("job-sheet").unwrap();
         assert!(start.left() >= right, "it starts past the right edge: {start:?}");
@@ -1601,7 +1134,7 @@ mod tests {
         vcx.run_until_parked();
         draw(&mut vcx);
         assert!(vcx.debug_bounds("job-sheet-closing").is_none(), "then gone");
-        view.update(&mut vcx, |v, _| v.stop_workers());
+        view.update(&mut vcx, |v, cx| v.stop_workers(cx));
     }
 
     #[gpui::test]
@@ -1631,10 +1164,10 @@ mod tests {
         vcx.simulate_mouse_move(to, Some(gpui::MouseButton::Left), gpui::Modifiers::none());
         vcx.simulate_mouse_up(to, gpui::MouseButton::Left, gpui::Modifiers::none());
         vcx.run_until_parked();
-        assert_eq!(view.read_with(&vcx, |v, _| v.pane_width()), 700.0);
+        assert_eq!(view.read_with(&vcx, |v, cx| v.panel().read(cx).pane_width()), 700.0);
         assert_eq!(vcx.debug_bounds("job-sheet").unwrap().size.width, px(700.0));
         assert_eq!(*saved.borrow(), [700.0], "the window gets the new width");
-        view.update(&mut vcx, |v, _| v.stop_workers());
+        view.update(&mut vcx, |v, cx| v.stop_workers(cx));
     }
 
     #[gpui::test]
@@ -1654,11 +1187,11 @@ mod tests {
             read_until(&view, &mut vcx, |m| m.rows().first().is_some_and(|r| !r.is_running())),
             "the job is canceled and moves under Finished"
         );
-        let model = view.read_with(&vcx, |v, _| v.model().clone());
+        let model = view.read_with(&vcx, |v, cx| v.model(cx).clone());
         assert_eq!(model.rows()[0].status_label(), "Canceled");
         assert!(vcx.debug_bounds("job-sheet-cancel").is_none(), "no Cancel once it has stopped");
-        assert!(view.read_with(&vcx, |v, cx| v.sheet_text(cx)).is_some(), "the sheet stays open on it");
-        view.update(&mut vcx, |v, _| v.stop_workers());
+        assert!(view.read_with(&vcx, |v, cx| v.panel().read(cx).text(cx)).is_some(), "the sheet stays open on it");
+        view.update(&mut vcx, |v, cx| v.stop_workers(cx));
     }
 
 }
