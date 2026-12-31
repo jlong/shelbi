@@ -52,7 +52,7 @@
 //! sockets and fail the open with [`RelayFrame::OpenError`] when it is not
 //! running.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 
@@ -61,10 +61,8 @@ use shelbi_proto::control::{self, ClientMsg, DetachSelector, MutationError, Serv
 use shelbi_proto::{ProtoError, RelayFrame, RelayService, SessionOpenError, SessionTarget};
 
 use super::drop_cleanup::remove_old_drops_in_background;
-use super::{
-    forward_to_hub, send_out, Links, Peel, RelayServices, SharedOut, DATA_CHUNK, MAX_QUERY_LEN,
-};
-use crate::error::ClientError;
+use super::{forward_to_hub, send_out, Links, Peel, RelayServices, SharedOut, DATA_CHUNK};
+pub(crate) use super::{frame_message, read_message, take_message};
 use crate::transport::{ShutdownHandle, Transport, TransportHalves};
 
 /// Answers one `query` request payload with one or more response payloads,
@@ -152,59 +150,6 @@ pub fn control_refusal(msg: &ClientMsg, project: &str) -> Option<(u64, String)> 
 pub fn subscribe_line(project: &str) -> String {
     let project = serde_json::to_string(project).expect("a string serializes");
     format!("{{\"verb\":\"subscribe\",\"project\":{project}}}\n")
-}
-
-/// Frame one query message: `[len: u32 BE][payload]`.
-pub(crate) fn frame_message(payload: &[u8]) -> Result<Vec<u8>, ClientError> {
-    if payload.len() > MAX_QUERY_LEN {
-        return Err(ProtoError::FrameTooLarge(payload.len()).into());
-    }
-    let mut out = Vec::with_capacity(4 + payload.len());
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(payload);
-    Ok(out)
-}
-
-/// Read one framed query message from `reader`; `None` on a clean EOF before
-/// its first byte.
-pub(crate) fn read_message(reader: &mut impl Read) -> Result<Option<Vec<u8>>, ClientError> {
-    let mut len = [0u8; 4];
-    let mut got = 0;
-    while got < len.len() {
-        match reader.read(&mut len[got..])? {
-            0 if got == 0 => return Ok(None),
-            0 => return Err(ClientError::UnexpectedEof),
-            n => got += n,
-        }
-    }
-    let len = u32::from_be_bytes(len) as usize;
-    if len > MAX_QUERY_LEN {
-        return Err(ProtoError::FrameTooLarge(len).into());
-    }
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).map_err(|e| match e.kind() {
-        io::ErrorKind::UnexpectedEof => ClientError::UnexpectedEof,
-        _ => ClientError::Io(e),
-    })?;
-    Ok(Some(payload))
-}
-
-/// Take one whole framed message off the front of `buf`, if it holds one.
-/// `Err` for a length past [`MAX_QUERY_LEN`].
-pub(super) fn take_message(buf: &mut Vec<u8>) -> Result<Option<Vec<u8>>, ()> {
-    if buf.len() < 4 {
-        return Ok(None);
-    }
-    let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-    if len > MAX_QUERY_LEN {
-        return Err(());
-    }
-    if buf.len() < 4 + len {
-        return Ok(None);
-    }
-    let payload = buf[4..4 + len].to_vec();
-    buf.drain(..4 + len);
-    Ok(Some(payload))
 }
 
 /// One open stream on the relay: where the client's bytes for it go.
@@ -643,6 +588,7 @@ pub(super) fn serve_requests(stream: u32, handler: QueryHandler, out: &SharedOut
 
 #[cfg(test)]
 mod tests {
+    use super::super::MAX_QUERY_LEN;
     use super::*;
     use shelbi_proto::control::{
         ClientInfo, ClientKind, MutationKind, MutationRequest, StateWrite, StateWriteRequest,

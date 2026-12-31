@@ -33,6 +33,28 @@ jobs:
       - name: Check the workspace on the declared MSRV
         run: cargo check --workspace --locked --all-targets
 
+  phone-targets:
+    # `shelbi-client-core` is the part of the session client Shelbi Remote
+    # runs on a phone. Check that it still builds for iOS and Android, and
+    # that nothing a phone can't have (process starting, a PTY, the local
+    # Shelbi home) has crept into its dependencies. A pure-Rust `cargo check`
+    # needs no Xcode or NDK, so Linux checks both targets.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: phone-targets
+
+      - name: Check shelbi-client-core for Android and iOS
+        run: scripts/ci/check-phone-crate.sh aarch64-linux-android aarch64-apple-ios
+
   build:
     runs-on: ubuntu-latest
     env:

@@ -2294,12 +2294,23 @@ dependencies = [
  "anyhow",
  "serde",
  "serde_json",
+ "shelbi-client-core",
  "shelbi-core",
  "shelbi-proto",
  "shelbi-session",
  "tempfile",
  "thiserror 1.0.69",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "shelbi-client-core"
+version = "0.18.0"
+dependencies = [
+ "shelbi-core",
+ "shelbi-proto",
+ "tempfile",
+ "thiserror 1.0.69",
 ]
 
 [[package]]

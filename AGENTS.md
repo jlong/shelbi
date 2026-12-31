@@ -19,6 +19,11 @@ a Rust workspace plus a Next.js marketing/docs site.
   headless terminal emulator per session, detached from its launcher)
 - `crates/shelbi-client`: client side of the session protocol (discover, spawn,
   connect, request, stream output and events)
+- `crates/shelbi-client-core`: the part of `shelbi-client` a phone runs
+  (connection, reader, the hub's end of the relay) over any byte stream. Only
+  `shelbi-proto` and `thiserror`; local sockets sit behind its `local` feature.
+  `shelbi-client` re-exports it whole. Check a change to it with
+  `scripts/ci/check-phone-crate.sh` (iOS and Android; CI runs it too)
 - `crates/shelbi-term`: toolkit-independent session rendering (emulator,
   scrollback, selection, search, input encoding)
 - `crates/shelbi-app`: shared, toolkit-independent application model (nav,

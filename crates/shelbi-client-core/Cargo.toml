@@ -1,0 +1,28 @@
+[package]
+name = "shelbi-client-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "The portable half of shelbi's session client: connection, reader and relay channel over any byte stream"
+
+# Builds for phones (aarch64-apple-ios, aarch64-linux-android): no process
+# starting, no PTY, no local Shelbi home, no C code. Keep it that way; CI checks
+# both targets (`app-ci.yml`, job `phone-targets`).
+[dependencies]
+shelbi-proto = { workspace = true }
+thiserror = { workspace = true }
+# `local`: sessions on this machine, over its local sockets (`ipc::UnixStream`,
+# which is AF_UNIX on Windows too). `shelbi-client` turns it on; a phone
+# doesn't.
+shelbi-core = { workspace = true, optional = true }
+
+[features]
+default = []
+local = ["dep:shelbi-core"]
+
+[dev-dependencies]
+shelbi-core = { workspace = true }
+tempfile = "3"

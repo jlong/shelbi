@@ -6286,9 +6286,19 @@ version = "0.18.0"
 dependencies = [
  "serde",
  "serde_json",
+ "shelbi-client-core",
  "shelbi-core",
  "shelbi-proto",
  "shelbi-session",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "shelbi-client-core"
+version = "0.18.0"
+dependencies = [
+ "shelbi-core",
+ "shelbi-proto",
  "thiserror 1.0.69",
 ]
 
