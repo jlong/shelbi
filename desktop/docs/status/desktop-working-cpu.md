@@ -17,6 +17,8 @@ root, replay the scene and present it.
   CoreAnimation layer with the same disc, color and breath
   (`platform::breath_layer`) goes over it, in step with the loops' shared
   clock. The window draws once more, without the dot, and then not at all.
+  It waits for the end of a breath in or out, so the frame that has both
+  looks like one ([`icon-dot-ring`](icon-dot-ring.md)).
 - **gpui takes it back** when a layer would be wrong, since a layer is over
   everything gpui draws. After each draw, `breathing::frame` checks every dot:
   - a dot that moved, changed color or size, or whose window was resized is
@@ -52,9 +54,11 @@ root, replay the scene and present it.
 
 ## Decisions
 
-- Coverage is checked after a draw, so when a dialog opens the dot can be
-  missing for one frame, under a scrim that is still fading in. gpui has no
-  public way to ask during the draw.
+- Coverage is checked after a draw, so when a dialog opens the dot's layer is
+  over it for one frame, while its scrim is still fading in. gpui has no
+  public way to ask during the draw. (The layer used to go at once, and the
+  dot was missing for that frame; `icon-dot-ring` keeps it until gpui has
+  painted the dot.)
 - Spinners and progress bars stay gpui's: they are on screen for seconds, not
   hours.
 

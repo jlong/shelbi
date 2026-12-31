@@ -221,6 +221,82 @@ fn the_working_dots_room_is_cut_from_the_corner_alone() {
     }
 }
 
+/// `over` drawn on `under` at `opacity`, as gpui blends: each channel's color
+/// times its alpha, then the alpha.
+fn blended(under: [f32; 4], over: [u8; 4], opacity: f32) -> [f32; 4] {
+    let a = f32::from(over[3]) / 255.0 * opacity;
+    std::array::from_fn(|c| {
+        let color = if c == 3 { 1.0 } else { f32::from(over[c]) / 255.0 };
+        color * a + under[c] * (1.0 - a)
+    })
+}
+
+#[test]
+fn the_piece_fills_the_room_evenly_over_any_background() {
+    // Opaque, half see-through, and with an edge of its own across the room.
+    let solid = RgbaImage::from_pixel(40, 40, Rgba(RED));
+    let faint = RgbaImage::from_pixel(40, 40, Rgba([0, 0, 255, 128]));
+    let edged = RgbaImage::from_fn(40, 40, |x, y| Rgba([200, 90, 10, (320 - 4 * (x + y).min(80)) as u8]));
+    for whole in [solid, faint, edged].map(rounded) {
+        let cut = notched(&whole, 13.0 / 16.0, 4.5 / 16.0);
+        let piece = piece(&whole, &cut);
+        for ground in [[0.0, 0.0, 0.0, 0.0], [1.0; 4], [0.1, 0.4, 0.2, 1.0]] {
+            for shown in [0.0, 0.25, 0.5, 1.0] {
+                for ((whole, cut), piece) in whole.pixels().zip(cut.pixels()).zip(piece.pixels()) {
+                    let got = blended(blended(ground, cut.0, 1.0), piece.0, shown);
+                    let (all, none) = (blended(ground, whole.0, 1.0), blended(ground, cut.0, 1.0));
+                    for c in 0..4 {
+                        let want = all[c] * shown + none[c] * (1.0 - shown);
+                        assert!((got[c] - want).abs() < 0.006, "{got:?} for {want} at {shown}: {whole:?} {cut:?}");
+                    }
+                }
+            }
+        }
+        let outside = |x: u32, y: u32| (x as f32 - 32.0).hypot(y as f32 - 32.0) > 13.0;
+        assert!(piece.enumerate_pixels().all(|(x, y, p)| !outside(x, y) || p[3] == 0), "nothing beyond the room");
+    }
+}
+
+#[test]
+fn a_square_image_gets_a_macos_icons_corners_at_every_size() {
+    for side in [16, 20, 32, 40] {
+        let icon = rounded(RgbaImage::from_pixel(side, side, Rgba(RED)));
+        let alpha = |x: u32, y: u32| icon.get_pixel(x, y)[3];
+        let last = side - 1;
+        assert_eq!([alpha(0, 0), alpha(last, 0), alpha(0, last), alpha(last, last)], [0; 4], "{side}: clear corners");
+        for n in 0..side {
+            // Within a step of the outline's own rounding.
+            let edges = [alpha(n, 0), alpha(0, n), alpha(last - n, last), alpha(last, last - n)];
+            assert!(edges.iter().all(|a| a.abs_diff(edges[0]) <= 2), "{side}: every corner alike: {edges:?}");
+        }
+        // It fills its box: whole edges between the corners, 1.53 × 22.5% in.
+        let corner = (side as f32 * 0.344).ceil() as u32;
+        assert!((corner..=last - corner).all(|n| alpha(n, 0) == 255 && alpha(last, n) == 255), "{side}: no margin");
+        // As much is gone as an 824 squircle with 185.4 corners has: a round
+        // corner's (1 - π/4)r² each, and the little more its ease takes.
+        let gone: f32 = icon.pixels().map(|p| 1.0 - f32::from(p[3]) / 255.0).sum();
+        let round = 4.0 * (1.0 - std::f32::consts::FRAC_PI_4) * (side as f32 * 0.225).powi(2);
+        assert!((1.0..1.12).contains(&(gone / round)), "{side}: {gone} of {round}");
+        assert!(icon.pixels().any(|p| (1..255).contains(&p[3])), "{side}: smooth");
+        assert!(icon.pixels().all(|p| p.0[..3] == RED[..3]), "{side}: only its alpha changed");
+    }
+}
+
+#[test]
+fn the_mask_leaves_an_icon_with_corners_of_its_own_as_it_is() {
+    let disc = svg_of("viewBox='0 0 32 32'", "<circle cx='16' cy='16' r='16' fill='green'/>");
+    let plus = svg_of("viewBox='0 0 32 32'", "<path d='M12 0h8v12h12v8H20v12h-8V20H0v-8h12z' fill='green'/>");
+    for side in [20, 40] {
+        for svg in [&disc, &plus] {
+            let icon = draw(svg, side).unwrap();
+            assert_eq!(rounded(icon.clone()), icon, "at {side}");
+        }
+        // One already in the shape isn't thinned at its edge.
+        let squircle = rounded(RgbaImage::from_pixel(side, side, Rgba(BLUE)));
+        assert_eq!(rounded(squircle.clone()), squircle, "at {side}");
+    }
+}
+
 #[test]
 fn a_damaged_image_is_named_as_the_file_is() {
     let mut png = encoded(&banner(64, 64), ImageFormat::Png);

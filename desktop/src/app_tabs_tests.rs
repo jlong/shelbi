@@ -503,7 +503,8 @@ fn a_working_tabs_dot_is_the_systems_only_with_nothing_over_it(cx: &mut TestAppC
     });
     h.draw();
     let wait = |h: &mut Harness| {
-        for _ in 0..12 {
+        // Still for 400 ms, then to the end of a breath in or out.
+        for _ in 0..22 {
             h.cx.executor().advance_clock(std::time::Duration::from_millis(50));
             h.cx.run_until_parked();
         }

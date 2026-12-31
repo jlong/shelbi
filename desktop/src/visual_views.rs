@@ -106,9 +106,9 @@ pub fn run(out: PathBuf) -> ! {
     };
 
     if std::env::var("SHELBI_VISUAL_ONLY").as_deref() == Ok("tab-icons") {
-        tab_icon_frames(&mut cx, &out);
+        let whole = tab_icon_frames(&mut cx, &out);
         drop(sandbox);
-        std::process::exit(0)
+        std::process::exit(if whole { 0 } else { 1 })
     }
     if std::env::var("SHELBI_VISUAL_ONLY").as_deref() == Ok("tab-hotkeys") {
         tab_hotkey_frames(&mut cx, &out, &mut expect);
@@ -1177,9 +1177,9 @@ fn tab_hotkey_frames(cx: &mut VisualTestAppContext, out: &std::path::Path, expec
 /// selected one, a hovered one's `×`, a wide and a tall image cropped, a
 /// project with none, one with an icon for each mode, a working project with an
 /// icon and one without, and a shell. `SHELBI_VISUAL_ONLY=tab-icons` renders
-/// just these. And `program-marks.png`: every program's mark at the size a pane's
+/// just these, and [`tab_breath_frames`]. And `program-marks.png`: every program's mark at the size a pane's
 /// header and a tab draw it, beside the Heroicons there (`shell-app-titles`).
-fn tab_icon_frames(cx: &mut VisualTestAppContext, out: &std::path::Path) {
+fn tab_icon_frames(cx: &mut VisualTestAppContext, out: &std::path::Path) -> bool {
     use crate::project_icons;
     use crate::views::tab_bar::Tab;
     use shelbi_app::source::ProjectKey;
@@ -1257,6 +1257,75 @@ fn tab_icon_frames(cx: &mut VisualTestAppContext, out: &std::path::Path) {
         wait(cx, window, Duration::from_millis(400), |_| false);
         save(cx, window, out, &format!("tab-icons{suffix}.png"));
     }
+    tab_breath_frames(cx, out)
+}
+
+/// `tab-breath-*.png`: working projects' icons through a breath, on a selected
+/// tab and one that isn't: at the dot's fullest
+/// (`-full`), halfway (`-half`) and once it's gone (`-gone`), and the same on
+/// the glass. Gone, the bar is the one of projects that aren't working, to
+/// the pixel. Whether each was.
+fn tab_breath_frames(cx: &mut VisualTestAppContext, out: &std::path::Path) -> bool {
+    use crate::project_icons;
+    use crate::views::tab_bar::Tab;
+    use shelbi_app::source::ProjectKey;
+    use shelbi_app::theme::PROJECT_PULSE_PERIOD;
+    let square = b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' fill='#6366f1'/><path d='M8 23 16 7l8 16z' fill='white'/><path d='M20 20h12v12H20z' fill='#f97316'/></svg>";
+    let clearest = f32::from(*crate::theme::window::OPACITY_RANGE.start()) / 100.0;
+    let base = cx.update(|cx| *cx.global::<crate::theme::Theme>());
+    let mut same = true;
+    cx.update(|cx| cx.set_reduce_motion(false));
+    for (suffix, opacity) in [("", 1.0), ("-glass", clearest)] {
+        let theme = base.with_opacity(opacity);
+        let (view, window) = open_sized(cx, size(px(620.0), px(56.0)), |cx| {
+            cx.new(|_| TabHotkeysView {
+                theme,
+                tabs: Vec::new(),
+                held: false,
+                tab_menu_anchor: Default::default(),
+                slide: Default::default(),
+                layout: Default::default(),
+                track: Default::default(),
+            })
+        });
+        let scale = cx.update_window(window, |_, window, _| window.scale_factor()).unwrap();
+        let mut frame = |cx: &mut VisualTestAppContext, working: bool, name: &str| {
+            let tab = |(name, label): (&str, &'static str), cx: &mut gpui::App| {
+                let key = ProjectKey::local(name);
+                project_icons::stage(&key, Some(square), None, scale, cx);
+                Tab {
+                    name: name.into(),
+                    label: label.into(),
+                    selected: name == "shelbi",
+                    working,
+                    closing: false,
+                    icon: project_icons::icon(&key, theme.is_dark(), project_icons::TAB_SIDE, scale, cx),
+                    shell: false,
+                    program: None,
+                }
+            };
+            let tabs = cx.update(|cx| [("shelbi", "Selected"), ("other", "Unselected")].map(|t| tab(t, cx)).to_vec());
+            view.update(cx, |v, cx| {
+                v.tabs = tabs;
+                cx.notify();
+            });
+            save(cx, window, out, &format!("tab-breath-{name}{suffix}.png"));
+            cx.capture_screenshot(window).expect("render to image")
+        };
+        // The first starts the breath's clock, at its fullest.
+        frame(cx, true, "full");
+        cx.advance_clock(PROJECT_PULSE_PERIOD / 4);
+        frame(cx, true, "half");
+        cx.advance_clock(PROJECT_PULSE_PERIOD / 4);
+        let gone = frame(cx, true, "gone");
+        let idle = frame(cx, false, "idle");
+        let off = gone.as_raw().iter().zip(idle.as_raw()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(255);
+        println!("{}  tab-breath{suffix}: with the dot gone the whole icon shows (off by {off})", if off <= 1 { "ok  " } else { "FAIL" });
+        same &= off <= 1;
+        // On to the next breath's fullest.
+        cx.advance_clock(PROJECT_PULSE_PERIOD - PROJECT_PULSE_PERIOD / 4 * 2);
+    }
+    same
 }
 
 /// Every program's mark as a pane's header and a tab have it, each beside its

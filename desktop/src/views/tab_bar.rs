@@ -167,16 +167,13 @@ pub const TOGGLE_ROOM: f32 = TOOLBAR_BUTTON + SLOT_PAD;
 /// elsewhere.
 const DRAG_ROOM: f32 = if cfg!(windows) { 24.0 } else { 0.0 };
 
-/// A pill's padding: 12pt before its dot, 16pt after its name, 8pt between.
+/// A pill's padding: 12pt before its dot or icon, 16pt after its name, 8pt between.
 pub(super) const TAB_PAD_LEFT: f32 = 12.0;
 pub(super) const TAB_PAD_RIGHT: f32 = 16.0;
 pub(super) const TAB_GAP: f32 = 8.0;
 /// From a tab's ⌘N to its pill's right edge: 4pt into the name's own
 /// [`TAB_PAD_RIGHT`], so it covers less of a short name.
 const HOTKEY_PAD_RIGHT: f32 = TAB_PAD_RIGHT - 4.0;
-/// The furthest left a tab's ⌘N starts, in its pill: past the dot's box, which
-/// a very short name's would reach into otherwise.
-const HOTKEY_MIN_X: f32 = TAB_PAD_LEFT + 16.0;
 /// Between the end of a name's fade and the ⌘N.
 const HOTKEY_GAP: f32 = 2.0;
 /// The widest a tab's slot grows; a longer name truncates.
@@ -934,14 +931,17 @@ pub fn render<H: SidebarHost>(props: TabBarProps<'_>, theme: &Theme, cx: &mut Co
 /// way: the pill lays out as it does without it, and a press on it is the
 /// tab's. It says where it starts through `edge`, for the name under it to
 /// have faded out by ([`fading_text`]).
-fn hotkey_badge(key: &str, hotkey: &str, edge: &FadeEdge, theme: &Theme) -> Div {
+///
+/// It starts past the tab's first `lead` (its dot's or icon's box), which a
+/// very short name's would reach into otherwise.
+fn hotkey_badge(key: &str, hotkey: &str, lead: Pixels, edge: &FadeEdge, theme: &Theme) -> Div {
     let selector = format!("tab-hotkey-{key}");
     let edge = edge.clone();
     div()
         .absolute()
         .top_0()
         .bottom_0()
-        .left(px(HOTKEY_MIN_X))
+        .left(px(TAB_PAD_LEFT) + lead)
         .right(px(HOTKEY_PAD_RIGHT))
         .flex()
         .flex_row()
@@ -1045,6 +1045,9 @@ fn render_tab<H: SidebarHost>(
     };
     let host = cx.entity().downgrade();
     let layout = layout.clone();
+    // As wide as its icon whatever is in it, so the name stays put when the
+    // `×` or the spinner takes the icon's place.
+    let lead_side = project_menu::mark_side(tab.icon.as_ref());
     let lead = if tab.closing {
         // Not a button: the quit is on its way, and a second won't be sent.
         // A click on it is swallowed (the tab's body still selects it).
@@ -1115,7 +1118,7 @@ fn render_tab<H: SidebarHost>(
             .flex_none()
             .items_center()
             .justify_center()
-            .size(ICON_SIZE_MENU)
+            .size(lead_side)
             .child(project_menu::mark(SharedString::from(dot), indicator(tab.working), tab.icon.as_ref(), theme))
             .into_any_element()
     };
@@ -1123,7 +1126,7 @@ fn render_tab<H: SidebarHost>(
     // The name being edited is a field, with no ⌘N over it.
     let hotkey = hotkey.filter(|_| !editing);
     let edge = FadeEdge::default();
-    let badge = hotkey.map(|h| hotkey_badge(&key, &h, &edge, theme));
+    let badge = hotkey.map(|h| hotkey_badge(&key, &h, lead_side, &edge, theme));
     let fade = badge.is_some().then_some(edge);
     let label = match &rename {
         Some(input) => name_field::render(input, "tab-rename", Type::BaseMedium, theme, cx).into_any_element(),
@@ -1154,7 +1157,7 @@ fn render_tab<H: SidebarHost>(
                 .pl(px(TAB_PAD_LEFT))
                 .pr(px(TAB_PAD_RIGHT))
                 .overflow_hidden()
-                .child(lead)
+                .child(div().flex().flex_none().items_center().justify_center().w(lead_side).child(lead))
                 .child(label)
                 .children(badge),
         )
@@ -1448,7 +1451,7 @@ fn plus_tab<H: SidebarHost>(
     // Its ⌘N, over the end of the label as a project tab's is over its name,
     // and in with it.
     let edge = FadeEdge::default();
-    let badge = hotkey.map(|h| hotkey_badge("new-tab", &h, &edge, theme).opacity(phase));
+    let badge = hotkey.map(|h| hotkey_badge("new-tab", &h, ICON_SIZE_MENU, &edge, theme).opacity(phase));
     let fade = badge.is_some().then_some(edge);
 
     // "New tab", at its natural width, sliding out from under
