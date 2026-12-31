@@ -81,9 +81,9 @@ pub fn host_links(cx: &App) -> HostLinks {
 pub enum RemotePick {
     /// A recent remote session: its host's listing decides how it opens.
     Session(RemoteSession),
-    /// What the Connect dialog connected to: the machine itself, with its open
-    /// projects and the session's selected ([`Decided::Native`]), or the
-    /// session alone in its terminal view.
+    /// What the Connect dialog connected to: the machine itself, with what is
+    /// open there ([`Decided::Native`]), or the session alone in its terminal
+    /// view.
     Connected { session: RemoteSession, decided: Decided },
 }
 
@@ -111,7 +111,7 @@ pub fn open_pick_in(pick: RemotePick, into: Option<AnyWindowHandle>, cx: &mut Ap
             let remote = crate::platform::launch::services(cx).remote;
             match decided {
                 Decided::Native { listing, link } => {
-                    let machine = crate::app::RemoteWindow::new(session, listing, link, remote);
+                    let machine = crate::app::RemoteWindow::new(session, *listing, link, remote);
                     crate::app::open_machine_in(machine, into, cx);
                 }
                 Decided::Terminal { notice } => open_in_terminal(session, remote, notice, into, cx),
@@ -286,7 +286,7 @@ impl Reached {
     /// Where the project opens: natively, or in the terminal window.
     pub fn decided(self) -> Decided {
         match self {
-            Reached::Native { listing, link } => Decided::Native { listing, link },
+            Reached::Native { listing, link } => Decided::Native { listing: Box::new(listing), link },
             Reached::NotNative { notice, .. } | Reached::Failed { notice, .. } => Decided::Terminal { notice },
         }
     }
@@ -296,7 +296,7 @@ impl Reached {
 #[derive(Clone)]
 pub enum Decided {
     /// The full main window, over `link` (up).
-    Native { listing: RemoteListing, link: Arc<HostLink> },
+    Native { listing: Box<RemoteListing>, link: Arc<HostLink> },
     /// The terminal window, with the line saying why when there is one.
     Terminal { notice: Option<String> },
 }
@@ -316,7 +316,7 @@ pub fn open_decided(
 ) {
     match decided {
         Decided::Native { listing, link } => {
-            let window = crate::app::RemoteWindow::new(session, listing, link, remote);
+            let window = crate::app::RemoteWindow::new(session, *listing, link, remote);
             crate::app::open_remote_in(window, into, cx);
         }
         Decided::Terminal { notice } => open_in_terminal(session, remote, notice, into, cx),

@@ -53,7 +53,7 @@ pub(super) fn open(cx: &mut TestAppContext, far: &FarHost) -> WindowHandle<Shelb
     let RemoteOpen::Native(listing) = remote_window::choose(HOST, || far.remote.listing(HOST)) else {
         panic!("a host on this exact version opens natively");
     };
-    let remote = RemoteWindow::new(far.session(), listing, far.link.clone(), far.remote.clone());
+    let remote = RemoteWindow::new(far.session(), *listing, far.link.clone(), far.remote.clone());
     let handle = cx
         .update(|cx| open_remote_window(remote, cx))
         .expect("the remote window opens");

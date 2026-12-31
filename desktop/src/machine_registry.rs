@@ -58,7 +58,7 @@ use shelbi_app::launch::machines::{
 };
 use shelbi_app::launch::remote::{RemoteError, RemoteSession};
 use shelbi_app::launch::setup::{HostSetup, Phase, SetupFlow, SetupKind, SetupPress};
-use shelbi_app::launch::RemoteListing;
+use shelbi_app::launch::{HostLink, RemoteListing};
 use shelbi_app::session::remote::RemoteSessionConnector;
 use shelbi_app::source::remote::RelayLink;
 use shelbi_orchestrator::machine::tailnet_failure;
@@ -125,6 +125,8 @@ struct Machine {
     /// first connect that gets through (or a window adopting a host it got
     /// otherwise); dropped by a release.
     remote: Option<RemoteWindow>,
+    /// Which connect [`Self::remote`] is from ([`MachineRegistry::visit`]).
+    visit: u64,
     /// The panes' connectors on this host, which remember a reconnect the
     /// far side refused (its daemon stopped): the watch reads them.
     panes: Vec<Weak<RemoteSessionConnector>>,
@@ -171,6 +173,7 @@ impl Machine {
         Machine {
             life: MachineLife::new(now),
             remote: None,
+            visit: 0,
             panes: Vec::new(),
             flight: None,
             waiters: Vec::new(),
@@ -185,6 +188,11 @@ impl Machine {
             diagnosis: None,
             asked_again: false,
         }
+    }
+
+    /// Whether it's held over `link`.
+    fn holds(&self, link: &Arc<HostLink>) -> bool {
+        self.remote.as_ref().is_some_and(|held| Arc::ptr_eq(&held.link, link))
     }
 
     /// Keep the panes on the link from running `ssh` while the machine is
@@ -271,6 +279,8 @@ pub struct MachineRegistry {
     clock: Arc<dyn Clock>,
     wake: WakeWatch,
     machines: BTreeMap<String, Machine>,
+    /// How many connects have taken hold ([`Self::visit`]).
+    visits: u64,
     tailnet: Tailnet,
     /// Whether held machines are watched: the live app's are; a test's only
     /// when it asks ([`Self::set_watching`]).
@@ -353,6 +363,7 @@ impl MachineRegistry {
             clock,
             wake: WakeWatch::new(),
             machines: BTreeMap::new(),
+            visits: 0,
             tailnet: Tailnet::default(),
             watching,
             #[cfg(test)]
@@ -522,6 +533,14 @@ impl MachineRegistry {
     /// opening a tab there adopts (the same link).
     pub fn remote(&self, host: &str) -> Option<&RemoteWindow> {
         self.machines.get(host)?.remote.as_ref()
+    }
+
+    /// Which connect the hold on `host` is from: another number each time it
+    /// is connected, `None` while it isn't held. A link that dropped and came
+    /// back is the same connect.
+    pub fn visit(&self, host: &str) -> Option<u64> {
+        let machine = self.machines.get(host)?;
+        machine.remote.as_ref().map(|_| machine.visit)
     }
 
     /// The failure behind `host`'s error (ssh's reason), while it's red.
@@ -740,6 +759,10 @@ impl MachineRegistry {
                 let session = session.expect("a native reach names its session");
                 let landed = machine.life.connected(attempt, now);
                 if landed {
+                    if !machine.holds(link) {
+                        self.visits += 1;
+                        machine.visit = self.visits;
+                    }
                     machine.setup = None;
                     machine.not_native = None;
                     let session = RemoteWindow::session_from(session, listing);
@@ -795,10 +818,11 @@ impl MachineRegistry {
         let now = self.clock.now();
         let host = remote.host().to_string();
         let machine = self.machines.entry(host.clone()).or_insert_with(|| Machine::new(now));
-        let same_link = machine
-            .remote
-            .as_ref()
-            .is_some_and(|held| Arc::ptr_eq(&held.link, &remote.link));
+        let same_link = machine.holds(&remote.link);
+        if !same_link {
+            self.visits += 1;
+            machine.visit = self.visits;
+        }
         match &mut machine.remote {
             Some(held) if same_link => {
                 held.listing = remote.listing.clone();

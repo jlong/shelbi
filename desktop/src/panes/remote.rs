@@ -13,12 +13,12 @@
 //! tab's. Its shell runs there, reached through the tab's machine (`on`): this
 //! Mac may have no way to it.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use shelbi_app::drops::DropRoute;
 use shelbi_app::launch::HostLink;
-use shelbi_app::panes::remote::{FarPlace, PlacedShell};
+use shelbi_app::panes::remote::FarPlace;
 use shelbi_app::panes::{PaneId, PaneLaunch, WorkspacePlace};
 use shelbi_app::session::remote::{RemotePaneConnector, RemotePaneError, RemoteSessionConnector};
 use shelbi_app::session::{self as app_session, ConnectFailure, Connector, GridSize, PaneActivity, RetryPolicy, SessionRef};
@@ -79,14 +79,6 @@ impl RemotePanes {
         }
         let there = project.workspace_details(ws)?;
         Ok(WorkspacePlace { dir: there.worktree.into(), machine: there.is_remote.then_some(there.machine) })
-    }
-
-    /// Where a shell whose session is gone starts again there: `cwd`, the
-    /// folder it was last in, while that's still a folder, else the one it
-    /// opened in, else the home folder. Blocking.
-    pub fn folder(&self, cwd: Option<&Path>, opened_in: &Path) -> Result<PlacedShell, RemotePaneError> {
-        let dirs = cwd.into_iter().chain([opened_in]).map(Path::to_path_buf).collect();
-        self.sessions.place_shell(&self.project, FarPlace::Folder { dirs })
     }
 
     /// The attach-only look at pane `id`'s far session. Blocking.

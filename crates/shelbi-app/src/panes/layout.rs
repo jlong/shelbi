@@ -321,6 +321,22 @@ impl Layout {
         Ok(layout)
     }
 
+    /// This layout with `other`'s panes to the right of its own, each side
+    /// taking half. An error when that is no layout (too many panes).
+    pub fn beside(self, other: Layout) -> Result<Layout, LayoutError> {
+        let half = |node: Node| match node {
+            Node::Split { axis: Axis::Row, mut children } => {
+                let sum: f32 = children.iter().map(|c| c.weight).sum();
+                children.iter_mut().for_each(|c| c.weight /= sum);
+                children
+            }
+            node => vec![Child::new(node, 1.0)],
+        };
+        let children = half(self.root).into_iter().chain(half(other.root)).collect();
+        let panes = self.panes.into_iter().chain(other.panes).collect();
+        Layout::from_parts(self.tab, Node::Split { axis: Axis::Row, children }, panes, self.focused, None)
+    }
+
     pub fn tab(&self) -> TabKind {
         self.tab
     }

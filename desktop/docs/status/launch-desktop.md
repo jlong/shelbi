@@ -109,12 +109,12 @@ a host to its open projects. Until then Find Sessions listed the projects first
   registry, and the dialog stays up until both are done: the disabled
   "Connecting…" with a spinner, the host not editable, Cancel and Esc working.
   Closing it drops a connect nobody else wants (`machine_registry::give_up`).
-- **Then** the window under it moves to the machine, with its open projects in
-  tabs (`machine_tabs::first_visit`): in the user's own order for it, else that
-  machine's, on the one selected there (`RemoteListing::selected_tab`, read from
-  its app's `desktop-windows.json` as the order is), else the first. A window
-  that already has that tab comes up instead. From the launch window, a window
-  on the machine takes it, or one opens with the same tabs.
+- **Then** the window under it moves to the machine, with what is open there in
+  tabs: its projects and shells, in its order, on the one selected there (read
+  from its app's `desktop-windows.json`). A window already on the machine comes
+  up instead, matched to it again. From the launch window, a window opens with
+  the same tabs. See `remote-opens-what-is-open` in
+  [`machine-switcher.md`](machine-switcher.md).
 - **An error** shows in red under the field, the field's edge red; editing the
   host clears it. What would fix it is the primary button, and once it's done
   the dialog goes on connecting by itself: Install Shelbi and Update Shelbi (the

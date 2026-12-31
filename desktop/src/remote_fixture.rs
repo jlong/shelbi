@@ -240,6 +240,15 @@ impl FarPanes {
         })
     }
 
+    /// A shell pane the app there opened itself: its session, `cols` wide.
+    pub fn open_there(&self, id: &PaneId, cols: u16) -> shelbi_client::Connection {
+        let root = shelbi_state::sessions_dir().expect("the fixture's home");
+        let name = shelbi_app::session::pane_session_name("", id);
+        let sock = run_session(&root, &name, cols, 30).expect("the far shell");
+        self.started.lock().unwrap().push((name, sock.clone()));
+        shelbi_client::Connection::open(&sock, None, shelbi_proto::capability::ALL).expect("it answers").0
+    }
+
     /// The names of the sessions started, in order.
     pub fn names(&self) -> Vec<String> {
         self.started.lock().unwrap().iter().map(|(n, _)| n.clone()).collect()
@@ -522,6 +531,8 @@ impl FarHost {
         )
         .unwrap();
         let remote = Arc::new(FakeRemote::new().with_host(host, USER, &[(project, "~/Workspaces/far")]));
+        // Open in the app there: what a window that goes there shows.
+        remote.set_far_open(host, project, true);
         let panes = panes.then(Arc::default);
         FarHost::serve(Rc::new(home), tag, host, project, remote, panes, sims)
     }
@@ -534,6 +545,7 @@ impl FarHost {
             self._home.add_project(project);
         }
         self.remote.add_host(host, USER, &[(project, "~/Workspaces/far")]);
+        self.remote.set_far_open(host, project, true);
         FarHost::serve(self._home.clone(), tag, host, project, self.remote.clone(), Some(Arc::default()), self.sims)
     }
 

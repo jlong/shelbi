@@ -478,6 +478,7 @@ fn one_press_connects_to_the_machine_and_remembers_it(cx: &mut TestAppContext) {
     assert_eq!(r.read(|v| v.model().remotes.len()), 1, "the launch window lists it");
 
     // The one selected there, by mouse.
+    remote.set_far_open("build-server", "ContextStore", true);
     remote.set_far_selected("build-server", "ContextStore");
     r.ask_for("build-server");
     r.click("connect-connect");

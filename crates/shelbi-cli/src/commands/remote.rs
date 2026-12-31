@@ -201,6 +201,9 @@ mod tests {
             ],
             tab_order: None,
             selected_tab: None,
+            shells: Vec::new(),
+            open_tabs: None,
+            open_selected: None,
             native: None,
             binary: None,
         };
@@ -275,5 +278,75 @@ mod tests {
         shelbi_state::set_project_open("api", false).unwrap();
         let listing: RemoteListing = serde_json::from_str(&list(true).unwrap()).unwrap();
         assert!(listing.projects.iter().all(|p| !p.open), "{:?}", listing.projects);
+    }
+
+    /// The shells open in this machine's desktop app are listed while their
+    /// sessions run, in their places between the projects.
+    #[test]
+    #[cfg(unix)]
+    fn the_json_listing_has_the_shells_that_still_run() {
+        use crate::commands::test_support::{EnvGuard, ENV_LOCK};
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let env = EnvGuard::new(&["SHELBI_HOME"]);
+        // Short: a session's socket is under it.
+        let home = tempfile::Builder::new().prefix("rl").tempdir_in("/tmp").unwrap();
+        env.set("SHELBI_HOME", home.path());
+        let projects = home.path().join("projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let yaml = "repo: /srv/web\nmachines: []\norchestrator:\n  runner: claude\nagent_runners: {}\n";
+        std::fs::write(projects.join("web.yaml"), yaml).unwrap();
+
+        let name = "/pane/aaaaaaaa";
+        let root = shelbi_state::sessions_dir().unwrap();
+        let id = shelbi_session::layout::derive_id_now(name);
+        let sock = shelbi_session::layout::SessionPaths::new(&root, &id).sock();
+        let args = shelbi_session::RunArgs {
+            colors: None,
+            env: Vec::new(),
+            pane: None,
+            id,
+            name: name.into(),
+            cwd: home.path().to_path_buf(),
+            cols: 80,
+            rows: 24,
+            task: None,
+            raw_output_log: false,
+            child_argv: vec!["/bin/cat".into()],
+            manage_daemon: false,
+        };
+        let session = std::thread::spawn(move || shelbi_session::run(args));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while std::os::unix::net::UnixStream::connect(&sock).is_err() {
+            assert!(!session.is_finished() && std::time::Instant::now() < deadline, "the session never came up");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let shell = |index: usize, id: &str, selected: bool| {
+            serde_json::json!({
+                "index": index, "label": "zsh", "selected": selected,
+                "layout": { "root": id, "panes": { id: { "kind": "shell", "dir": "/src" } }, "focused": id },
+            })
+        };
+        let windows = serde_json::json!({ "slots": [{
+            "open": true, "tabs": ["web"], "shell_tabs": [shell(0, "bbbbbbbb", false), shell(1, "aaaaaaaa", true)],
+        }] });
+        std::fs::write(
+            home.path().join(shelbi_app::launch::desktop_windows::SESSION_FILE_NAME),
+            serde_json::to_vec(&windows).unwrap(),
+        )
+        .unwrap();
+        let json = || serde_json::from_str::<serde_json::Value>(&list(true).unwrap()).unwrap();
+        let running = json();
+        assert_eq!(running["open_tabs"], serde_json::json!([{ "shell": "aaaaaaaa" }, { "project": "web" }]));
+        assert_eq!(running["open_selected"], serde_json::json!({ "shell": "aaaaaaaa" }));
+        assert_eq!(running["shells"].as_array().unwrap().len(), 1, "the other one's session is gone");
+        assert_eq!(running["tab_order"], serde_json::json!(["web"]));
+
+        let (conn, _events) = shelbi_client::Connection::open(&sock, None, shelbi_proto::capability::ALL).unwrap();
+        conn.kill(None).unwrap();
+        session.join().unwrap().unwrap();
+        let ended = json();
+        assert_eq!(ended["open_tabs"], serde_json::json!([{ "project": "web" }]));
+        assert!(ended.get("shells").is_none() && ended.get("open_selected").is_none(), "{ended}");
     }
 }

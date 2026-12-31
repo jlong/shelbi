@@ -45,7 +45,13 @@ Mac, the window switches to this Mac.
   Earlier builds saved a shell opened in a remote window with that machine's
   name, though it ran here: it loads as this Mac's.
 - **A restored pane whose machine drops while it's looked for** is looked for
-  again, not attached: a gone shell starts afresh, so guessing would be wrong.
+  again, not attached: a gone shell's pane closes, so guessing would be wrong.
+- **A gone session is left out** (`remote-opens-what-is-open`): nothing starts in
+  its place. It used to start a fresh shell in the same folder.
+- **The remote's own shells** are listed and attached to as well. Closing such a
+  tab ends its session there, as for any remote shell. Closing the window, or
+  quitting with Restore Previous Session off, ends only the shells opened from
+  this app.
 
 ## Where it lives
 

@@ -33,13 +33,14 @@
 //! (`crate::panes::TestPanes`); with none set a test window runs no shell at
 //! all.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use gpui::App;
 use shelbi_app::launch::machines::MachineId;
 use shelbi_app::launch::shell::{ShellPlace, ShellSpec};
-use shelbi_app::panes::{LaunchKind, PaneLaunch};
+use shelbi_app::panes::{LaunchKind, PaneId, PaneLaunch};
 
 use crate::project_tabs::shell_tab_id;
 use crate::window_state::SavedShellTab;
@@ -104,6 +105,8 @@ pub struct ShellTab {
     machine: MachineId,
     /// It has no panes yet, and this is why (never on this Mac).
     waiting: Option<Waiting>,
+    /// The panes that are its machine's own, open in the app there.
+    there: BTreeSet<PaneId>,
 }
 
 impl ShellTab {
@@ -125,6 +128,7 @@ impl ShellTab {
             named: false,
             machine: MachineId::Local,
             waiting: None,
+            there: BTreeSet::new(),
         }
     }
 
@@ -136,15 +140,33 @@ impl ShellTab {
     /// A tab on `machine`, another one, that waits for it. Until a new
     /// shell's machine says which shell it is, the tab says Shell.
     pub fn waiting(machine: MachineId, waiting: Waiting) -> ShellTab {
-        let (label, named) = match &waiting {
-            Waiting::Open { .. } => (UNKNOWN_SHELL.to_string(), false),
-            Waiting::Restore(saved) => (saved.label.clone(), saved.is_named()),
+        let (label, named, there) = match &waiting {
+            Waiting::Open { .. } => (UNKNOWN_SHELL.to_string(), false, BTreeSet::new()),
+            Waiting::Restore(saved) => (saved.label.clone(), saved.is_named(), saved.there.clone()),
         };
         ShellTab {
             label,
             named,
             machine,
             waiting: Some(waiting),
+            there,
+        }
+    }
+
+    /// The panes that are its machine's own: open in the Shelbi app there,
+    /// where they stay when this window closes or the app quits. None in a
+    /// tab opened from here.
+    pub fn there(&self) -> &BTreeSet<PaneId> {
+        &self.there
+    }
+
+    /// It is `saved`, as its machine has it now. A name the user gave it here
+    /// stands unless they gave it another one there.
+    pub fn is_theirs(&mut self, saved: &SavedShellTab) {
+        self.there = saved.there.clone();
+        if saved.is_named() || !self.named {
+            self.label = saved.label.clone();
+            self.named = saved.is_named();
         }
     }
 

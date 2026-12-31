@@ -45,13 +45,15 @@ use std::process::Stdio;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
 use shelbi_ssh::failure::tailscale_line;
 use shelbi_ssh::{approval_of, connection_opts, has_tailscale_server, AT_INFO};
 use shelbi_state::tailnet::ssh::{in_force, wrong_tailnet_key};
 
 use super::remote::{validate_host, RemoteConnector, RemoteError, RemoteSession};
 use super::setup::SetupKind;
+use crate::panes::{PaneId, SavedLayout};
 
 /// The `remote list --json` shape this Shelbi reads. A host speaking another
 /// is refused as a version mismatch.
@@ -215,7 +217,7 @@ impl NativeCapability {
 
 /// What `shelbi remote list --json` prints: this machine's Shelbi, as another
 /// machine's Connect to Remote Session dialog sees it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RemoteListing {
     /// The listing's shape ([`REMOTE_PROTOCOL`]).
     pub protocol: u32,
@@ -238,6 +240,20 @@ pub struct RemoteListing {
     /// `None` as for [`Self::tab_order`]. Additive too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_tab: Option<String>,
+    /// The shell tabs open in that app whose sessions still run, which a
+    /// window coming here attaches to. Empty from a host that predates them.
+    /// Additive too, as the two below.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "readable")]
+    pub shells: Vec<RemoteShell>,
+    /// That app's tabs in order, the shells in their places between the
+    /// projects: [`Self::tab_order`] with [`Self::shells`]. `None` as for
+    /// that one, and from a host that predates shells here.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "readable_tabs")]
+    pub open_tabs: Option<Vec<RemoteTab>>,
+    /// The tab selected there, a shell's too. `None` as for
+    /// [`Self::open_tabs`].
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "readable_tab")]
+    pub open_selected: Option<RemoteTab>,
     /// The protocols this Shelbi speaks for a native remote window. `None`
     /// from a host that predates it (its listing has no `native`), which
     /// then opens in the terminal view. Additive, so [`REMOTE_PROTOCOL`] is
@@ -249,6 +265,47 @@ pub struct RemoteListing {
     /// ([`Self::setup`]).
     #[serde(skip)]
     pub binary: Option<String>,
+}
+
+/// A tab of a machine's own desktop app, in its [`RemoteListing`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteTab {
+    /// A project's, by name.
+    Project(String),
+    /// A shell's, by its [`RemoteShell::session`].
+    Shell(PaneId),
+}
+
+/// A shell tab open in a machine's own desktop app.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteShell {
+    /// The first of its layout's sessions, which names the tab. Each session
+    /// in the layout is `/pane/<id>` on that machine.
+    pub session: PaneId,
+    /// What its tab says.
+    #[serde(default)]
+    pub label: String,
+    /// Whether the user gave it that label, where its file says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named: Option<bool>,
+    /// Its panes.
+    pub layout: SavedLayout,
+}
+
+/// The entries of a list that read as `T`: one from a newer Shelbi costs only
+/// itself, not the connection.
+fn readable<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Vec<T>, D::Error> {
+    let entries = Vec::<serde_json::Value>::deserialize(from)?;
+    Ok(entries.into_iter().filter_map(|entry| serde_json::from_value(entry).ok()).collect())
+}
+
+fn readable_tabs<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Vec<RemoteTab>>, D::Error> {
+    readable(from).map(Some)
+}
+
+fn readable_tab<'de, D: Deserializer<'de>>(from: D) -> Result<Option<RemoteTab>, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(from)?).ok())
 }
 
 impl RemoteListing {
@@ -278,6 +335,16 @@ impl RemoteListing {
             names
         });
         let selected_tab = tabs.selected.filter(is_listed);
+        let shells = running_shells(tabs.shells);
+        let is_open = |tab: &RemoteTab| match tab {
+            RemoteTab::Project(name) => is_listed(name),
+            RemoteTab::Shell(session) => shells.iter().any(|s| s.session == *session),
+        };
+        let open_tabs = tabs.tabs.map(|mut tabs| {
+            tabs.retain(is_open);
+            tabs
+        });
+        let open_selected = tabs.shown.filter(is_open);
         Ok(RemoteListing {
             protocol: REMOTE_PROTOCOL,
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -286,6 +353,9 @@ impl RemoteListing {
             projects,
             tab_order,
             selected_tab,
+            open_tabs,
+            open_selected,
+            shells,
             native: Some(NativeCapability::current()),
             binary: None,
         })
@@ -311,6 +381,18 @@ impl RemoteListing {
             })
             .collect()
     }
+}
+
+/// Those of `shells` with a session still running here. The app may have quit
+/// since it wrote them down, or the machine restarted.
+fn running_shells(mut shells: Vec<RemoteShell>) -> Vec<RemoteShell> {
+    if shells.is_empty() {
+        return shells;
+    }
+    let sessions = shelbi_state::sessions_dir().ok().and_then(|root| shelbi_client::list(&root).ok()).unwrap_or_default();
+    let runs = |id: &PaneId| shelbi_client::choose_session(&sessions, &crate::session::pane_session_name("", id)).is_some();
+    shells.retain(|shell| shell.layout.sessions().any(runs));
+    shells
 }
 
 /// Whether a project on a remote host opens in a native window (sidebar,
@@ -698,7 +780,7 @@ pub fn exit_meaning(code: Option<i32>) -> TerminalExit {
 }
 
 /// What a host said about itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RemoteHost {
     /// The host as given.
     pub host: String,
@@ -1070,6 +1152,9 @@ mod tests {
             ],
             tab_order: None,
             selected_tab: None,
+            shells: Vec::new(),
+            open_tabs: None,
+            open_selected: None,
             native: None,
             binary: None,
         }
@@ -1772,6 +1857,63 @@ mod tests {
         // An older client ignores it.
         let old: ListingV2 = serde_json::from_str(&text).unwrap();
         assert_eq!((old.protocol, old.projects.len()), (REMOTE_PROTOCOL, 2));
+    }
+
+    fn shell(id: &str) -> RemoteShell {
+        let layout = serde_json::json!({
+            "root": id, "panes": { id: { "kind": "shell", "dir": "/src" } }, "focused": id,
+        });
+        RemoteShell {
+            session: PaneId::parse(id).unwrap(),
+            label: "zsh".into(),
+            named: Some(false),
+            layout: serde_json::from_value(layout).unwrap(),
+        }
+    }
+
+    /// Either side may predate the shells and the order that has them.
+    #[test]
+    fn the_shells_are_optional_both_ways() {
+        let mut new = listing("0.42.0", true);
+        let text = serde_json::to_string(&new).unwrap();
+        assert!(!text.contains("shells") && !text.contains("open_"), "{text}");
+        let old = serde_json::from_str::<RemoteListing>(&text).unwrap();
+        assert_eq!((old.shells.len(), old.open_tabs, old.open_selected), (0, None, None));
+
+        new.tab_order = Some(vec!["web".into(), "shelbi".into()]);
+        new.shells = vec![shell("aaaaaaaa")];
+        let tab = RemoteTab::Shell(new.shells[0].session.clone());
+        new.open_tabs = Some(vec![RemoteTab::Project("web".into()), tab.clone(), RemoteTab::Project("shelbi".into())]);
+        new.open_selected = Some(tab);
+        let text = serde_json::to_string(&new).unwrap();
+        assert!(text.contains(r#""open_tabs":[{"project":"web"},{"shell":"aaaaaaaa"},{"project":"shelbi"}]"#), "{text}");
+        assert_eq!(serde_json::from_str::<RemoteListing>(&text).unwrap(), new);
+
+        // An older client reads what it always did.
+        #[derive(Deserialize)]
+        struct ListingV3 {
+            #[serde(flatten)]
+            before: ListingV2,
+            tab_order: Option<Vec<String>>,
+        }
+        let old: ListingV3 = serde_json::from_str(&text).unwrap();
+        assert_eq!((old.before.protocol, old.before.projects.len()), (REMOTE_PROTOCOL, 2));
+        assert_eq!(old.tab_order, new.tab_order);
+    }
+
+    #[test]
+    fn a_tab_or_shell_this_build_doesnt_know_costs_only_itself() {
+        let mut new = listing("0.42.0", true);
+        new.shells = vec![shell("aaaaaaaa"), shell("bbbbbbbb")];
+        new.open_tabs = Some(vec![RemoteTab::Project("web".into()), RemoteTab::Project("shelbi".into())]);
+        let mut value = serde_json::to_value(&new).unwrap();
+        value["shells"][0]["layout"]["panes"]["aaaaaaaa"]["kind"] = "hologram".into();
+        value["open_tabs"][0] = serde_json::json!({ "simulator": "x" });
+        value["open_selected"] = serde_json::json!({ "simulator": "x" });
+        let read: RemoteListing = serde_json::from_value(value).unwrap();
+        assert_eq!(read.shells, [shell("bbbbbbbb")]);
+        assert_eq!(read.open_tabs, Some(vec![RemoteTab::Project("shelbi".into())]));
+        assert_eq!((read.open_selected, read.projects.len()), (None, 2));
     }
 
     fn native_listing(version: &str, native: Option<NativeCapability>) -> RemoteListing {

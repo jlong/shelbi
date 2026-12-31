@@ -30,7 +30,7 @@
 //! is read a piece at a time (`crate::window_state_read`), so a tab that
 //! doesn't read costs no other tab or window.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -197,6 +197,10 @@ pub struct SavedShellTab {
     /// It was the selected tab: the window comes back showing it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub selected: bool,
+    /// The panes that are another machine's own, open in its app
+    /// (`crate::app`'s `remote_match`). None in a tab opened from here.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub there: BTreeSet<PaneId>,
 }
 
 impl SavedShellTab {
@@ -822,6 +826,7 @@ mod tests {
                 .save(),
                 cwds: BTreeMap::new(),
                 selected: false,
+                there: BTreeSet::new(),
             }],
             far_shell_tabs: vec![SavedShellTab {
                 set: Some("devbox".into()),
@@ -1056,6 +1061,7 @@ mod tests {
             layout: layout.save(),
             cwds: BTreeMap::from([(pane, PathBuf::from("/Users/me/Workspaces/shelbi"))]),
             selected,
+            there: BTreeSet::new(),
         }
     }
 

@@ -55,7 +55,7 @@ pub use recent::{
 pub use remote::{validate_host, RemoteConnector, RemoteError, RemoteSession};
 pub use route::{decide, route, Client, DaemonState, LaunchRoute};
 pub use link::{HostLink, RemoteLink};
-pub use ssh::{FallbackReason, NativeCapability, RemoteListing, SshRemote, WindowDecision};
+pub use ssh::{FallbackReason, NativeCapability, RemoteListing, RemoteShell, RemoteTab, SshRemote, WindowDecision};
 pub use tailnet_peers::{tailnet_peers, TailnetPeer};
 pub use tailnet_picker::TailnetPicker;
 

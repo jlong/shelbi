@@ -4,8 +4,8 @@
 //! The window's `tabs` are the set of the machine it is on; the sets of the
 //! machines it isn't on wait in its [`Away`] map, each with the tab that was
 //! selected there, so switching back lands where the user left. The toolkit-
-//! free part lives here: parking and taking sets, the set a machine shows on
-//! its first visit, and the saved shape of the away sets
+//! free part lives here: parking and taking sets, what a machine's listing
+//! says is open there ([`open_there`]), and the saved shape of the away sets
 //! ([`crate::window_state::SavedMachineTabs`]).
 //!
 //! A shell tab and the New tab belong to the set they were opened in, and a
@@ -16,16 +16,10 @@
 use std::collections::BTreeMap;
 
 use shelbi_app::launch::machines::MachineId;
-use shelbi_app::launch::RemoteListing;
-use shelbi_app::source::ProjectKey;
+use shelbi_app::launch::{RemoteListing, RemoteTab};
 
-use crate::project_tabs::{is_project_tab, tab_id, tab_key, ProjectTabs, NEW_TAB};
-use crate::tab_order;
+use crate::project_tabs::{is_project_tab, tab_id, tab_key, ProjectTabs};
 use crate::window_state::SavedMachineTabs;
-
-/// How many listed projects a first visit to a machine opens tabs for when
-/// its listing marks none open (an older host, or nothing open there).
-pub const FIRST_VISIT_MAX: usize = 8;
 
 /// One machine's tab set while the window is elsewhere: its tabs and the
 /// tab that was selected there.
@@ -57,11 +51,6 @@ impl MachineTabs {
             .filter(|id| self.tabs.contains(id))
             .or_else(|| self.tabs.order().first().map(String::as_str))
     }
-
-    /// Whether the set has no tab.
-    pub fn is_empty(&self) -> bool {
-        self.tabs.is_empty()
-    }
 }
 
 /// The sets of the machines a window isn't on, by machine.
@@ -72,41 +61,28 @@ pub fn park(away: &mut Away, set: MachineTabs) {
     away.insert(set.machine().clone(), set);
 }
 
-/// The tab set `machine` shows on a window's first visit, from its host's
-/// `listing`: the projects the listing marks open there, but not those
-/// tabbed in another window's set for the machine (`elsewhere`, tab ids:
-/// two windows don't share a tab). A listing that marks none open (an older
-/// host, or nothing open) gives the listed projects, in its order, up to
-/// [`FIRST_VISIT_MAX`]. They are in the user's own order for the machine
-/// (`mine`), else its app's ([`tab_order`]). Nothing left: the New tab. The
-/// one selected in that app is selected, else the first.
-pub fn first_visit(machine: &MachineId, listing: &RemoteListing, mine: &[String], elsewhere: &[String]) -> MachineTabs {
-    let host = machine.host();
-    let id = |name: &str| match host {
-        Some(host) => tab_id(&ProjectKey::remote(host, name)),
-        None => tab_id(&ProjectKey::local(name)),
+/// The tabs open on a machine, from its `listing`, and the one selected
+/// there: its app's, in its order, then the projects open there with no tab,
+/// as listed. An older Shelbi's listing has its projects only.
+pub fn open_there(listing: &RemoteListing) -> (Vec<RemoteTab>, Option<RemoteTab>) {
+    let project = |name: &String| RemoteTab::Project(name.clone());
+    let open: Vec<RemoteTab> = listing.projects.iter().filter(|p| p.open).map(|p| project(&p.name)).collect();
+    let (theirs, selected) = match &listing.open_tabs {
+        Some(tabs) => (tabs.clone(), listing.open_selected.clone()),
+        None => {
+            let order = listing.tab_order.iter().flatten().map(project).collect();
+            (order, listing.selected_tab.as_ref().map(project))
+        }
     };
-    let free = |name: &&str| !elsewhere.iter().any(|e| *e == id(name));
-    let any_open = listing.projects.iter().any(|p| p.open);
-    let mut names: Vec<&str> = listing
-        .projects
-        .iter()
-        .filter(|p| p.open || !any_open)
-        .map(|p| p.name.as_str())
-        .filter(free)
-        .collect();
-    let theirs = listing.tab_order.as_deref().unwrap_or_default();
-    names.sort_by_key(|name| tab_order::place(name, mine, theirs));
-    if !any_open {
-        names.truncate(FIRST_VISIT_MAX);
+    let mut tabs: Vec<RemoteTab> = Vec::new();
+    for tab in theirs.into_iter().chain(open.iter().cloned()) {
+        let is_open = matches!(tab, RemoteTab::Shell(_)) || open.contains(&tab);
+        if is_open && !tabs.contains(&tab) {
+            tabs.push(tab);
+        }
     }
-    let mut tabs = ProjectTabs::on(machine.clone(), names.into_iter().map(id));
-    if tabs.is_empty() {
-        tabs.insert(NEW_TAB);
-    }
-    let there = listing.selected_tab.as_deref().map(id).filter(|id| tabs.contains(id));
-    let selected = there.or_else(|| tabs.order().first().cloned());
-    MachineTabs::new(tabs, selected)
+    let selected = selected.filter(|tab| tabs.contains(tab));
+    (tabs, selected)
 }
 
 /// The away sets as a window saves them: each machine's project tabs and
@@ -149,6 +125,8 @@ pub fn from_saved(saved: &[SavedMachineTabs], current: &MachineId) -> Away {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project_tabs::NEW_TAB;
+    use shelbi_app::source::ProjectKey;
     use shelbi_app::launch::ssh::RemoteProject;
 
     fn devbox() -> MachineId {
@@ -172,64 +150,48 @@ mod tests {
                 .collect(),
             tab_order: None,
             selected_tab: None,
+            shells: Vec::new(),
+            open_tabs: None,
+            open_selected: None,
             native: None,
             binary: None,
         }
     }
 
-    #[test]
-    fn first_visit_takes_the_far_open_projects() {
-        let l = listing(&[("api", true), ("web", false), ("docs", true)]);
-        let set = first_visit(&devbox(), &l, &[], &[]);
-        assert_eq!(set.tabs.order(), ["devbox:api", "devbox:docs"]);
-        assert_eq!(set.selection(), Some("devbox:api"));
-        // One tabbed in another window on devbox stays there.
-        let set = first_visit(&devbox(), &l, &[], &["devbox:api".into(), "api".into()]);
-        assert_eq!(set.tabs.order(), ["devbox:docs"]);
+    fn projects(names: &[&str]) -> Vec<RemoteTab> {
+        names.iter().map(|n| RemoteTab::Project(n.to_string())).collect()
     }
 
     #[test]
-    fn first_visit_takes_the_users_order_then_the_machines() {
-        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-        let mut l = listing(&[("api", true), ("web", true), ("shut", false), ("docs", true), ("new", true)]);
-        l.tab_order = Some(names(&["docs", "shut", "web"]));
-        let set = first_visit(&devbox(), &l, &[], &[]);
-        // Open with no tab there: last, as listed.
-        assert_eq!(set.tabs.order(), ["devbox:docs", "devbox:web", "devbox:api", "devbox:new"]);
-        assert_eq!(set.selection(), Some("devbox:docs"));
-        let set = first_visit(&devbox(), &l, &names(&["web", "shut", "api"]), &[]);
-        assert_eq!(set.tabs.order(), ["devbox:web", "devbox:api", "devbox:docs", "devbox:new"]);
+    fn what_is_open_there_is_in_its_order_with_its_shells() {
+        let shell = RemoteTab::Shell(shelbi_app::panes::PaneId::parse("aaaaaaaa").unwrap());
+        let mut l = listing(&[("api", true), ("web", true), ("shut", false), ("docs", true)]);
+        let [web, api, shut] = ["web", "api", "shut"].map(|n| RemoteTab::Project(n.into()));
+        l.open_tabs = Some(vec![web.clone(), shell.clone(), shut.clone(), api.clone()]);
+        l.open_selected = Some(shell.clone());
+        // Open with no tab there: last. One that isn't open has none here.
+        let (tabs, selected) = open_there(&l);
+        assert_eq!(tabs, [web, shell.clone(), api, projects(&["docs"]).remove(0)]);
+        assert_eq!(selected, Some(shell));
+        l.open_selected = Some(shut);
+        assert_eq!(open_there(&l).1, None);
     }
 
     #[test]
-    fn first_visit_selects_the_one_selected_there() {
-        let mut l = listing(&[("api", true), ("shut", false), ("web", true)]);
-        let mut selected = |name: &str, elsewhere: &[String]| {
-            l.selected_tab = Some(name.into());
-            first_visit(&devbox(), &l, &[], elsewhere).selected
-        };
-        assert_eq!(selected("web", &[]).as_deref(), Some("devbox:web"));
-        assert_eq!(selected("shut", &[]).as_deref(), Some("devbox:api"), "it has no tab");
-        assert_eq!(selected("web", &["devbox:web".into()]).as_deref(), Some("devbox:api"), "another window's");
+    fn an_older_listing_has_its_open_projects_in_the_order_it_gives() {
+        let mut l = listing(&[("api", true), ("web", true), ("shut", false), ("docs", true)]);
+        assert_eq!(open_there(&l), (projects(&["api", "web", "docs"]), None), "no order: as listed");
+        l.tab_order = Some(["docs", "shut", "web"].map(String::from).to_vec());
+        l.selected_tab = Some("web".into());
+        let selected = projects(&["web"]).pop();
+        assert_eq!(open_there(&l), (projects(&["docs", "web", "api"]), selected));
     }
 
     #[test]
-    fn first_visit_with_nothing_marked_open_takes_the_listed_projects_up_to_eight() {
+    fn nothing_open_there_is_nothing() {
         let names: Vec<String> = (0..10).map(|i| format!("p{i}")).collect();
-        let projects: Vec<(&str, bool)> = names.iter().map(|n| (n.as_str(), false)).collect();
-        let set = first_visit(&devbox(), &listing(&projects), &[], &["devbox:p0".into()]);
-        assert_eq!(set.tabs.order().len(), FIRST_VISIT_MAX);
-        assert_eq!(set.tabs.order()[0], "devbox:p1", "the listing's order, minus the one elsewhere");
-    }
-
-    #[test]
-    fn first_visit_with_nothing_to_show_is_the_new_tab() {
-        let set = first_visit(&devbox(), &listing(&[]), &[], &[]);
-        assert_eq!(set.tabs.order(), [NEW_TAB]);
-        assert_eq!(set.selection(), Some(NEW_TAB));
-        // Everything open is tabbed elsewhere.
-        let set = first_visit(&devbox(), &listing(&[("api", true)]), &[], &["devbox:api".into()]);
-        assert_eq!(set.tabs.order(), [NEW_TAB]);
+        let shut: Vec<(&str, bool)> = names.iter().map(|n| (n.as_str(), false)).collect();
+        assert_eq!(open_there(&listing(&shut)), (Vec::new(), None));
     }
 
     #[test]

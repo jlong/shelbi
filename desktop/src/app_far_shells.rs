@@ -139,6 +139,8 @@ impl ShelbiWindow {
             .iter()
             .filter(|(_, tab)| tab.is_ready_to_ask())
             .filter_map(|(id, tab)| Some((id.clone(), tab.machine().host()?.to_string())))
+            // Which of them are still open there is found out first.
+            .filter(|(_, host)| !self.match_due(host, cx))
             .collect();
         for (id, host) in waiting {
             let Some(far) = self.far_shell_panes(&host, cx) else {
@@ -345,58 +347,6 @@ impl ShelbiWindow {
         .detach();
     }
 
-    /// Restored pane `id`'s session is gone from its machine: a fresh shell
-    /// starts there, in the folder it was last in while that is still one
-    /// ([`RemotePanes::folder`]).
-    pub(crate) fn recreate_far_shell(
-        &mut self,
-        at: &PaneHome,
-        id: &PaneId,
-        far: RemotePanes,
-        launch: PaneLaunch,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(set) = self.panes.get_mut(at) else {
-            return;
-        };
-        set.restoring.insert(id.clone());
-        let cwd = set.cwds.get(id).cloned();
-        let opened_in = launch.dir.clone();
-        let last = cwd.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { far.folder(last.as_deref(), &opened_in) });
-        let (at, id) = (at.clone(), id.clone());
-        cx.spawn_in(window, async move |this, cx| {
-            let found = work.await;
-            this.update_in(cx, |this, window, cx| {
-                if matches!(found, Err(RemotePaneError::Unreachable(_))) {
-                    this.look_again(&at, &id, window, cx);
-                    return;
-                }
-                let waited = this.panes.get_mut(&at).is_some_and(|set| set.restoring.remove(&id));
-                if !waited {
-                    // Closed meanwhile.
-                    return;
-                }
-                let dir = match found {
-                    Ok(shell) => shell.dir,
-                    // The far side starts in the nearest folder it has.
-                    Err(_) => cwd.unwrap_or(launch.dir),
-                };
-                let launch = PaneLaunch { kind: launch.kind, dir };
-                this.start_pane(&at, &id, launch, true, None, window, cx);
-                if this.pane_home_shown(&at) {
-                    this.keep_shell_focus(window, cx);
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
     // ----- the machine's link --------------------------------------------------------
 
     /// Panes ride the link they were made on. Where the app has let that one
@@ -433,16 +383,21 @@ impl ShelbiWindow {
             let Some(saved) = self.saved_shell_tabs().into_iter().find(|(tab, _)| *tab == id).map(|(_, s)| s) else {
                 continue;
             };
-            if let Some(set) = self.panes.remove(&PaneHome::shell(&id)) {
-                for s in set.sessions.values() {
-                    s.view.update(cx, |v, cx| v.hide(cx));
-                }
-            }
+            self.let_go_of_shell(&id, cx);
             if let Some(tab) = self.shells.get_mut(&id) {
                 tab.wait_for(Waiting::Restore(Box::new(saved)));
             }
             self.sync_shell_ends(window, cx);
             cx.notify();
+        }
+    }
+
+    /// Take shell tab `id`'s panes away, their sessions running on.
+    pub(crate) fn let_go_of_shell(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(set) = self.panes.remove(&PaneHome::shell(id)) {
+            for s in set.sessions.values() {
+                s.view.update(cx, |v, cx| v.hide(cx));
+            }
         }
     }
 
@@ -580,15 +535,17 @@ impl ShelbiWindow {
     }
 
     /// What ends this window's shell tabs' sessions, for when it closes
-    /// while others stay open.
+    /// while others stay open. Another machine's own shells
+    /// ([`ShellTab::there`]) are still open in the app there: they run on.
     pub(crate) fn shell_ends(&self) -> Vec<EndSession> {
         let mut ends: Vec<EndSession> = Vec::new();
         let mut unlinked = Vec::new();
-        for (_, set) in self.panes.iter().filter(|(at, _)| at.is_shell_tab()) {
-            ends.extend(set.sessions.values().filter_map(|s| set.ending(s)).map(|e| e.end));
-            unlinked.extend(set.far_unfound());
+        for (at, set) in self.panes.iter().filter(|(at, _)| at.is_shell_tab()) {
+            let own = |id: &PaneId| self.opened_here(&at.tab, id);
+            ends.extend(set.sessions.iter().filter(|(id, _)| own(id)).filter_map(|(_, s)| set.ending(s)).map(|e| e.end));
+            unlinked.extend(set.far_unfound().into_iter().filter(|end| own(&end.id)));
         }
-        unlinked.extend(self.shells.values().flat_map(far_ends_of));
+        unlinked.extend(self.unopened_own_shells());
         for end in unlinked {
             let list = self.far_ends.clone();
             ends.push(Arc::new(move || {
@@ -599,14 +556,30 @@ impl ShelbiWindow {
         ends
     }
 
+    /// Whether pane `id` of shell tab `tab` was opened from this app.
+    fn opened_here(&self, tab: &str, id: &PaneId) -> bool {
+        self.shells.get(tab).is_none_or(|tab| !tab.there().contains(id))
+    }
+
+    /// The far sessions of the shell tabs waiting for their machines, but for
+    /// those machines' own.
+    fn unopened_own_shells(&self) -> Vec<FarEnd> {
+        let own = |tab: &ShellTab| {
+            let ends = far_ends_of(tab).into_iter().filter(|end| !tab.there().contains(&end.id));
+            ends.collect::<Vec<_>>()
+        };
+        self.shells.values().flat_map(own).collect()
+    }
+
     /// The app is quitting and nothing will bring the shell tabs back:
     /// their sessions end now. The far ones are written down first, and
     /// waited for only [`QUIT_WAIT`] in all: what is left ends the next time
-    /// Shelbi has their machine.
+    /// Shelbi has their machine. Another machine's own run on, as in
+    /// [`Self::shell_ends`].
     pub(crate) fn end_shell_tabs_on_quit(&mut self) {
         let mut far = Vec::new();
-        let mut owed: Vec<FarEnd> = self.shells.values().flat_map(far_ends_of).collect();
-        for (_, set) in self.panes.iter().filter(|(at, _)| at.is_shell_tab()) {
+        let mut owed: Vec<FarEnd> = self.unopened_own_shells();
+        for (at, set) in self.panes.iter().filter(|(at, _)| at.is_shell_tab()) {
             match &set.machine {
                 PaneMachine::Local => {
                     for s in set.sessions.values() {
@@ -614,8 +587,9 @@ impl ShelbiWindow {
                     }
                 }
                 PaneMachine::Remote(there) => {
-                    owed.extend(set.far_unfound());
-                    for (id, s) in set.sessions.iter().filter(|(_, s)| !s.is_over()) {
+                    let own = |id: &PaneId| self.opened_here(&at.tab, id);
+                    owed.extend(set.far_unfound().into_iter().filter(|end| own(&end.id)));
+                    for (id, s) in set.sessions.iter().filter(|(id, s)| own(id) && !s.is_over()) {
                         owed.push(there.far_end(id, None));
                         far.push(s.end.clone());
                     }

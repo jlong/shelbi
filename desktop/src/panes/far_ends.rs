@@ -129,6 +129,11 @@ impl FarEnds {
         }
     }
 
+    /// Whether shell pane `id` on `host` was closed here and is still to end.
+    pub fn owes(&self, host: &str, id: &PaneId) -> bool {
+        self.lock().owed.iter().any(|end| end.host == host && end.project.is_empty() && end.id == *id)
+    }
+
     fn paid(&self, end: &FarEnd) {
         let mut state = self.lock();
         if state.owed.remove(end) {
