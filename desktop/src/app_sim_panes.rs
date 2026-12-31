@@ -12,9 +12,10 @@
 //!   ([`shelbi_app::panes::sim_pills::adopt`]): one started here, or one
 //!   started in someone's own terminal. The pill is `app_sim_pills.rs`'s.
 //! - **On another machine** (`sim-relay`): one split from a workspace there
-//!   is that machine's, and a remote tab's are its host's
-//!   ([`crate::sims::sims_on`]). The machine keeps it, with its own setup and
-//!   limit: setup here is only this Mac's.
+//!   is that machine's, and a remote window's are its host's
+//!   (`sim-remote-window`, [`crate::sims::sims_on`]), or the host's other
+//!   machines', through the host. The machine keeps it, with its own setup
+//!   and limit: setup here is only this Mac's.
 
 use gpui::{Context, Window};
 use shelbi_app::panes::sim_menu::{self, SimChoice};
@@ -78,9 +79,23 @@ impl ShelbiWindow {
         shelbi_app::panes::sim_pills::opened_from(at.page.as_ref(), &set.layout, showing)
     }
 
-    /// The simulators of `at`'s panes: a remote tab's are its host's.
+    /// The simulators of `at`'s panes: a remote tab's are its host's. A page
+    /// that has no panes yet is the shown tab's.
     pub(crate) fn sims_at(&self, at: &PaneHome, cx: &App) -> std::sync::Arc<dyn crate::sims::Simulators> {
-        crate::sims::sims_on(cx, self.panes.get(at).map(|set| &set.machine))
+        match self.panes.get(at) {
+            Some(set) => crate::sims::sims_on(cx, &set.machine),
+            None => self.sims_shown(cx),
+        }
+    }
+
+    /// The simulators of the tab that shows: its host's in a remote window,
+    /// also while its link isn't up, when none of them can be had.
+    pub(crate) fn sims_shown(&self, cx: &App) -> std::sync::Arc<dyn crate::sims::Simulators> {
+        match (self.pane_machine(), self.project_handle.key().host()) {
+            (Some(machine), _) => crate::sims::sims_on(cx, &machine),
+            (None, Some(host)) => crate::sims::sims_awaiting(cx, host),
+            (None, None) => crate::sims::sims(cx),
+        }
     }
 
     /// Where a simulator of `at`'s project on `machine` (`None`: its hub) is.
@@ -312,7 +327,7 @@ impl ShelbiWindow {
     /// Simulators…' Stop, and a pill's.
     pub(crate) fn stop_simulator(&mut self, sim: shelbi_app::sim_remote::SimRef, window: &mut Window, cx: &mut Context<Self>) {
         self.close_overlay(window, cx);
-        let sims = crate::sims::sims_on(cx, self.pane_machine().as_ref());
+        let sims = self.sims_shown(cx);
         let name = sim.name();
         let work = cx.background_executor().spawn(async move { sims.stop(&sim) });
         cx.spawn_in(window, async move |this, cx| {
@@ -345,10 +360,11 @@ impl ShelbiWindow {
         self.open_overlay(ActiveOverlay::Palette { palette, scroll: gpui::ScrollHandle::new() }, window, cx);
     }
 
-    /// Simulators…: this Mac's simulators, read off the UI thread, in the
-    /// palette.
+    /// Simulators…: this Mac's simulators, or in a remote window its
+    /// project's, read off the UI thread, in the palette.
     pub(crate) fn list_simulators(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let sims = crate::sims::sims_on(cx, self.pane_machine().as_ref());
+        let sims = self.sims_shown(cx);
+        let host = sims.far_host();
         let project = self.project_handle.key().name.clone();
         let asked = project.clone();
         let work = cx.background_executor().spawn(async move { sims.list(&asked) });
@@ -357,7 +373,7 @@ impl ShelbiWindow {
             this.update_in(cx, |this, window, cx| match listed {
                 Ok((here, far)) => {
                     let can_show = this.pane_home().is_some();
-                    let menu = sim_menu::list_menu(&project, &here, &far, can_show);
+                    let menu = sim_menu::list_menu(&project, host.as_deref(), &here, &far, can_show);
                     let palette = shelbi_app::overlay::palette::Palette::for_menu(menu);
                     this.open_overlay(ActiveOverlay::Palette { palette, scroll: gpui::ScrollHandle::new() }, window, cx);
                 }

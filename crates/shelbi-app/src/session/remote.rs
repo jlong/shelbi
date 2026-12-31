@@ -168,15 +168,30 @@ impl RemoteSessionConnector {
 
 impl RemoteSessionConnector {
     /// A stream to the host's relay `simulator` service for `service`
-    /// (`sim-relay`): the window's simulators are its host's. `Err` says
-    /// whether the host can't be reached now or refused it.
+    /// (`sim-remote-window`): the window's simulators are its host's. `Err`
+    /// says whether the machine can't be reached now or refused it.
+    ///
+    /// A host that won't have the window back yet (its Shelbi is stopped)
+    /// says nothing of its simulators, which run on there: that is
+    /// [`ConnectFailure::Unreachable`] too, so a pane waits and comes back
+    /// with the window. Until the window's own watch, or the user, has the
+    /// link up again, it isn't asked a second time.
     pub fn open_simulator(&self, service: shelbi_proto::RelayService) -> Result<shelbi_client::RelayStream, ConnectFailure> {
-        let link = self.channel()?;
+        if let Some(refusal) = self.refusal().filter(|_| !self.link.is_up()) {
+            return Err(ConnectFailure::Unreachable(refusal.to_string()));
+        }
+        let link = self.channel().map_err(|failure| match failure {
+            ConnectFailure::Message(why) => ConnectFailure::Unreachable(why),
+            other => other,
+        })?;
         link.open_service(service).map_err(|error| {
             if link_lost(&error, link.silent_for()) {
                 ConnectFailure::Unreachable(CONNECTION_LOST.to_string())
+            } else if let Some(why) = crate::sim_remote::unreachable_said(&error) {
+                ConnectFailure::Unreachable(why)
             } else {
-                ConnectFailure::Message(crate::sim_remote::failure(link.host(), &error))
+                let host = crate::remote_window::bare_host(link.host());
+                ConnectFailure::Message(crate::sim_remote::failure(host, &error))
             }
         })
     }

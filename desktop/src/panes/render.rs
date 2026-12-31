@@ -470,13 +470,11 @@ fn pane_content(
             if let Some(focus) = card_focus {
                 under = under.on_mouse_down(MouseButton::Left, cx.listener(focus));
             }
-            // The jobs started in it, under its program and clear of the
-            // cover: a first click on one opens it. A press on their row
-            // focuses the pane as well. A shell tab's pane has no project's
-            // jobs.
-            // A remote tab's are its host's, which its sidebar carries.
-            let sims = true;
-            let jobs = at.page.as_ref().and_then(|_| job_pills::split_pane_row(sidebar, id, sims, theme, cx)).map(|row| {
+            // The jobs and simulators started in it, under its program and
+            // clear of the cover: a first click on one opens it. A press on
+            // their row focuses the pane as well. A shell tab's pane has no
+            // project's.
+            let jobs = at.page.as_ref().and_then(|_| job_pills::split_pane_row(sidebar, id, theme, cx)).map(|row| {
                 let (at, id) = (at.clone(), id.clone());
                 row.when(!focused, |d| {
                     d.on_mouse_down(MouseButton::Left, cx.listener(move |w, _, window, cx| w.pane_clicked(&at, &id, window, cx)))

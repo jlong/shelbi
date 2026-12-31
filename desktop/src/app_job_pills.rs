@@ -24,8 +24,8 @@
 //! The simulators of the pane come after its jobs (`sim-pills`), by the same
 //! rules ([`Page::sims`], [`pane_sims`]): a phone and the device's name,
 //! pulsing while it starts, red once it failed. What a click and the
-//! right-click menu do is `app_sim_pills.rs`'s. A tab on another machine
-//! shows none: its simulators would be that machine's.
+//! right-click menu do is `app_sim_pills.rs`'s. A remote window's jobs and
+//! simulators are its host's, which its sidebar carries.
 
 use gpui::{div, px, AnyElement, ClickEvent, Context, Div, Role, SharedString, Stateful, Window};
 use gpui::{MouseButton, MouseDownEvent};
@@ -63,7 +63,6 @@ impl ShelbiWindow {
             return body;
         };
         let main = self.shown_panes().and_then(|set| set.layout.main_pane().cloned());
-        // A remote tab's are its host's, which its sidebar carries.
         let sims = page.sims(&self.model, main.as_ref());
         match row(&page.key(), "job-pills", page.jobs(&self.model), sims, main, theme, cx) {
             Some(row) => over(body, row).into_any_element(),
@@ -117,16 +116,14 @@ impl ShelbiWindow {
 
 /// The pills of the jobs and simulators started in split pane `id` (or, for
 /// a simulator, opened from it), to go under what it shows. `None` with
-/// none. `sims` is false in a remote window.
+/// none.
 pub(crate) fn split_pane_row(
     model: &SidebarModel,
     id: &PaneId,
-    sims: bool,
     theme: &Theme,
     cx: &mut Context<ShelbiWindow>,
 ) -> Option<Stateful<Div>> {
-    let its_sims = if sims { pane_sims(model, id) } else { Vec::new() };
-    row(id.as_str(), &format!("job-pills-{id}"), pane_jobs(model, id), its_sims, Some(id.clone()), theme, cx)
+    row(id.as_str(), &format!("job-pills-{id}"), pane_jobs(model, id), pane_sims(model, id), Some(id.clone()), theme, cx)
 }
 
 fn over(body: AnyElement, row: Stateful<Div>) -> Div {

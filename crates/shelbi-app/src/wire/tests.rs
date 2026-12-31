@@ -227,6 +227,15 @@ fn sidebar_model_round_trips() {
 
     let empty: SidebarModel = serde_json::from_str("{}").unwrap();
     assert_eq!(empty, SidebarModel::default());
+    // A newer machine's simulator in a state this build doesn't know has no
+    // pill here. The sidebar it came in still reads.
+    let newer = r#"{ "project_label": "Far", "running_sims": [
+        { "id": "s1", "device": "iPhone 17", "state": "asleep" },
+        { "id": "s2", "device": "iPad Air", "state": "running" }
+    ] }"#;
+    let newer: SidebarModel = serde_json::from_str(newer).unwrap();
+    assert_eq!(newer.project_label, "Far");
+    assert_eq!(newer.running_sims.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["s2"]);
     // A row missing its badge reads as not loaded yet, never a made-up state.
     let row: WorkspaceRow = serde_json::from_str(r#"{"name":"alpha"}"#).unwrap();
     assert_eq!(row.badge, WorkspaceBadge::Loading);

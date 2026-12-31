@@ -23,6 +23,10 @@ use super::*;
 use crate::sims::{Found, Listed, StartRefused, Simulators, TestSims};
 use shelbi_app::sim_remote::{SimOn, SimRef};
 
+/// In a remote project's window (`sim-remote-window`).
+#[path = "app_far_sim_tests.rs"]
+mod remote_window;
+
 /// What the fake simulators saw, and say.
 #[derive(Default)]
 struct Sims {

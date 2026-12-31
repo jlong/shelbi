@@ -6236,7 +6236,7 @@ impl ShellState {
                 Ok(sims) => {
                     let far = shelbi_state::simulators::all_far_simulators();
                     let project = self.client.project().unwrap_or_default();
-                    let menu = shelbi_app::panes::sim_menu::list_menu(project, &sims, &far, false);
+                    let menu = shelbi_app::panes::sim_menu::list_menu(project, None, &sims, &far, false);
                     self.overlay = Some(ActiveOverlay::Palette(crate::overlay::palette::Palette::for_menu(menu)));
                 }
                 Err(e) => self.status = Some(format!("Can't list the simulators: {e}")),

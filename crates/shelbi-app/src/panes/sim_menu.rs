@@ -69,8 +69,12 @@ pub struct SimMenuFacts {
     /// Shown on the row when simulators show only as screenshots here.
     pub note: Option<String>,
     /// The project's machine these are on, when it isn't the hub: the row
-    /// names it.
+    /// names it, and a pick goes there.
     pub machine: Option<String>,
+    /// In a remote project's window, the host these are on when they are the
+    /// project's hub's: only for the row to name. A pick names no machine, as
+    /// the hub is none of the project's others.
+    pub host: Option<String>,
 }
 
 /// One of Shelbi's simulators.
@@ -177,7 +181,7 @@ impl SimMenuFacts {
             let why: Vec<&str> = inventory.support.iter().filter_map(|s| s.why.as_deref()).collect();
             unavailable = Some(why.join(" "));
         }
-        SimMenuFacts { simulators: rows, devices, unavailable, note, machine: None }
+        SimMenuFacts { simulators: rows, devices, unavailable, note, machine: None, host: None }
     }
 
     /// These facts are of the project's machine `machine`.
@@ -185,9 +189,14 @@ impl SimMenuFacts {
         SimMenuFacts { machine, ..self }
     }
 
+    /// These facts are of `host`, a remote window's.
+    pub fn on_host(self, host: impl Into<String>) -> Self {
+        SimMenuFacts { host: Some(host.into()), ..self }
+    }
+
     /// The Simulator › row of the load menu.
     pub fn row(&self) -> MenuRow {
-        let on = self.machine.as_deref().map(|m| format!("on {m}"));
+        let on = self.machine.as_deref().or(self.host.as_deref()).map(|m| format!("on {m}"));
         let context = on.clone();
         let detail = |text: &str| match &on {
             Some(on) if text.is_empty() => on.clone(),
@@ -257,8 +266,15 @@ pub fn text_size_menu(id: &str, device: &str, platform: SimPlatform) -> Menu {
 /// name), with its state and who started it, opening on Open in Pane (with
 /// `can_show`, a client that draws them) and Stop. A pane opens one on another
 /// machine through its own project, `project`, whose relay there shows it no
-/// other's: another project's there only stops.
-pub fn list_menu(project: &str, here: &[Simulator], far: &[(String, Simulator)], can_show: bool) -> Menu {
+/// other's: another project's there only stops. In a remote project's window
+/// `here` is its host, `host`, and holds that project's alone.
+pub fn list_menu(
+    project: &str,
+    host: Option<&str>,
+    here: &[Simulator],
+    far: &[(String, Simulator)],
+    can_show: bool,
+) -> Menu {
     let key = |(machine, s): &(Option<&str>, &Simulator)| {
         (machine.is_some(), machine.map(str::to_string), s.id.trim_start_matches('s').parse::<u64>().unwrap_or(u64::MAX))
     };
@@ -298,12 +314,16 @@ pub fn list_menu(project: &str, here: &[Simulator], far: &[(String, Simulator)],
     let rows = if rows.is_empty() {
         let how = if can_show { "Split a pane and pick Simulator ›, or run `shelbi sim start`." } else { "Run `shelbi sim start` to start one." };
         vec![MenuRow::submenu("No simulators are running", Menu { title: String::new(), context: None, rows: Vec::new(), on_cancel: None })
-            .disabled(format!("Shelbi runs no simulators on this machine. {how}"))]
+            .disabled(match host {
+                Some(host) => format!("Shelbi runs no simulators for this project on {host}. {how}"),
+                None => format!("Shelbi runs no simulators on this machine. {how}"),
+            })]
     } else {
         rows
     };
-    let context = if far.is_empty() { "this machine" } else { "this machine and others" };
-    Menu { title: LIST_TITLE.to_string(), context: Some(context.to_string()), rows, on_cancel: None }
+    let here = host.unwrap_or("this machine");
+    let context = if far.is_empty() { here.to_string() } else { format!("{here} and others") };
+    Menu { title: LIST_TITLE.to_string(), context: Some(context), rows, on_cancel: None }
 }
 
 #[cfg(test)]
@@ -407,7 +427,7 @@ mod tests {
         failed.project = "web".into();
         let sims = [sim("s2", "A", SimState::Running), failed];
         let far = [("mac2".to_string(), sim("s2", "B", SimState::Running))];
-        let menu = list_menu("demo", &sims, &far, true);
+        let menu = list_menu("demo", None, &sims, &far, true);
         let rows: Vec<_> = menu.rows.iter().map(|r| (r.label.as_str(), r.detail.clone().unwrap())).collect();
         assert_eq!(
             rows,
@@ -437,8 +457,8 @@ mod tests {
         assert_eq!(far_menu.context.as_deref(), Some("s2 on mac2"));
         assert_eq!(far_menu.rows[1].target, MenuTarget::Action(MenuAction::StopSimulator(there.sim("s2"))));
         // The TUI only stops them.
-        assert_eq!(choices(&list_menu("demo", &sims, &[], false).rows[0]), [MenuTarget::Action(MenuAction::StopSimulator(here.sim("s2")))]);
-        let none = list_menu("demo", &[], &[], false);
+        assert_eq!(choices(&list_menu("demo", None, &sims, &[], false).rows[0]), [MenuTarget::Action(MenuAction::StopSimulator(here.sim("s2")))]);
+        let none = list_menu("demo", None, &[], &[], false);
         assert!(none.rows[0].disabled.as_deref().unwrap().contains("shelbi sim start"));
     }
 
@@ -457,6 +477,36 @@ mod tests {
         assert_eq!(start.machine(), Some("mac2"));
         let dimmed = SimMenuFacts::unavailable("Xcode isn't installed.").on(Some("mac2".into())).row();
         assert_eq!(dimmed.detail.as_deref(), Some("on mac2 · not available"));
+    }
+
+    /// The host is no machine of the project's: a pick that named it would be
+    /// sent on to a machine the project doesn't have.
+    #[test]
+    fn a_remote_windows_host_is_named_but_never_picked_as_a_machine() {
+        let inventory = SimInventory {
+            devices: vec![device("iPhone 17", "iOS 26.3", "A", true), device("iPhone Air", "iOS 26.3", "B", false)],
+            support: vec![live()],
+            ..Default::default()
+        };
+        let facts = SimMenuFacts::new_in(Some("demo"), &[sim("s2", "A", SimState::Running)], Ok(&inventory)).on_host("devbox");
+        let row = facts.row();
+        assert_eq!(row.detail.as_deref(), Some("on devbox"));
+        let MenuTarget::Submenu(menu) = &row.target else { unreachable!() };
+        assert_eq!(menu.rows.len(), 2);
+        for row in &menu.rows {
+            let MenuTarget::Action(MenuAction::OpenSimulator(choice)) = &row.target else { panic!() };
+            assert_eq!(choice.machine(), None, "{}", row.label);
+            assert_eq!(choice.pane("s2", "/src".into()).key(), "s2", "its pill's key");
+        }
+        // One of the project's other machines goes by its own name.
+        let there = facts.on(Some("mac2".into())).row();
+        assert_eq!(there.detail.as_deref(), Some("on mac2"));
+
+        // Simulators… names the host too.
+        let menu = list_menu("demo", Some("devbox"), &[sim("s2", "A", SimState::Running)], &[], true);
+        assert_eq!(menu.context.as_deref(), Some("devbox"));
+        let none = list_menu("demo", Some("devbox"), &[], &[], true);
+        assert!(none.rows[0].disabled.as_deref().unwrap().contains("for this project on devbox"));
     }
 
     #[test]
@@ -478,7 +528,7 @@ mod tests {
 
         // Simulators… shows web's there too, to stop, not to open.
         let far = [("mac2".to_string(), web), ("mac2".to_string(), pro)];
-        let menu = list_menu("demo", &[], &far, true);
+        let menu = list_menu("demo", None, &[], &far, true);
         let choices = |row: &MenuRow| match &row.target {
             MenuTarget::Submenu(m) => m.rows.iter().map(|r| r.label.clone()).collect::<Vec<_>>(),
             _ => panic!(),
@@ -488,7 +538,7 @@ mod tests {
         // On this machine a pane opens any project's.
         let mut here = sim("s5", "C", SimState::Running);
         here.project = "web".into();
-        assert_eq!(choices(&list_menu("demo", &[here], &[], true).rows[0]), [OPEN_IN_PANE, STOP]);
+        assert_eq!(choices(&list_menu("demo", None, &[here], &[], true).rows[0]), [OPEN_IN_PANE, STOP]);
     }
 
     #[test]
