@@ -7637,8 +7637,9 @@ esac
             log: PathBuf,
             base: tempfile::TempDir,
             origin: PathBuf,
-            _worktree: PathBuf,
+            worktree: PathBuf,
             project: Project,
+            probes: std::cell::Cell<u32>,
         }
 
         fn install_stub(stub_home: &Path, origin: &Path) -> PathBuf {
@@ -7736,8 +7737,9 @@ esac
                     log,
                     base,
                     origin,
-                    _worktree: worktree,
+                    worktree,
                     project,
+                    probes: std::cell::Cell::new(0),
                 };
                 flow.set_zen(ZenModeState::On);
                 flow
@@ -7749,7 +7751,14 @@ esac
                 shelbi_state::write_state(PROJECT_NAME, &state).unwrap();
             }
 
+            /// Probe the branch as it stands. Every probe commits under a name
+            /// of its own, so its integration commit has an id of its own. Git
+            /// keeps time in whole seconds, and two probes of one branch within
+            /// a second would otherwise build the same commit.
             fn probe(&self) -> PinnedPrIdentity {
+                self.probes.set(self.probes.get() + 1);
+                let name = format!("Test, probe {}", self.probes.get());
+                run_git(&self.worktree, &["config", "user.name", &name]);
                 let report = probe_in_workflow(
                     &self.project,
                     None,
