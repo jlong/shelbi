@@ -5,7 +5,8 @@
 //! which every running animation makes on each frame it renders). Nothing in
 //! this app caches a view, so either way the whole window renders, lays out
 //! and paints again. A quiet window must therefore request no frames at all,
-//! and a looping animation is the one thing that can keep it drawing forever.
+//! and a looping animation is the one thing that can keep it drawing forever
+//! (a working project's dot would, so macOS animates it: `elements::breathing`).
 //!
 //! Every frame request in the app goes through [`request`], and every looping
 //! animation (`crate::elements::looping`) records its frames with

@@ -83,29 +83,11 @@ see this because its project had no work in progress, so no dot breathed.
   spinner and progress tests pass.
 - `cargo clippy --all-targets -- -D warnings` and the release build.
 
-## Not yet verified
+## Measured since
 
-The before and after runs on a real window. mac2's screen was locked for
-the whole task, so every window was occluded and drew nothing: a run
-measured two draws in total. The orchestrator asked that it not be
-unlocked or woken by an agent. The machine was also loaded at the start
-(load near 800 from another project's soak runs), so CPU percentages
-then would not have been reliable either.
-
-When the screen is unlocked, run each scenario on a build from before this
-change and one from after, back to back. Draws are counted only by a build
-with `frame_trace`, so the before build is this branch with the three
-`looping` calls put back to `with_animation(Animation::new(..).repeat())`:
-
-```
-DESKTOP_BIN=<build> IDLE_WORKING=1 scripts/idle-cpu.sh 20 20
-```
-
-Read the window draws per second and the requests by source first, then
-CPU with `uptime` and the top processes beside it. Expected: a working
-project's quiet, focused window goes from about one draw per vsync to
-about 15 a second, and under 1% CPU after settling. That criterion is not
-yet verified.
+`desktop-working-cpu` has the before and after runs on a real window: this
+change took a working project's window from 21% of a core to about 7%, and
+that one takes on the rest.
 
 The live 0.18.0 app, sampled read-only with the screen locked (so drawing
 nothing), used 5-13% of a core at that moment and 1.4% averaged over its

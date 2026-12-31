@@ -9,8 +9,8 @@
 #                      its `dev` workspace), so its tab's dot breathes
 #   IDLE_WINDOWS=N     N windows, each on a project of its own (each project's
 #                      Chat attached to its own quiet session)
-#   IDLE_BACKGROUND=1  after settling, Finder takes focus: the windows stay on
-#                      screen but inactive
+#   IDLE_BACKGROUND=1  after settling, a small window of another process takes
+#                      focus: the app's windows stay on screen but inactive
 #   IDLE_OUTPUT=S      the orchestrator prints a line every S seconds instead
 #                      of staying silent (visible agent output)
 #   IDLE_VIEW=V        open the project on view V (`tasks`: the Issues board)
@@ -30,7 +30,13 @@
 # the window draws (each one renders, lays out, paints and presents the whole
 # window) and the frame requests behind them, by source (`src/frame_trace.rs`;
 # a draw no request asked for came from a `notify`: new data or output).
-# Prints CPU as a share of one core.
+# Prints CPU as a share of one core, and beside it the window server's (all of
+# it, not the app's share: what the system animates for the app costs it) and
+# the machine's load.
+#
+# The screen must be unlocked and awake: a locked one hides every window, and a
+# hidden window draws nothing. So does one that other windows cover, or that is
+# on another Space, and its low CPU says nothing: check the "visible" line.
 #
 # The app activates its window (it takes focus) for the run. Everything runs
 # in a sandboxed root under /tmp with the hub's socket variables unset;
@@ -57,6 +63,7 @@ R="$(mktemp -d /tmp/shi.XXXX)"
 PROJECT=idle
 REPO="${R}/repo"
 app_pid=""
+focus_pid=""
 
 sb() {
   env -u SHELBI_HOME -u SHELBI_PROJECT -u SHELBI_SESSION -u SHELBI_MANAGED_CONTEXT \
@@ -73,7 +80,7 @@ sb_bg() {
 }
 
 cleanup() {
-  pids="${app_pid}"
+  pids="${app_pid} ${focus_pid}"
   [ -f "${R}/shelbi.pid" ] && pids="${pids} $(awk '{print $1}' "${R}/shelbi.pid")"
   for m in "${R}"/sessions/*/meta.json; do
     [ -f "$m" ] || continue
@@ -178,37 +185,85 @@ if [ -z "${VIEW}" ] && ! grep -q " attached" "${R}/app.log"; then
   exit 1
 fi
 if [ "${BACKGROUND}" = 1 ]; then
-  osascript -e 'tell application "Finder" to activate' >/dev/null 2>&1
+  # Not another app's activation: that can switch to the Space its windows are
+  # on, and take the measured ones off the screen.
+  osascript -l JavaScript - >/dev/null 2>&1 <<'JS' &
+ObjC.import("Cocoa");
+const app = $.NSApplication.sharedApplication;
+app.setActivationPolicy(1);
+const win = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(8, 8, 160, 40), 1, 2, false);
+win.makeKeyAndOrderFront(null);
+app.activateIgnoringOtherApps(true);
+$.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(600));
+JS
+  focus_pid=$!
+  disown # or bash prints the helper's whole text when cleanup ends it
   sleep 2
 fi
 
-cpu_seconds() { # ps TIME as [[dd-]hh:]mm:ss.ss -> seconds
-  ps -o time= -p "${app_pid}" | awk -F'[:-]' '{ s = 0; for (i = 1; i <= NF; i++) s = s * 60 + $i; print s }'
+# visible: how much of each of the app's windows shows, by the windows in front
+# of it, and which app has the focus.
+visible() {
+  osascript -l JavaScript - "${app_pid}" 2>/dev/null <<'JS'
+ObjC.import("Cocoa");
+ObjC.import("CoreGraphics");
+function run([pid]) {
+  const list = ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1 | 16, 0)));
+  const front = [], shares = [];
+  for (const w of list.filter((w) => w.kCGWindowLayer === 0 && w.kCGWindowAlpha > 0.9)) {
+    const b = w.kCGWindowBounds;
+    if (w.kCGWindowOwnerPID === Number(pid) && b.Width > 300) {
+      let free = 0;
+      for (let i = 0; i < 400; i++) {
+        const x = b.X + ((i % 20) + 0.5) * b.Width / 20, y = b.Y + (Math.floor(i / 20) + 0.5) * b.Height / 20;
+        if (!front.some((f) => x >= f.X && x < f.X + f.Width && y >= f.Y && y < f.Y + f.Height)) free++;
+      }
+      shares.push(Math.round(free / 4) + "%");
+    }
+    front.push(b);
+  }
+  const active = $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier === Number(pid);
+  return (shares.join(" ") || "none, the windows were hidden") + (active ? ", focused" : ", not focused");
+}
+JS
+}
+visible_before="$(visible)"
+
+cpu_seconds() { # <pid>: ps TIME as [[dd-]hh:]mm:ss.ss -> seconds
+  ps -o time= -p "$1" | awk -F'[:-]' '{ s = 0; for (i = 1; i <= NF; i++) s = s * 60 + $i; print s }'
 }
 frames() { grep -c "terminal::frame" "${R}/app.log"; }
 draws() { grep -c "shelbi_desktop::frame: " "${R}/app.log"; }
 lines_before=$(frames); draws_before=$(draws); log_before=$(wc -l < "${R}/app.log")
-t0=$(cpu_seconds); start=$(python3 -c 'import time; print(time.time())')
+server_pid="$(pgrep -x WindowServer | head -1)"
+t0=$(cpu_seconds "${app_pid}"); s0=$(cpu_seconds "${server_pid:-0}"); start=$(python3 -c 'import time; print(time.time())')
 if [ "${SAMPLE}" = 1 ]; then
   sample "${app_pid}" 5 -mayDie -file "${R}/sample.txt" >/dev/null 2>&1
   sleep "$(( MEASURE > 5 ? MEASURE - 5 : 0 ))"
 else
   sleep "${MEASURE}"
 fi
-t1=$(cpu_seconds); end=$(python3 -c 'import time; print(time.time())')
+t1=$(cpu_seconds "${app_pid}"); s1=$(cpu_seconds "${server_pid:-0}"); end=$(python3 -c 'import time; print(time.time())')
 lines_after=$(frames); draws_after=$(draws)
+visible_after="$(visible)"
 sessions=$(sb "${SHELBI_BIN}" session ls 2>/dev/null | awk '$3=="live"' | wc -l | tr -d ' ')
 
-python3 - "$t0" "$t1" "$start" "$end" "$((draws_after - draws_before))" <<'PY'
-import sys
+python3 - "$t0" "$t1" "$start" "$end" "$((draws_after - draws_before))" "${s0:-0}" "${s1:-0}" <<'PY'
+import os, sys
 t0, t1, a, b, draws = *map(float, sys.argv[1:5]), int(sys.argv[5])
+s0, s1 = map(float, sys.argv[6:8])
 print(f"idle CPU: {100 * (t1 - t0) / (b - a):.2f}% of a core over {b - a:.1f} s")
+print(f"window server CPU: {100 * (s1 - s0) / (b - a):.2f}% of a core; load: {os.getloadavg()[0]:.1f}")
 print(f"window draws while idle: {draws} ({draws / (b - a):.1f}/s)")
 PY
+echo "visible: ${visible_before} at the start; ${visible_after} at the end"
 echo "terminal frames painted while idle: $((lines_after - lines_before)) (in all since launch: ${lines_after})"
 echo "frame requests while idle, by source:"
 tail -n "+$((log_before + 1))" "${R}/app.log" | grep "shelbi_desktop::frame::source" \
   | sed -n 's/.*source="\{0,1\}\([^" ]*\).*/\1/p' | sort | uniq -c | sort -rn | sed 's/^/  /'
+echo "window draws while idle, by window:"
+tail -n "+$((log_before + 1))" "${R}/app.log" | grep "shelbi_desktop::frame: " \
+  | sed -n 's/.*window=\([0-9]*\).*/\1/p' | sort | uniq -c | sed 's/^/  /'
 echo "live sessions in the sandbox: ${sessions}"
 echo "scenario: working=${WORKING} windows=${WINDOWS} background=${BACKGROUND} output=${OUTPUT:-none} view=${VIEW:-chat}"
 if [ "${SAMPLE}" = 1 ] && [ -f "${R}/sample.txt" ]; then

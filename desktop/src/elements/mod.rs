@@ -37,7 +37,8 @@
 //! for a motion a test has to stop at an exact point. [`looping`] is a
 //! repeating one that draws its window only a few times a second (every
 //! looping animation uses it: gpui's redraws the window at the display's
-//! refresh rate).
+//! refresh rate). [`breathing`] is a working project's dot, which macOS
+//! animates itself, with no window draws.
 //!
 //! [`spinner`] is the Figma Spinner: the progress ring a running step shows.
 //! [`progress_bar`] is a thin bar, filled to a fraction or sliding while
@@ -52,6 +53,7 @@
 //! [`window_controls`] draws the minimize, maximize and close buttons on
 //! Windows, over the top right corner of every window.
 
+pub mod breathing;
 pub mod clamped_text;
 pub mod clocked_animation;
 pub mod controls;

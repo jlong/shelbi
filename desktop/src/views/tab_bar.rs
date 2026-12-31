@@ -1141,8 +1141,9 @@ fn render_tab<H: SidebarHost>(
         .max_w(px(TAB_MAX_W))
         .when(editing, |d| d.flex_none().w(px(edit_w)))
         .when(!editing, |d| d.cursor_pointer())
-        // Lifted: its slot draws empty (the ghost has it).
-        .when(lifted, |d| d.opacity(0.0))
+        // Lifted: its slot draws empty (the ghost has it), its dot too, which
+        // the system may be drawing.
+        .when(lifted, |d| d.opacity(0.0).child(crate::elements::breathing::cover()))
         .child(
             pill(format!("tab-pill-{key}"), &key, tab.selected, PILL_RADIUS, pills, theme)
                 .flex()

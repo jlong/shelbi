@@ -128,9 +128,14 @@ pub struct FeedTiming {
     pub live_interval: Duration,
     /// The refresh while polling (the TUI's 750ms cadence).
     pub poll_interval: Duration,
-    /// How long the feed thread waits for a snapshot before it re-checks its
-    /// wakes, so a requested refresh starts within this much.
+    /// How long the feed thread waits, at most, before it looks at its read
+    /// in flight and its daemon link again. A wake ends the wait at once.
     pub slice: Duration,
+    /// The same wait with no read in flight and the daemon pushing changes:
+    /// only a lost link is found by it, so a quiet feed can sleep longer (but
+    /// less than the half second a subscriber takes to connect again, or a
+    /// short outage would pass unseen).
+    pub idle_slice: Duration,
     /// How long the subscription must stay down before the link shows
     /// [`DaemonLink::Polling`] ([`shelbi_app::daemon_link::UNREACHABLE_GRACE`]).
     pub grace: Duration,
@@ -142,6 +147,7 @@ impl Default for FeedTiming {
             live_interval: Duration::from_secs(5),
             poll_interval: Duration::from_millis(750),
             slice: Duration::from_millis(25),
+            idle_slice: Duration::from_millis(250),
             grace: shelbi_app::daemon_link::UNREACHABLE_GRACE,
         }
     }
@@ -170,9 +176,36 @@ impl FeedTiming {
     }
 }
 
+/// What ends the feed thread's wait.
+#[derive(Debug)]
+pub(crate) enum Wake {
+    /// Read the project again.
+    Read,
+    /// A layout event, for the window; a slot opening or closing changes the
+    /// review rows too.
+    Layout(shelbi_state::LayoutEvent),
+    /// Nothing to do but look at the stop flag.
+    Stop,
+}
+
+/// Pass what `from` receives on as wakes, for as long as both ends are there:
+/// the feed thread sleeps on one channel, and nothing polls the others.
+fn forward<T: Send + 'static>(from: Receiver<T>, to: Sender<Wake>, wake: impl Fn(T) -> Option<Wake> + Send + 'static) {
+    let spawned = thread::Builder::new().name("shelbi-desktop-wakes".into()).spawn(move || {
+        for received in from {
+            if wake(received).is_some_and(|wake| to.send(wake).is_err()) {
+                return;
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::error!(error = %e, "could not follow the project's changes");
+    }
+}
+
 /// A project's running feed. Dropping it stops the feed without waiting.
 pub struct ProjectFeed {
-    wake: Sender<()>,
+    wake: Sender<Wake>,
     stop: Arc<AtomicBool>,
     #[allow(dead_code)] // for `session_sink`
     events: UnboundedSender<FeedEvent>,
@@ -222,6 +255,14 @@ impl ProjectFeed {
             events: events_tx.clone(),
         };
         let project = project.to_string();
+        let mut sources = sources;
+        if let Some(changes) = sources.changes.take() {
+            // Docs change refreshes the Documentation, not the board.
+            forward(changes, feed.wake.clone(), |change| (!change.is_docs()).then_some(Wake::Read));
+        }
+        if let Some(layout) = sources.layout.take() {
+            forward(layout, feed.wake.clone(), |event| Some(Wake::Layout(event)));
+        }
         let spawned = thread::Builder::new()
             .name(format!("shelbi-desktop-feed-{project}"))
             .spawn(move || {
@@ -251,7 +292,7 @@ impl ProjectFeed {
 
     /// Ask for a refresh now. Never blocks; coalesces with any pending one.
     pub fn request(&self) {
-        let _ = self.wake.send(());
+        let _ = self.wake.send(Wake::Read);
     }
 
     /// A handle the terminal views use to report their sessions' events.
@@ -267,6 +308,7 @@ impl ProjectFeed {
 impl Drop for ProjectFeed {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        let _ = self.wake.send(Wake::Stop);
     }
 }
 
@@ -291,48 +333,47 @@ fn feed_loop(
     reader: Reader,
     sources: FeedSources,
     timing: FeedTiming,
-    wake_rx: &Receiver<()>,
+    wake_rx: &Receiver<Wake>,
     events: &UnboundedSender<FeedEvent>,
     stop: &AtomicBool,
 ) {
     let FeedSources {
         connected,
-        changes,
-        layout,
+        // Forwarded into `wake_rx` (`spawn_with`).
+        changes: _,
+        layout: _,
         keep_alive,
         orchestrator,
     } = sources;
     let mut orchestrator_title: Option<String> = None;
     let reader_project = project.to_string();
     let refresher = spawn_refresher(move |generation| reader(&reader_project, generation));
-    refresher.request();
-    let mut last_request = Instant::now();
+    // A request made now is answered by the next read to begin, so there is
+    // one to wait for until that many have been taken.
+    let request = || {
+        let owed = refresher.reads().started() + 1;
+        refresher.request();
+        (owed, Instant::now())
+    };
+    let (mut owed, mut last_request) = request();
     let mut watch = LinkWatch::new(timing.grace);
     let mut was_connected: Option<bool> = None;
 
+    // The wake that ended the last wait.
+    let mut woken: Option<Wake> = None;
+
     while !stop.load(Ordering::Acquire) {
         let mut wake = false;
-        loop {
-            match wake_rx.try_recv() {
-                Ok(()) => wake = true,
-                Err(mpsc::TryRecvError::Empty) => break,
-                // Every handle is gone: the window closed.
-                Err(mpsc::TryRecvError::Disconnected) => return finish(refresher, keep_alive),
-            }
-        }
-        if let Some(changes) = &changes {
-            while let Ok(change) = changes.try_recv() {
-                // Docs change refreshes the Documentation, not the board.
-                wake |= !change.is_docs();
-            }
-        }
-        if let Some(layout) = &layout {
-            while let Ok(event) = layout.try_recv() {
-                // A slot opening or closing changes the review rows too.
-                wake = true;
-                if events.unbounded_send(FeedEvent::Layout(event)).is_err() {
-                    return finish(refresher, keep_alive);
+        for received in woken.take().into_iter().chain(wake_rx.try_iter()) {
+            match received {
+                Wake::Read => wake = true,
+                Wake::Layout(event) => {
+                    wake = true;
+                    if events.unbounded_send(FeedEvent::Layout(event)).is_err() {
+                        return finish(refresher, keep_alive);
+                    }
                 }
+                Wake::Stop => {}
             }
         }
 
@@ -359,11 +400,22 @@ fn feed_loop(
             timing.poll_interval
         };
         if wake || last_request.elapsed() >= interval {
-            refresher.request();
-            last_request = Instant::now();
+            (owed, last_request) = request();
         }
 
-        if let Some(first) = refresher.recv_timeout(timing.slice) {
+        // A read can begin between counting and asking, and the one asked for
+        // after it: then more have begun than were owed.
+        let taken = refresher.reads().taken();
+        let landed = if taken < owed || taken < refresher.reads().started() {
+            refresher.recv_timeout(timing.slice)
+        } else {
+            // Nothing to wait for but a wake or the next safety refresh.
+            let quiet = is_connected && watch.shown() == Some(DaemonLink::Live);
+            let slice = if quiet { timing.idle_slice } else { timing.slice };
+            woken = wake_rx.recv_timeout(slice.min(interval.saturating_sub(last_request.elapsed()))).ok();
+            None
+        };
+        if let Some(first) = landed {
             let newest = refresher.latest().unwrap_or(first);
             if events
                 .unbounded_send(FeedEvent::Snapshot(Box::new(newest)))
@@ -406,7 +458,7 @@ fn finish(refresher: shelbi_app::RefreshHandle, keep_alive: Option<Box<dyn Send>
 #[derive(Clone)]
 pub struct SessionSink {
     events: UnboundedSender<FeedEvent>,
-    wake: Sender<()>,
+    wake: Sender<Wake>,
 }
 
 #[allow(dead_code)]
@@ -417,7 +469,7 @@ impl SessionSink {
         let kind = match event {
             SessionEvent::Title(title) => SessionNoticeKind::Title(title.clone()),
             SessionEvent::Exited(_) => {
-                let _ = self.wake.send(());
+                let _ = self.wake.send(Wake::Read);
                 SessionNoticeKind::Exited
             }
             _ => return,
@@ -436,7 +488,7 @@ impl SessionSink {
 /// detach and relaunch pushes. Reconnects on its own while the daemon is down.
 #[derive(Clone)]
 pub struct ControlWatcher {
-    wakes: Arc<Mutex<HashMap<String, Vec<Sender<()>>>>>,
+    wakes: Arc<Mutex<HashMap<String, Vec<Sender<Wake>>>>>,
 }
 
 impl ControlWatcher {
@@ -469,7 +521,7 @@ impl ControlWatcher {
     fn wake(&self, project: &str) {
         let mut wakes = self.wakes.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(senders) = wakes.get_mut(project) {
-            senders.retain(|tx| tx.send(()).is_ok());
+            senders.retain(|tx| tx.send(Wake::Read).is_ok());
         }
     }
 
@@ -574,6 +626,7 @@ mod tests {
             live_interval: Duration::from_secs(60),
             poll_interval: Duration::from_millis(40),
             slice: Duration::from_millis(5),
+            idle_slice: Duration::from_millis(5),
             grace: Duration::from_millis(60),
         }
     }
@@ -850,6 +903,40 @@ mod tests {
                 kind: SessionNoticeKind::Title("claude".into()),
             }
         );
+    }
+
+    /// Nothing polls for a wake: a feed asleep for a minute reads as soon as
+    /// it is asked, a change comes in, or a slot opens, and ends at once.
+    #[test]
+    fn a_sleeping_feed_wakes_at_once() {
+        let connected = Arc::new(AtomicBool::new(true));
+        let (change_tx, change_rx) = mpsc::channel();
+        let (layout_tx, layout_rx) = mpsc::channel();
+        let timing = FeedTiming { idle_slice: Duration::from_secs(60), ..fast() };
+        let sources = FeedSources { changes: Some(change_rx), layout: Some(layout_rx), ..sources(&connected) };
+        let (feed, mut rx) = ProjectFeed::spawn_with("demo", canned("sleepy"), sources, timing);
+        let mut read = || {
+            next_matching(&mut rx, is_snapshot);
+            // Asleep again.
+            thread::sleep(Duration::from_millis(50));
+        };
+        read();
+        let first = Instant::now();
+        feed.request();
+        read();
+        change_tx.send(shelbi_app::changes::ChangeWake::Board).unwrap();
+        read();
+        let opened = shelbi_state::LayoutEvent::ReviewOpened { workspace: "review-1".into(), task: "t-1".into() };
+        layout_tx.send(opened).unwrap();
+        read();
+        assert!(first.elapsed() < Duration::from_secs(30), "{:?}", first.elapsed());
+        // Its end of the change channel goes with the feed's.
+        drop(feed);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while change_tx.send(shelbi_app::changes::ChangeWake::Board).is_ok() {
+            assert!(Instant::now() < deadline, "the feed is over");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

@@ -32,14 +32,15 @@ tabs:      │ ◉ Shelbi │ ● ChartMe │ ● Website │ + │     ◉ = gr
   project); after each burst of board or workspace changes it re-reads the
   liveness and, when it moved, every window syncs its tabs and repaints
   (`app::liveness_changed`). No timer.
-- **The pulse**: `Theme::project_pulse` (the shared tokens' raised cosine,
-  `pulse_trough` to `pulse_peak`) at `shelbi_app::theme::PROJECT_PULSE_PERIOD`
-  (1143ms, the TUI's). The desktop animates only the 16pt `circle-solid`
-  disc's color (`views/project_menu.rs::dot`), starting at the peak, so the
-  frame held under Reduce Motion (the loop's start) is the brightest. It is
-  an `elements::looping` loop (`desktop-idle-cpu`): 15 frames a second, 10
-  in a window that isn't key, every dot in a window on one tick and one
-  clock, where gpui's repeating animation drew the window every vsync. The TUI keeps its glyphs: a pulsing `●`, a solid green `●`, a
-  gray `○`.
+- **The pulse**: the shared raised cosine
+  (`shelbi_app::theme::project_pulse_alpha`) over
+  `shelbi_app::theme::PROJECT_PULSE_PERIOD` (1143ms, the TUI's). The desktop
+  animates only the opacity of the 16pt `circle-solid` disc
+  (`views/project_menu.rs::dot`), starting at the peak, so the frame held
+  under Reduce Motion is the brightest. It is `elements::breathing`: a layer
+  macOS animates itself (`desktop-working-cpu`), or, where it can't, a loop at
+  15 frames a second, 10 in a window that isn't key, every dot in a window on
+  one tick and one clock (`desktop-idle-cpu`). The TUI keeps its glyphs: a
+  pulsing `●`, a solid green `●`, a gray `○`.
 - **Visual check**: `state-tabbar-working` (`SHELBI_VISUAL_ONLY=sidebar`)
   draws a working tab beside idle ones, under Reduce Motion.
