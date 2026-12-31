@@ -280,6 +280,9 @@ pub trait ProjectSource: Send + Sync {
     /// Cancel job `id` (`shelbi job cancel`): a running command is sent
     /// SIGTERM. Off the UI thread.
     fn cancel_job(&self, id: &str) -> Result<(), String>;
+    /// What job `row`'s sheet shows ([`crate::jobs::open_sheet`]): attached to
+    /// its live terminal, or its saved output. Blocking.
+    fn open_job(&self, row: &crate::jobs::JobRow) -> crate::jobs::SheetLoad;
     /// The project's pending reminders and the ones that fired (the
     /// Reminders screen).
     fn reminders(&self) -> crate::reminders::RemindersRead;
@@ -593,13 +596,22 @@ impl ProjectLink {
     /// itself) and when the far daemon can't be asked. Blocking.
     pub fn far_request(&self, request: &crate::far::Request) -> Result<crate::far::Reply, String> {
         let relay = self.relay.as_ref().ok_or_else(|| "not a project on another machine".to_string())?;
+        Self::far_request_over(&**relay, &self.key.name, request)
+    }
+
+    /// [`Self::far_request`] for `project` over `relay`.
+    pub(crate) fn far_request_over(
+        relay: &dyn remote::RelayLink,
+        project: &str,
+        request: &crate::far::Request,
+    ) -> Result<crate::far::Reply, String> {
         let host = relay.host().to_string();
         let request = shelbi_proto::control::AppRequest {
             request_id: 1,
-            project: self.key.name.clone(),
+            project: project.to_string(),
             body: serde_json::to_value(request).map_err(|e| e.to_string())?,
         };
-        let body = Self::on_far_daemon(&**relay, &self.key.name, |client| {
+        let body = Self::on_far_daemon(relay, project, |client| {
             client
                 .app_request(&request)
                 .map_err(|e| crate::exec_daemon::map_client_err(e).with_host(&host))
@@ -872,6 +884,9 @@ pub mod null {
         }
         fn jobs(&self) -> crate::jobs::JobsRead {
             crate::jobs::JobsRead::Unavailable
+        }
+        fn open_job(&self, _row: &crate::jobs::JobRow) -> crate::jobs::SheetLoad {
+            crate::jobs::SheetLoad::Message(crate::jobs::REMOTE_TEXT.to_string())
         }
         fn cancel_job(&self, _id: &str) -> Result<(), String> {
             Err(NOTHING.into())

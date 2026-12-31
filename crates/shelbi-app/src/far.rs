@@ -142,6 +142,9 @@ pub enum Request {
     /// What Settings asks about the project's icon ([`crate::project_icon`]):
     /// the images there to choose from, and whether one can be it.
     Icon(crate::project_icon::IconRequest),
+    /// Cancel job `id` (`shelbi job cancel`), which the project's machine
+    /// runs.
+    CancelJob { id: String },
 }
 
 /// The far daemon's answer to a [`Request`].
@@ -171,6 +174,7 @@ pub enum Reply {
     Switch(crate::orchestrator_switch::SwitchReply),
     File(crate::far_files::FileReply),
     Icon(crate::project_icon::IconReply),
+    JobCanceled(Result<(), String>),
 }
 
 /// The far paths a path Cmd+clicked in a far terminal may name: as
@@ -227,7 +231,7 @@ pub fn fresh_editor_key() -> String {
 }
 
 /// Why a reply isn't the one the request asks for.
-fn unexpected(reply: &Reply) -> String {
+pub(crate) fn unexpected(reply: &Reply) -> String {
     format!("the far daemon answered something else ({reply:?})")
 }
 

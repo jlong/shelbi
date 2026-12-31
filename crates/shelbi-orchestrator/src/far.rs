@@ -123,6 +123,9 @@ pub fn answer_with(services: &FarServices, project: &str, request: Request) -> R
         Request::Changelog(req) => Reply::Changelog(crate::changelog_sync::answer(project, req)),
         Request::Switch(req) => Reply::Switch(crate::switch::answer(project, req)),
         Request::Icon(req) => Reply::Icon(shelbi_app::project_icon::answer(project, req)),
+        Request::CancelJob { id } => {
+            Reply::JobCanceled(crate::awareness::cancel_job(project, &id).map(drop).map_err(|e| e.to_string()))
+        }
         Request::File(req) => {
             Reply::File(shelbi_app::far_files::answer(project, &req, &|doc| crate::docs::document(project, doc)))
         }

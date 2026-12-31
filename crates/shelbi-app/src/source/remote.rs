@@ -37,14 +37,15 @@ use shelbi_state::keymap::{KeymapDiagnostic, Keymaps};
 use shelbi_state::workflow_config::WorkflowConfig;
 use shelbi_state::{ErrorLogEntry, LayoutEvent, ZenModeState};
 
-use super::wire::{Answer, AskError, Querier, Query};
-use super::{ActivityWindow, ProjectKey, ProjectSource, ReviewOpenTarget, ReviewSlot, WorkspaceDetails};
+use super::wire::{Answer, AskError, Querier, Query, QueryError};
+use super::{ActivityWindow, ProjectKey, ProjectLink, ProjectSource, ReviewOpenTarget, ReviewSlot, WorkspaceDetails};
 use crate::activity::ActivityData;
 use crate::board::{BoardOutcome, BoardRead, ClosedPage};
 use crate::board_search::{SearchFailure, SearchPage};
 use crate::changelog::ChangelogData;
 use crate::changes::{ChangeSubscription, ChangeWake};
 use crate::command::EditItem;
+use crate::jobs::{JobRow, JobsRead, SheetLoad, SheetOutput};
 use crate::launch::{RemoteLink, TailnetPeer};
 use crate::layout_sub::LayoutSubscription;
 use crate::settings::summary::ProjectSummary;
@@ -401,16 +402,32 @@ impl ProjectSource for RemoteSource {
         take!(self.ask(Query::Machines { project: self.name() }), Answer::Machines).map_err(|e| self.text(e))
     }
 
-    /// The far store isn't read over the link yet: the screen says so.
-    fn jobs(&self) -> crate::jobs::JobsRead {
-        crate::jobs::JobsRead::Unavailable
+    /// A far Shelbi from before the question can't read it: the screen says
+    /// so.
+    fn jobs(&self) -> JobsRead {
+        match take!(self.ask(Query::Jobs { project: self.name() }), Answer::Jobs) {
+            Ok(read) => read,
+            Err(AskError::Query(QueryError::Unsupported { .. })) => JobsRead::Unavailable,
+            Err(e) => JobsRead::Failed(self.text(e)),
+        }
     }
 
-    fn cancel_job(&self, _id: &str) -> Result<(), String> {
-        Err(crate::jobs::REMOTE_TEXT.to_string())
+    fn cancel_job(&self, id: &str) -> Result<(), String> {
+        use crate::far::{unexpected, Reply, Request};
+        match ProjectLink::far_request_over(&*self.link, &self.key.name, &Request::CancelJob { id: id.to_string() })? {
+            Reply::JobCanceled(result) => result,
+            other => Err(unexpected(&other)),
+        }
     }
 
-    /// Like the jobs, the far reminders aren't read over the link yet.
+    fn open_job(&self, row: &JobRow) -> SheetLoad {
+        crate::jobs::open_sheet_over(&*self.link, || {
+            let query = Query::JobOutput { project: self.name(), job: row.id.clone() };
+            take!(self.ask(query), Answer::JobOutput).unwrap_or_else(|e| SheetOutput::Message(self.text(e)))
+        })
+    }
+
+    /// The far reminders aren't read over the link yet.
     fn reminders(&self) -> crate::reminders::RemindersRead {
         crate::reminders::RemindersRead::Unavailable
     }

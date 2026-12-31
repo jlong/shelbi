@@ -167,6 +167,8 @@ impl QueryAnswers {
             }
             Query::ReviewSlots { .. } => Answer::ReviewSlots(source.review_slots().map_err(failed)?),
             Query::Machines { .. } => Answer::Machines(source.machines().map_err(failed)?),
+            Query::Jobs { .. } => Answer::Jobs(source.jobs()),
+            Query::JobOutput { project, job } => Answer::JobOutput(shelbi_app::jobs::sheet_output_of(&project, &job)),
             Query::MachineReachability { host, .. } => Answer::MachineReachability(source.machine_reachability(&host)),
             Query::TailnetPeers { .. } => Answer::TailnetPeers(source.tailnet_peers()),
             Query::WorkflowConfig { .. } => Answer::WorkflowConfig(Box::new(source.workflow_files().map_err(failed)?)),
@@ -286,6 +288,10 @@ impl ProjectSource for LocalSource {
         crate::awareness::cancel_job(self.name(), id)
             .map(drop)
             .map_err(|e| e.to_string())
+    }
+
+    fn open_job(&self, row: &shelbi_app::jobs::JobRow) -> shelbi_app::jobs::SheetLoad {
+        shelbi_app::jobs::open_sheet(self.name(), row)
     }
 
     fn reminders(&self) -> shelbi_app::reminders::RemindersRead {

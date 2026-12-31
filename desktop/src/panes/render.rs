@@ -61,7 +61,7 @@ use crate::theme::{Hue, Theme};
 /// `main` and the tab's other panes, laid out, each on its own of
 /// `surfaces` and telling `track` where it is, the one being dragged
 /// (`lifted`) dimmed. `model` is the project's sidebar, for the jobs running in
-/// each. `main` is the main pane's view
+/// each, and `job_panel` the panel of the one open over a pane. `main` is the main pane's view
 /// (the body the main area always drew); a tab of one pane returns it as it
 /// is.
 #[allow(clippy::too_many_arguments)]
@@ -72,6 +72,7 @@ pub fn render(
     model: &SidebarModel,
     surfaces: &Surfaces,
     menu: &PaneMenu,
+    job_panel: &dyn Fn(&PaneId) -> Option<AnyElement>,
     track: &SharedTrack,
     lifted: Option<&PaneId>,
     now: Instant,
@@ -81,7 +82,7 @@ pub fn render(
         return main;
     }
     let band = set.wants_relaunch_all().then(|| relaunch_all_band(set, at, surfaces.app(), cx));
-    let panes = render_panes(set, at, main, model, surfaces, menu, track, lifted, now, cx);
+    let panes = render_panes(set, at, main, model, surfaces, menu, job_panel, track, lifted, now, cx);
     match band {
         // The band sits over the split area, which is measured under it.
         Some(band) => div()
@@ -137,6 +138,7 @@ fn render_panes(
     model: &SidebarModel,
     surfaces: &Surfaces,
     menu: &PaneMenu,
+    job_panel: &dyn Fn(&PaneId) -> Option<AnyElement>,
     track: &SharedTrack,
     lifted: Option<&PaneId>,
     now: Instant,
@@ -178,7 +180,7 @@ fn render_panes(
     if solved.squeezed {
         // Too small for the layout: the focused pane alone, and the band.
         let focused = set.layout.focused().clone();
-        let pane = pane_element(set, &at, &focused, &mut main, true, model, surfaces, menu, track, lifted, now, cx);
+        let pane = pane_element(set, &at, &focused, &mut main, true, model, surfaces, menu, job_panel, track, lifted, now, cx);
         let theme = surfaces.app();
         let band = lone_band(theme)
             .debug_selector(|| "pane-squeezed".into())
@@ -194,7 +196,7 @@ fn render_panes(
     let focused = set.layout.focused().clone();
     let mut children: Vec<AnyElement> = Vec::new();
     for (id, rect) in &solved.panes {
-        let pane = pane_element(set, &at, id, &mut main, *id == focused, model, surfaces, menu, track, lifted, now, cx);
+        let pane = pane_element(set, &at, id, &mut main, *id == focused, model, surfaces, menu, job_panel, track, lifted, now, cx);
         children.push(place(*rect).child(pane).into_any_element());
     }
     let dragging = set.drag.as_ref().map(|d| d.path.clone());
@@ -266,6 +268,7 @@ fn pane_element(
     sidebar: &SidebarModel,
     surfaces: &Surfaces,
     menu: &PaneMenu,
+    job_panel: &dyn Fn(&PaneId) -> Option<AnyElement>,
     track: &SharedTrack,
     lifted: Option<&PaneId>,
     now: Instant,
@@ -277,7 +280,7 @@ fn pane_element(
     let model = PaneModel { focused_is_session: content.is_some_and(PaneContent::is_session), ..set.layout.pane_model() };
     let frame = PaneFrame::new(spot, surfaces.header_line(&key, focused), Some(model), menu, cx.entity().downgrade());
     let content = surface::on_pane(&surfaces.pane(&key, focused), frame, cx, |theme, cx| {
-        pane_content(set, at, id, main, focused, sidebar, theme, now, cx)
+        pane_content(set, at, id, main, focused, sidebar, job_panel, theme, now, cx)
     });
     div()
         .relative()
@@ -299,6 +302,7 @@ fn pane_content(
     main: &mut Option<AnyElement>,
     focused: bool,
     sidebar: &SidebarModel,
+    job_panel: &dyn Fn(&PaneId) -> Option<AnyElement>,
     theme: &Theme,
     now: Instant,
     cx: &mut Context<ShelbiWindow>,
@@ -480,9 +484,21 @@ fn pane_content(
                     d.on_mouse_down(MouseButton::Left, cx.listener(move |w, _, window, cx| w.pane_clicked(&at, &id, window, cx)))
                 })
             });
-            frame("pane")
+            // A job's panel is over the header too, as it is over a page's,
+            // and clear of the pills.
+            let over_pills = div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
                 .child(header)
                 .child(under.child(shows).children(cover))
+                .children(job_panel(id));
+            frame("pane")
+                .child(over_pills)
                 .children(jobs)
                 .children(edge)
                 .into_any_element()

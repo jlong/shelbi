@@ -1196,11 +1196,11 @@ fn the_job_sheet_and_the_task_pane_share_the_windows_width(cx: &mut TestAppConte
         let screen = w.ensure_jobs_reminders(crate::views::jobs_reminders::Segment::Jobs, window, cx);
         (w.ensure_issues(window, cx), screen.read(cx).jobs().expect("the Jobs segment"))
     });
-    assert_eq!(jobs.read_with(&c.h.cx, |v, _| v.pane_width()), 700.0, "the sheet opens at the window's width");
+    assert_eq!(jobs.read_with(&c.h.cx, |v, cx| v.panel().read(cx).pane_width()), 700.0, "the sheet opens at the window's width");
 
     // A drag of the sheet's edge: the window keeps it, and the task pane
     // takes it too.
-    jobs.update(&mut c.h.cx, |v, cx| v.pane_resized(820.0, cx));
+    jobs.update(&mut c.h.cx, |v, cx| v.panel().clone().update(cx, |p, cx| p.pane_resized(820.0, cx)));
     c.h.cx.run_until_parked();
     assert_eq!(c.read(|w, _| w.window_state.task_pane_width), 820.0);
     assert_eq!(issues.read_with(&c.h.cx, |v, _| v.pane_width()), 820.0);
@@ -1209,8 +1209,8 @@ fn the_job_sheet_and_the_task_pane_share_the_windows_width(cx: &mut TestAppConte
     issues.update(&mut c.h.cx, |v, cx| v.pane_resized(660.0, cx));
     c.h.cx.run_until_parked();
     assert_eq!(c.read(|w, _| w.window_state.task_pane_width), 660.0);
-    assert_eq!(jobs.read_with(&c.h.cx, |v, _| v.pane_width()), 660.0);
-    jobs.update(&mut c.h.cx, |v, _| v.stop_workers());
+    assert_eq!(jobs.read_with(&c.h.cx, |v, cx| v.panel().read(cx).pane_width()), 660.0);
+    jobs.update(&mut c.h.cx, |v, cx| v.stop_workers(cx));
 }
 
 #[gpui::test]

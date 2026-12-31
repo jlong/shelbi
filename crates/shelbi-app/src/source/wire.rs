@@ -49,6 +49,7 @@ use crate::board::{BoardRead, ClosedPage};
 use crate::board_search::{SearchFailure, SearchPage};
 use crate::changelog::ChangelogData;
 use crate::command::EditItem;
+use crate::jobs::{JobsRead, SheetOutput};
 use crate::launch::TailnetPeer;
 use crate::overlay::palette_search::SearchCorpus;
 use crate::settings::properties::CodeHost;
@@ -118,6 +119,12 @@ pub enum Query {
     ReviewSlots { project: String },
     /// The Machines view model (`read_machines_model`).
     Machines { project: String },
+    /// The project's jobs, running and finished. A far side from before this
+    /// query answers it as unsupported, and [`Query::JobOutput`] too.
+    Jobs { project: String },
+    /// What job `job`'s sheet shows: its live terminal's session there, or its
+    /// saved output.
+    JobOutput { project: String, job: String },
     /// Whether `host` answers over SSH, probed from the far machine.
     MachineReachability { project: String, host: String },
     /// The tailnet's machines the far machine could add to the project. A far
@@ -162,6 +169,8 @@ impl Query {
             Query::ReviewOpenTarget { .. } => "review_open_target",
             Query::ReviewSlots { .. } => "review_slots",
             Query::Machines { .. } => "machines",
+            Query::Jobs { .. } => "jobs",
+            Query::JobOutput { .. } => "job_output",
             Query::MachineReachability { .. } => "machine_reachability",
             Query::TailnetPeers { .. } => "tailnet_peers",
             Query::WorkflowConfig { .. } => "workflow_config",
@@ -195,6 +204,8 @@ impl Query {
             | Query::ReviewOpenTarget { project, .. }
             | Query::ReviewSlots { project }
             | Query::Machines { project }
+            | Query::Jobs { project }
+            | Query::JobOutput { project, .. }
             | Query::MachineReachability { project, .. }
             | Query::TailnetPeers { project }
             | Query::WorkflowConfig { project }
@@ -237,6 +248,8 @@ pub enum Answer {
     ReviewOpenTarget(Box<ReviewOpenTarget>),
     ReviewSlots(Vec<ReviewSlot>),
     Machines(MachinesModel),
+    Jobs(JobsRead),
+    JobOutput(SheetOutput),
     MachineReachability(Reachability),
     TailnetPeers(Vec<TailnetPeer>),
     WorkflowConfig(Box<WorkflowFiles>),
@@ -272,6 +285,8 @@ impl Answer {
             Answer::ReviewOpenTarget(_) => "review_open_target",
             Answer::ReviewSlots(_) => "review_slots",
             Answer::Machines(_) => "machines",
+            Answer::Jobs(_) => "jobs",
+            Answer::JobOutput(_) => "job_output",
             Answer::MachineReachability(_) => "machine_reachability",
             Answer::TailnetPeers(_) => "tailnet_peers",
             Answer::WorkflowConfig(_) => "workflow_config",
@@ -568,6 +583,11 @@ mod tests {
                         on_github: true,
                     }),
                 })),
+            ),
+            (Query::Jobs { project: p() }, Answer::Jobs(JobsRead::Failed("no".into()))),
+            (
+                Query::JobOutput { project: p(), job: s() },
+                Answer::JobOutput(SheetOutput::Saved(b"\x1b[32mdone\xff\n".to_vec())),
             ),
             (Query::AgentsConfig { project: p() }, Answer::AgentsConfig(Box::default())),
             (Query::WorkspacesConfig { project: p() }, Answer::WorkspacesConfig(PoolIndex::default())),

@@ -85,6 +85,8 @@ const FORBIDDEN: &[&[&str]] = &[
     &["read_changelog"],
     &["changelog", "read_entries"],
     &["changelog_stamp"],
+    &["jobs", "open_sheet"],
+    &["jobs", "read_local"],
     &["ChangelogWatch"],
     // Settings.
     &["summary", "read"],

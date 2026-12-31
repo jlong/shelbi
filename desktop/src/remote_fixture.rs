@@ -627,6 +627,38 @@ impl FarHost {
         }
     }
 
+    /// Job `id`, called `label` and started from `place`, runs there: in the
+    /// project's store, its session up. The job is `cat`.
+    #[cfg(unix)]
+    pub fn run_job(&self, id: &str, label: &str, place: shelbi_state::awareness::JobPlace) -> FarJob {
+        use shelbi_state::awareness::{job_session_name, update_awareness, Job, JobKind};
+        let root = shelbi_state::sessions_dir().expect("the fixture's home");
+        let sock = run_session(&root, &job_session_name(&self.project, id), 80, 24).expect("the far job");
+        // The relay's sessions are in a folder of their own here.
+        let dir = sock.parent().expect("a session's folder");
+        std::os::unix::fs::symlink(dir, self.dir.join("sessions").join(dir.file_name().unwrap())).unwrap();
+        let job = Job {
+            id: id.into(),
+            kind: JobKind::Command,
+            target: "cat".into(),
+            label: Some(label.into()),
+            started_at: chrono::Utc::now(),
+            runner_pid: None,
+            estimate: None,
+            next_alert_at: None,
+            started_by: None,
+            started_in: Some(place),
+            remote: None,
+        };
+        update_awareness(&self.project, |s| {
+            s.jobs.push(job.clone());
+            Ok(())
+        })
+        .unwrap();
+        let (conn, _events) = shelbi_client::Connection::open(&sock, None, shelbi_proto::capability::ALL).unwrap();
+        FarJob { project: self.project.clone(), job, conn, _events }
+    }
+
     /// Give the project another machine, `name`, with `workspace` on it.
     pub fn other_machine(&self, name: &str, workspace: &str) -> OtherMachine {
         use shelbi_state::machine_state::{save_machine_record, MachineRecord, SOURCE_PATH};
@@ -702,6 +734,42 @@ impl FarHost {
     pub fn far_move(&self, id: &str, status: &str) {
         move_on_board(id, status);
         push_changed(&self.subscribers, id, status);
+    }
+}
+
+/// A job running on the far host ([`FarHost::run_job`]), until it is
+/// finished or dropped.
+#[cfg(unix)]
+pub struct FarJob {
+    project: String,
+    job: shelbi_state::awareness::Job,
+    conn: shelbi_client::Connection,
+    _events: shelbi_client::SessionEvents,
+}
+
+#[cfg(unix)]
+impl FarJob {
+    /// It prints `text`.
+    pub fn print(&self, text: &str) {
+        self.conn.input(text.as_bytes()).expect("the job's session");
+    }
+
+    /// It exits with `code`, and the hub there writes that down.
+    pub fn finish(&self, code: i32) {
+        use shelbi_state::awareness::{record_finished_jobs, remove_job, JobRecord, JobStatus};
+        let _ = self.conn.kill(None);
+        let now = chrono::Utc::now();
+        let status = if code == 0 { JobStatus::Ok } else { JobStatus::Failed };
+        remove_job(&self.project, &self.job.id).unwrap();
+        let record = JobRecord { exit_code: Some(code), ..JobRecord::finished(&self.job, status, now) };
+        record_finished_jobs(&self.project, vec![record], now).unwrap();
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FarJob {
+    fn drop(&mut self) {
+        let _ = self.conn.kill(None);
     }
 }
 

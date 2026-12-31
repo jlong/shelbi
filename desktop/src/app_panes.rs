@@ -1015,7 +1015,7 @@ impl ShelbiWindow {
 
     /// Whether something other than the main area has the keyboard, whichever
     /// region is focused under it: an overlay, a dialog, Settings, a menu, a
-    /// name being edited, a page's provider panel.
+    /// name being edited, a page's provider panel, a job's panel over a pane.
     pub(crate) fn keys_in_use(&self, window: &Window, cx: &App) -> bool {
         self.overlay.is_some()
             || self.modal_open()
@@ -1024,6 +1024,7 @@ impl ShelbiWindow {
             || self.switcher.is_open()
             || self.renaming()
             || [&self.orch_switch, &self.worker_switch].into_iter().flatten().any(|p| p.read(cx).has_keys(window, cx))
+            || self.job_panel_has_keys(window, cx)
     }
 
     /// Whether the main area may take the keyboard now. Whatever finishes on
@@ -1053,6 +1054,7 @@ impl ShelbiWindow {
             // The switcher's button is in the tab bar, beside the element the
             // window's own focus is on.
             *f == self.switcher_focus
+                || self.job_panel_holds(f, window, cx)
                 || pane.as_ref().map_or(self.focus_handle.contains(f, window), |pane| pane.contains(f, window))
         };
         match before.filter(stands) {
