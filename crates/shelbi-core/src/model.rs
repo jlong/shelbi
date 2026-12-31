@@ -3691,7 +3691,7 @@ pub const DEFAULT_DISK_LOW_FREE_GIB: u64 = 20;
 pub struct DiskConfig {
     /// Size cap on the hub checkout's shared Rust `target/`, in GiB. Before a
     /// Zen probe builds, a `target/` larger than this is cleared first (unless
-    /// another probe is building into it). `None`/`0` ⇒
+    /// anyone is building in it or running from it). `None`/`0` ⇒
     /// [`DEFAULT_DISK_TARGET_CAP_GIB`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_cap_gib: Option<u64>,

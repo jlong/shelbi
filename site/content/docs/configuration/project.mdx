@@ -470,7 +470,7 @@ the wire form when left at the defaults.
 
 | Field | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `target_cap_gib` | integer (GiB) | no | `20` | Size cap on the hub checkout's shared cargo `target/`. Before a Zen probe builds, a `target/` larger than this is cleared first, so the baseline rebuilds cold instead of growing without bound. It is never cleared while another probe is building into it. A `0` folds back to the default rather than disabling the cap. |
+| `target_cap_gib` | integer (GiB) | no | `20` | Size cap on the hub checkout's shared cargo `target/`. Before a Zen probe builds, a `target/` larger than this is cleared first, so the baseline rebuilds cold instead of growing without bound. It is never cleared while anyone is using it: another probe, a `cargo` that is building in it, or a program running from it, such as a test. A skipped cleanup says so in the probe's log, and the next probe tries again. A probe with no local checks doesn't build, so it clears nothing. A `0` folds back to the default rather than disabling the cap. |
 | `low_free_gib` | integer (GiB) | no | `20` | Free-space threshold on the volume holding the hub machine's `work_dir`. When free space drops below it, the heartbeat line carries `disk_free_gib=<n> disk_low=true` and `shelbi status` shows a visible warning with the free space. Above the threshold both stay quiet. A `0` folds back to the default. |
 
 ```yaml

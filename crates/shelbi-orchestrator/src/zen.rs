@@ -3590,7 +3590,7 @@ esac
         let _build = shelbi_state::lock_zen_target_build(&key).unwrap();
         assert_eq!(
             cap_shared_cargo_target(&Host::Local, &target, 0).unwrap(),
-            CapOutcome::InUse
+            CapOutcome::InUse("another Zen probe is building in it".into())
         );
         assert!(target.exists(), "a target a build is using is never cleared");
 
@@ -8482,34 +8482,29 @@ pub fn probe_in_workflow(
     // is left untouched, so this is safe to run while other probes are active.
     sweep_stale_probe_worktrees(&host, &repository_anchor);
 
+    // Only the local checks build into the shared cargo target, so a probe
+    // without any leaves it alone.
+    let builds = !checks_for_task_in_workflow(project, workflow, task).is_empty();
+
     // Cap the hub checkout's shared cargo target before building into it, so a
-    // week of Zen builds can't fill the hub disk. Skipped when another probe is
-    // building into it (the exclusive cap lock yields to the shared build
-    // lock). Best-effort: a cap failure must not sink the probe, so it is
-    // logged, not propagated.
-    match cap_shared_cargo_target(&host, &shared_cargo_target, project.disk.target_cap_bytes()) {
-        Ok(CapOutcome::Removed) => tracing::info!(
-            target_dir = %shared_cargo_target.display(),
-            cap_gib = project.disk.target_cap_bytes() / shelbi_core::GIB,
-            "zen: cleared shared cargo target over cap before probe build",
-        ),
-        Ok(_) => {}
-        Err(e) => tracing::warn!(
-            target_dir = %shared_cargo_target.display(),
-            error = %e,
-            "zen: could not cap shared cargo target",
-        ),
+    // week of Zen builds can't fill the hub disk. Best-effort: a cap failure
+    // must not sink the probe, so it is logged, not propagated.
+    if builds {
+        cap_target_before_build(&host, &shared_cargo_target, project.disk.target_cap_bytes());
     }
 
     // Hold a *shared* lock on the target for the lifetime of this probe. Any
     // number of probes may build into the one shared target concurrently; the
     // lock only excludes the exclusive cap-cleanup above (ours already ran, and
     // a concurrent probe's will see this and skip) from clearing the target
-    // mid-build. A lock failure must not sink the probe, so it degrades to no
-    // lock held.
-    let _build_lock =
-        shelbi_state::lock_zen_target_build(&shared_target_lock_key(&host, &shared_cargo_target))
-            .ok();
+    // between two of our checks, when no cargo holds its own lock. A lock
+    // failure must not sink the probe, so it degrades to no lock held.
+    let _build_lock = builds
+        .then(|| {
+            shelbi_state::lock_zen_target_build(&shared_target_lock_key(&host, &shared_cargo_target))
+                .ok()
+        })
+        .flatten();
 
     // Handoff detaches a finished task and immediately makes its workspace
     // reusable. The assigned path may therefore be checked out on a wholly
@@ -9579,14 +9574,14 @@ fn shell_escape_zen(s: &str) -> String {
 /// Outcome of a [`cap_shared_cargo_target`] pass, so callers (and tests) can
 /// tell apart "cleared it", "left it (small enough)", "left it (a build holds
 /// it)", and "nothing there yet".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum CapOutcome {
-    /// The target was over the cap and no build held it, so it was removed.
+    /// The target was over the cap and nobody was using it, so it was removed.
     Removed,
     /// The target existed but was at or under the cap.
     UnderCap,
-    /// A concurrent probe build holds the shared lock, so cleanup was skipped.
-    InUse,
+    /// Somebody is using the target, so cleanup was skipped. Says who.
+    InUse(String),
     /// No target directory exists yet.
     Absent,
 }
@@ -9614,16 +9609,39 @@ fn shared_target_size_bytes(host: &Host, target: &std::path::Path) -> Option<u64
     Some(kb.saturating_mul(1024))
 }
 
+/// [`cap_shared_cargo_target`], with what it did in the log. Never fails: the
+/// probe goes on either way.
+fn cap_target_before_build(host: &Host, target: &std::path::Path, cap_bytes: u64) {
+    match cap_shared_cargo_target(host, target, cap_bytes) {
+        Ok(CapOutcome::Removed) => tracing::info!(
+            target_dir = %target.display(),
+            cap_gib = cap_bytes / shelbi_core::GIB,
+            "zen: cleared shared cargo target over cap before probe build",
+        ),
+        Ok(CapOutcome::InUse(why)) => tracing::info!(
+            target_dir = %target.display(),
+            reason = %why,
+            "zen: skipped the shared cargo target cleanup, the next probe tries again",
+        ),
+        Ok(CapOutcome::UnderCap | CapOutcome::Absent) => {}
+        Err(e) => tracing::warn!(
+            target_dir = %target.display(),
+            error = %e,
+            "zen: could not cap shared cargo target",
+        ),
+    }
+}
+
 /// Before a probe builds, clear the hub checkout's shared cargo `target/` if it
 /// has grown past `cap_bytes` — the unbounded accumulation that fills the hub
 /// disk over a week of Zen builds.
 ///
 /// Safe under concurrency: a probe that is building holds a *shared* lock on
-/// this target ([`shelbi_state::lock_zen_target_build`]); this cleanup takes the
-/// *exclusive* lock without blocking and only clears the target when it gets it,
-/// so it never removes a `target/` a concurrent build is writing into. If a
-/// build holds the lock it returns [`CapOutcome::InUse`] and leaves the target
-/// for a later, idle probe to cap.
+/// this target ([`shelbi_state::lock_zen_target_build`]), and this cleanup takes
+/// the *exclusive* one without blocking. Everyone else who builds there, a
+/// worker's job or a person's own `cargo`, takes no lock of ours, so
+/// [`crate::build_folder::clear`] looks for them. If anyone is using the target
+/// it returns [`CapOutcome::InUse`] and leaves it for a later probe to cap.
 fn cap_shared_cargo_target(
     host: &Host,
     target: &std::path::Path,
@@ -9641,20 +9659,22 @@ fn cap_shared_cargo_target(
     let key = shared_target_lock_key(host, target);
     // Non-blocking: if any probe build holds the shared lock, skip this time.
     let Some(_cleanup_lock) = shelbi_state::try_lock_zen_target_cleanup(&key)? else {
-        return Ok(CapOutcome::InUse);
+        return Ok(CapOutcome::InUse("another Zen probe is building in it".into()));
     };
+
+    // Beside the other Zen caches: on the target's disk, and out of `git status`.
+    let holding = target.with_file_name(".shelbi").join("cache");
+    if let Err(e) = crate::build_folder::delete_cleared(host, &holding) {
+        tracing::warn!(error = %e, "zen: could not delete an earlier cleared cargo target");
+    }
 
     match shared_target_size_bytes(host, target) {
         Some(size) if size > cap_bytes => {
-            let out = probe_run(host, ["rm", "-rf", &t]).map_err(Error::Io)?;
-            if !out.status.success() {
-                return Err(Error::Command {
-                    cmd: format!("rm -rf {t}"),
-                    status: out.status.to_string(),
-                    stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-                });
-            }
-            Ok(CapOutcome::Removed)
+            use crate::build_folder::Cleared;
+            Ok(match crate::build_folder::clear(host, target, &holding)? {
+                Cleared::Yes => CapOutcome::Removed,
+                Cleared::InUse(why) => CapOutcome::InUse(why),
+            })
         }
         // Under the cap, or the size couldn't be read — leave it alone either
         // way rather than risk clearing a target we can't measure.
@@ -11537,7 +11557,7 @@ where
 /// [`shelbi_ssh::run_capture`] with a [`PROBE_OP_DEADLINE`] wall-clock bound.
 /// Same rationale as [`probe_run`]; preserves `run_capture`'s `Error::Command`
 /// / ControlMaster-annotation contract on non-zero exit.
-fn probe_run_capture<I, S>(host: &Host, argv: I) -> Result<String>
+pub(crate) fn probe_run_capture<I, S>(host: &Host, argv: I) -> Result<String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
@@ -15828,6 +15848,75 @@ cp "$BUN_INSTALL_CACHE_DIR/reviewed-package/module.js" node_modules/reviewed-pac
             "",
             "the replacement workspace must remain untouched"
         );
+    }
+
+    /// Puts a `du` first on `PATH` that says every folder holds 30 GiB.
+    #[cfg(unix)]
+    struct HugeFolders {
+        path: Option<std::ffi::OsString>,
+        _bin: tempfile::TempDir,
+    }
+
+    #[cfg(unix)]
+    impl HugeFolders {
+        fn install() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = tempfile::tempdir().unwrap();
+            let du = bin.path().join("du");
+            std::fs::write(&du, "#!/bin/sh\necho 31457280 \"$2\"\n").unwrap();
+            std::fs::set_permissions(&du, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = std::env::var_os("PATH");
+            let mut dirs = vec![bin.path().to_path_buf()];
+            dirs.extend(std::env::split_paths(path.as_deref().unwrap_or_default()));
+            std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
+            Self { path, _bin: bin }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for HugeFolders {
+        fn drop(&mut self) {
+            match self.path.take() {
+                Some(path) => std::env::set_var("PATH", path),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_probe_with_local_checks_clears_the_shared_cargo_target() {
+        let _lock = crate::test_lock::acquire();
+        let _home = ProbeHomeGuard::install();
+        let _huge = HugeFolders::install();
+        let (base, _origin, wt) = setup_origin_and_worktree();
+
+        run_git(&wt, &["checkout", "-q", "-b", "shelbi/task1"]);
+        std::fs::write(wt.join("work.txt"), "task work\n").unwrap();
+        run_git(&wt, &["add", "work.txt"]);
+        run_git(&wt, &["commit", "-q", "-m", "task work"]);
+        detach_for_handoff(&wt, "shelbi/task1");
+
+        let built = base.path().join("target/debug/built");
+        std::fs::create_dir_all(built.parent().unwrap()).unwrap();
+        std::fs::write(&built, "").unwrap();
+        let probe = |checks: &[&str]| {
+            probe_in_workflow(
+                &probe_project(base.path(), checks),
+                None,
+                &probe_task("shelbi/task1"),
+                "shelbi/task1",
+                RebasePolicy::RebaseOntoDefault,
+            )
+            .unwrap()
+        };
+
+        probe(&[]);
+        assert!(built.exists(), "a probe that builds nothing clears nothing");
+
+        let report = probe(&["true"]);
+        assert_eq!(report.local_checks[0].exit_code, 0);
+        assert!(!built.exists(), "a probe that builds clears a folder over the limit");
     }
 
     #[test]
