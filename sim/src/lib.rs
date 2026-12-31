@@ -4,6 +4,7 @@
 //!
 //! - [`cli`]: the commands.
 //! - [`host`]: one simulator from start to end.
+//! - `licenses`: what `shelbi-sim licenses` prints.
 //! - [`teardown`]: letting a device go, and the only code that stops or deletes one.
 //! - [`live`]: the screen, captured once for everyone who watches.
 //! - [`input`]: everyone's touches, one at a time.
@@ -24,6 +25,7 @@ pub mod cli;
 pub mod h264;
 pub mod host;
 pub mod input;
+mod licenses;
 pub mod live;
 pub mod screen;
 pub mod server;

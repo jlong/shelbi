@@ -4,6 +4,10 @@
 # Default install location: $HOME/bin/shelbi
 # Override with: SHELBI_INSTALL_PATH=/somewhere/else ./scripts/install.sh
 #
+# On a Mac this also builds `shelbi-sim`, which runs simulators, and installs it
+# in the same folder, where `shelbi` looks for it. Simulators need a Mac, so
+# other systems get `shelbi` alone.
+#
 # Why the codesign dance on macOS:
 #   `cargo build` produces a binary with an ad-hoc embedded code signature.
 #   `cp` modifies the file enough to invalidate it, and on subsequent exec
@@ -24,6 +28,8 @@ case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) windows=1 ;;
   *) windows=0 ;;
 esac
+mac=0
+[[ "$(uname -s)" != "Darwin" ]] || mac=1
 
 INSTALL_PATH="${SHELBI_INSTALL_PATH:-$HOME/bin/shelbi}"
 if [[ $windows -eq 1 ]]; then
@@ -45,7 +51,8 @@ for arg in "$@"; do
 Usage: scripts/install.sh [--no-daemon]
 
 Builds shelbi in release mode and installs it to $SHELBI_INSTALL_PATH
-(default: $HOME/bin/shelbi). On Windows (Git Bash) it installs shelbi.exe
+(default: $HOME/bin/shelbi). On a Mac it installs shelbi-sim, which runs
+simulators, in the same folder. On Windows (Git Bash) it installs shelbi.exe
 there and adds its folder to your user PATH.
 
 The hub daemon is started on demand (the first time you open a project) and
@@ -141,6 +148,13 @@ cargo fetch --locked
 echo "==> building release"
 cargo build --release
 
+if [[ $mac -eq 1 ]]; then
+  # A Cargo workspace of its own, with its own toolchain (sim/rust-toolchain.toml).
+  # Built before anything is installed, so the two are always one version.
+  echo "==> building shelbi-sim"
+  (cd sim && cargo fetch --locked && cargo build --release --locked --bin shelbi-sim)
+fi
+
 echo "==> installing to $INSTALL_PATH"
 mkdir -p "$(dirname "$INSTALL_PATH")"
 if [[ $windows -eq 1 ]]; then
@@ -155,6 +169,18 @@ if [[ $windows -eq 1 ]]; then
   cp target/release/shelbi.exe "$INSTALL_PATH"
 else
   cp target/release/shelbi "$INSTALL_PATH"
+fi
+
+if [[ $mac -eq 1 ]]; then
+  # Signed under another name, then renamed into place: a simulator that is
+  # running keeps the file it was started from. Writing over that file instead
+  # would make macOS kill it.
+  SIM_PATH="$(dirname "$INSTALL_PATH")/shelbi-sim"
+  echo "==> installing to $SIM_PATH"
+  rm -f "$SIM_PATH".new-*
+  cp sim/target/release/shelbi-sim "$SIM_PATH.new-$$"
+  codesign --force --sign - "$SIM_PATH.new-$$"
+  mv -f "$SIM_PATH.new-$$" "$SIM_PATH"
 fi
 
 INSTALL_PREFIX="$(dirname "$(dirname "$INSTALL_PATH")")"
@@ -185,13 +211,14 @@ trap - EXIT
 # upgraded install carries `shelbi-docs` alone.
 rm -rf "$PLUGIN_PARENT/shelbi-wiki"
 
-if [[ "$(uname -s)" == "Darwin" ]]; then
+if [[ $mac -eq 1 ]]; then
   echo "==> re-signing (macOS)"
   codesign --remove-signature "$INSTALL_PATH" 2>/dev/null || true
   codesign --sign - "$INSTALL_PATH"
 fi
 
 echo "==> $("$INSTALL_PATH" --version)"
+[[ $mac -eq 0 ]] || echo "==> $("$SIM_PATH" --version)"
 
 # ----------------------------------------------------------------------------
 # Windows: put the install folder on the user PATH (HKCU\Environment), where

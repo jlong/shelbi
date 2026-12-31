@@ -42,8 +42,10 @@ A tag push runs these jobs in `release.yml`:
    cross-compiles from macOS via `cargo-zigbuild`). It runs `goreleaser release
    --clean --skip=publish`, verifies `checksums.txt` (with the Linux ARM archive
    in it) and both `.deb`s exist, runs
-   `scripts/release/verify-system-plugin-packages.sh`, and keeps the archives,
-   `.deb`s, checksums and changelog as a workflow artifact. It publishes nothing.
+   `scripts/release/verify-system-plugin-packages.sh` and
+   `scripts/release/check-shelbi-sim.sh` (see [`shelbi-sim`](#shelbi-sim)), and
+   keeps the archives, `.deb`s, checksums and changelog as a workflow artifact.
+   It publishes nothing.
 4. **`check-artifacts`**: on `ubuntu-24.04-arm`, takes that artifact and starts
    the ARM Linux program in it (`scripts/release/check-linux-arm.sh`): the
    archive and `.deb` match `checksums.txt`, both carry the same program, and
@@ -91,8 +93,8 @@ A tag push runs these jobs in `release.yml`:
    `shelbi_Darwin_arm64.tar.gz` and `checksums.txt` from the release tagged
    with **its own version** and installs them under `~/bin` and
    `~/share/shelbi/plugins` (`desktop/src/platform/install.rs`). Renaming the
-   archive, its checksum file, or the plugin's path inside it breaks that
-   install.
+   archive, its checksum file, either program in it, or the plugin's path inside
+   it breaks that install.
 9. **`homebrew-pr`** also writes `Casks/shelbi-desktop.rb`
    (`scripts/release/update-homebrew-cask.rb`) into the same tap PR when
    `desktop-release` notarized the app; a failed or unsigned desktop build never
@@ -144,8 +146,8 @@ A dry run does not cover:
 - The changelog part of the release notes, which a snapshot doesn't have.
 - The files of the later tag run, which builds again from the same commit.
   `check-artifacts` starts that build's ARM program too, before it is published.
-- Starting the macOS command-line programs, or the x86_64 Linux one that ships
-  (`smoke` starts a native build of it).
+- Starting the Intel macOS programs (`build` starts the Apple silicon ones), or
+  the x86_64 Linux one that ships (`smoke` starts a native build of it).
 - ARM Linux with a glibc older than the runner's (Ubuntu 24.04, glibc 2.39).
 
 ## Permissions and environments
@@ -218,6 +220,7 @@ snapshot builds need `zig` and `cargo-zigbuild` on your `PATH` for the
 cross-compiled targets:
 
 ```bash
+(cd sim && rustup target add aarch64-apple-darwin x86_64-apple-darwin)   # once
 cargo test --workspace
 cargo build --release --bin shelbi
 ./target/release/shelbi --version
@@ -225,6 +228,10 @@ RELEASE_TAG="v$VERSION" scripts/release/check-version.sh
 goreleaser check
 goreleaser release --snapshot --clean
 ```
+
+Use a zig newer than 0.17.0, as CI does (it takes the latest development build).
+0.17.0 links a framework once for each crate that asks for it, and macOS then
+refuses to start the program: `duplicate linked dylib`.
 
 You can also trigger the `release` workflow manually (`workflow_dispatch`) with a
 synthetic `ref_name` such as `v$VERSION` to run the same validation and snapshot
@@ -248,6 +255,30 @@ renaming an archive breaks remote installs. The APT repository serves only the
 Each archive and `.deb` carries the system-plugin bundle; CI asserts this with
 `scripts/release/verify-system-plugin-packages.sh dist`, which you can run
 locally too.
+
+### `shelbi-sim`
+
+The two Darwin archives also carry `shelbi-sim`, the program that runs
+simulators, beside `shelbi`. `shelbi` looks for it in its own folder, so whatever
+installs one installs the other: the Homebrew formula, `scripts/install.sh`, the
+desktop app's CLI install, and `shelbi machine setup` for another Mac.
+
+- It is built from `sim/`, its own Cargo workspace with its own pinned toolchain
+  (`sim/rust-toolchain.toml`), as a second build in `.goreleaser.yaml`. Its
+  signature is the one the linker makes, as `shelbi`'s is.
+- The Linux archives, the `.deb`s and the AUR package leave it out, and
+  `install.sh` skips it on Linux and Windows: simulators need a Mac, and
+  `shelbi sim` says so there.
+- The licenses of what it is built from, the protocol files of idb and the Android
+  emulator included, are inside the program: `shelbi-sim licenses` prints them.
+  The build generates them, so there is no file to keep up to date.
+
+`scripts/release/check-shelbi-sim.sh dist "$VERSION"` checks all of this. On a
+Mac it also starts the programs built for it.
+
+An upgrade replaces both files. A simulator that is running keeps the program it
+was started from until it stops, and the new `shelbi` can still use it (either
+side of `shelbi_proto::sim` may be the newer one).
 
 ## Local artifact verification
 

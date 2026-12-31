@@ -16,10 +16,29 @@ builds:
       - x86_64-unknown-linux-gnu
       - aarch64-unknown-linux-gnu
 
+  # Runs simulators, from beside `shelbi`. macOS only: simulators need a Mac.
+  # Its own Cargo workspace, with its own toolchain (sim/rust-toolchain.toml).
+  - id: shelbi-sim
+    builder: rust
+    binary: shelbi-sim
+    dir: sim
+    command: zigbuild
+    flags:
+      - --release
+      - --locked
+      - -p=shelbi-sim
+      - --bin=shelbi-sim
+    targets:
+      - aarch64-apple-darwin
+      - x86_64-apple-darwin
+
 archives:
   - id: shelbi
     ids:
       - shelbi
+      - shelbi-sim
+    # The macOS archives hold two programs, the Linux ones only `shelbi`.
+    allow_different_binary_count: true
     formats:
       - tar.gz
     name_template: >-
