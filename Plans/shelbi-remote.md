@@ -290,3 +290,6 @@ John approved the plan with its recommendations, and asked for simulator panes t
 - **The phone workspace needs Rust 1.89 or later**, and Android needs the NDK in CI.
 
 Not measured yet, because they need a real iPhone and Apple signing: Face ID on signing, battery, real suspension, drawing speed on a phone, and typing over a phone network. The steps are in the spike document.
+
+
+See Engineering/shelbi-remote-api.md for the remote API as built (rm-api).
