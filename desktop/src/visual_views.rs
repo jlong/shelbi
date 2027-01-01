@@ -1324,8 +1324,35 @@ fn tab_breath_frames(cx: &mut VisualTestAppContext, out: &std::path::Path) -> bo
         same &= off <= 1;
         // On to the next breath's fullest.
         cx.advance_clock(PROJECT_PULSE_PERIOD - PROJECT_PULSE_PERIOD / 4 * 2);
+        // The tab's ghost as a drag lifts it, its dot whole.
+        let icon = cx.update(|cx| project_icons::icon(&ProjectKey::local("shelbi"), theme.is_dark(), project_icons::TAB_SIDE, scale, cx));
+        let (_, ghost) = open_sized(cx, size(px(200.0), px(56.0)), |cx| cx.new(|_| TabGhostView { theme, icon }));
+        save(cx, ghost, out, &format!("tab-breath-ghost{suffix}.png"));
     }
     same
+}
+
+/// A working tab's drag ghost, where the drag picks it up, on the window's
+/// background (`tab-breath-ghost.png`).
+struct TabGhostView {
+    theme: crate::theme::Theme,
+    icon: Option<crate::project_icons::DrawnIcon>,
+}
+
+impl gpui::Render for TabGhostView {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::{div, ParentElement, Styled};
+        use shelbi_app::overlay::palette::ProjectIndicator;
+        let ghost = crate::views::tab_tearoff::ghost(
+            "Dragged".into(),
+            ProjectIndicator::Working,
+            self.icon.as_ref(),
+            0.0,
+            160.0,
+            &self.theme,
+        );
+        div().size_full().p(px(4.0)).bg(self.theme.sidebar).child(ghost)
+    }
 }
 
 /// Every program's mark as a pane's header and a tab have it, each beside its

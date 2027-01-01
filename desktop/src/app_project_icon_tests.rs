@@ -74,8 +74,11 @@ fn an_icon_takes_the_dots_place_and_its_name_keeps_the_gap(cx: &mut TestAppConte
     h.cx.update(|_, cx| cx.global::<Catalog>().set_working(&["alpha", "beta"]));
     h.window.update(&mut h.cx, |_, cx| cx.notify());
     let (icon, badge) = (bounds(&mut h, "tab-dot-alpha-icon"), bounds(&mut h, "tab-dot-alpha-badge"));
-    assert_eq!(badge.bottom_right(), icon.bottom_right());
+    // 2pt past the icon's corner, across and down, and clear of the name.
+    let past = badge.bottom_right() - icon.bottom_right();
+    assert!((past.x - px(2.0)).abs() < px(0.01) && (past.y - px(2.0)).abs() < px(0.01), "{past:?} past the corner");
     assert_eq!(badge.size, size(px(7.5), px(7.5)));
+    assert!(badge.right() + px(4.0) < before[2].left(), "{badge:?} by the name at {:?}", before[2]);
     assert!(!drawn(&mut h, "tab-dot-beta-badge"));
     assert_eq!(parts.map(|part| bounds(&mut h, part)), before);
 
