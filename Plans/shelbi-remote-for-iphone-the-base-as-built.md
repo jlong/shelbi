@@ -23,3 +23,13 @@ Where a screen differs from the design: the too-old screen shows the Homebrew an
 ![connecting: design next to build](images/08-connecting.png)
 
 ![asleep: design next to build](images/09-asleep.png)
+
+![too old: design next to build](images/10-too-old.png)
+
+![removed: design next to build](images/11-removed.png)
+
+![host key: design next to build](images/12-host-key.png)
+
+![tailscale states: design next to build](images/13-tailscale-states.png)
+
+![machine you: design next to build](images/14-machine-you.png)
