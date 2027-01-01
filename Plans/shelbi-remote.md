@@ -268,7 +268,7 @@ John approved the plan with its recommendations, and asked for simulator panes t
 4. **Pairing may add the phone's key to `authorized_keys`** when the user asks for it.
 5. **Free app.**
 6. **Built in this repository.**
-7. **Agree on features, not versions** (2026-12-31). John asked for the same-version rule to be relaxed: each side declares what it speaks, both fall back to what they share, and a machine can be asked for its features. This matters most for Shelbi Remote, which updates from the App Store, and later for plugins. Remote windows on the desktop still need the exact same version today. `remote-window-features` moves them to feature lists after `rm-api`.
+7. **Agree on features, not versions** (2026-12-31). John asked for the same-version rule to be relaxed: each side declares what it speaks, both fall back to what they share, and a machine can be asked for its features. This matters most for Shelbi Remote, which updates from the App Store, and later for plugins. Remote windows on the desktop follow the same rule since `remote-window-features`: each side lists its `window.*` features, a window opens in full when both have the four it can't do without (reading the project, commands, changes and sessions), and anything else missing is explained in place. A machine on 0.18.0 or earlier lists nothing and opens in the terminal view.
 
 ## Sources
 

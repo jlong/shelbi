@@ -71,3 +71,13 @@ A relay without the `remote` service answers `unknown relay service` (or is a v1
 ## Needs you
 
 The desktop's notification rules moved to `shelbi_app::notify`; `needs_you()` gives the same items the desktop notifies about, and the remote API's `needs_you` call uses it. Across every project, one that can't be read is listed in `unread` with why, rather than left out quietly.
+## Remote windows on the desktop
+
+A desktop window on another machine agrees on features by the same rules, with its own list (`shelbi_remote_api::window`, names `window.<what>`). `shelbi remote list --json` carries the far list, and each side decides from the two lists; versions only pick which machine a sentence says to update.
+
+- **Needed:** `window.read`, `window.command`, `window.changes`, `window.sessions`. Without one, or from a Shelbi that lists nothing, the project opens in the terminal view.
+- **Optional:** everything else. The window opens in full, one line says what is missing, and each command, screen or request gives the same reason.
+- **A new query, request, service or command** needs its feature in `shelbi_app::window_features`, whose matches have no wildcard arm. Use a new feature name when an older side could not serve it.
+- **Unknown kinds** cost only themselves. An answer the window saves back (workflow, agent and key files) is read strictly instead.
+- **Saves** merge over the file, so a key this build does not know stays. A hub refuses a settings request with a field it can not read.
+- **Recordings:** `crates/shelbi-app/recorded/window/<version>/`, made by the same release script as the phone recordings.
