@@ -14,10 +14,13 @@
 //! [`Read`]/[`Write`] objects, no async runtime.
 
 use std::io::{Read, Write};
+#[cfg(feature = "local")]
 use std::net::Shutdown;
+#[cfg(feature = "local")]
 use std::path::Path;
 use std::time::Duration;
 
+#[cfg(feature = "local")]
 use shelbi_core::platform::ipc::UnixStream;
 
 use crate::error::ClientError;
@@ -26,7 +29,8 @@ use crate::error::ClientError;
 /// is no socket file. Unix's connect already does; Windows' AF_UNIX connect to
 /// a missing path fails with a different error, and callers (the attach retry,
 /// discovery's "still binding" read) rely on `NotFound` meaning "not bound yet".
-pub(crate) fn connect_local(path: &Path) -> std::io::Result<UnixStream> {
+#[cfg(feature = "local")]
+pub fn connect_local(path: &Path) -> std::io::Result<UnixStream> {
     #[cfg(windows)]
     if std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
         return Err(std::io::Error::new(
@@ -48,6 +52,7 @@ pub trait ReadTimeout: Read {
     fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()>;
 }
 
+#[cfg(feature = "local")]
 impl ReadTimeout for UnixStream {
     fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
         UnixStream::set_read_timeout(self, dur)
@@ -83,8 +88,10 @@ pub type TransportHalves = (
 /// A bidirectional byte channel to one session, splittable into independent,
 /// owned read and write halves.
 ///
-/// Implemented by [`LocalTransport`] (a Unix socket) and by the relay's
-/// per-stream handle (`RelayStream`). A caller rarely names this type: it opens
+/// Implemented by `LocalTransport` (a Unix socket, with the `local` feature)
+/// and by the relay's per-stream handle
+/// ([`RelayStream`](crate::relay::RelayStream)). Any other blocking byte stream
+/// can implement it too: an SSH channel a library opened, a pipe, a TCP socket. A caller rarely names this type: it opens
 /// a [`Connection`](crate::Connection) with [`Connection::open`](crate::Connection::open)
 /// (local) or from a relay stream, both of which construct the transport.
 pub trait Transport: Send {
@@ -95,9 +102,11 @@ pub trait Transport: Send {
 }
 
 /// The local transport: a Unix-domain socket to a session on this machine
-/// (`~/.shelbi/sessions/<short-id>/sock`).
+/// (`~/.shelbi/sessions/<short-id>/sock`). Only with the `local` feature.
+#[cfg(feature = "local")]
 pub struct LocalTransport(pub UnixStream);
 
+#[cfg(feature = "local")]
 impl Transport for LocalTransport {
     fn split(self: Box<Self>) -> Result<TransportHalves, ClientError> {
         // Two handles on the one socket: the kernel lets the reader block on

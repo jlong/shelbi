@@ -342,6 +342,7 @@ const LINKED: &[&str] = &[
     "shelbi-agent",
     "shelbi-app",
     "shelbi-client",
+    "shelbi-client-core",
     "shelbi-core",
     "shelbi-docs",
     "shelbi-orchestrator",

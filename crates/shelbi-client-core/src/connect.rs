@@ -25,11 +25,14 @@
 //! uses the spawn directory instead.
 
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+#[cfg(feature = "local")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(feature = "local")]
 use shelbi_core::platform::ipc::UnixStream;
 
 use shelbi_proto::{
@@ -40,7 +43,9 @@ use shelbi_proto::{
 use crate::colors::Shown;
 use crate::error::ClientError;
 use crate::reader::{self, Reply, SessionEvent, SharedWrite};
-use crate::transport::{LocalTransport, Transport};
+#[cfg(feature = "local")]
+use crate::transport::LocalTransport;
+use crate::transport::Transport;
 
 /// The receiving end of the session's output/event stream.
 ///
@@ -138,6 +143,7 @@ impl Connection {
     /// reporting `colors` and the additive `capabilities` this client
     /// understands, and start the reader. Returns the connection and the event
     /// stream.
+    #[cfg(feature = "local")]
     pub fn open(
         sock: &Path,
         colors: Option<ClientColors>,
@@ -150,6 +156,7 @@ impl Connection {
     /// timeout. Exposed mainly so a caller (or a test) can bound the connect
     /// more tightly than the default [`HANDSHAKE_TIMEOUT`]; `open` is the normal
     /// entry point.
+    #[cfg(feature = "local")]
     pub fn open_with_timeout(
         sock: &Path,
         colors: Option<ClientColors>,
@@ -168,6 +175,7 @@ impl Connection {
     /// Like [`open`](Connection::open) but over an already-connected Unix
     /// socket (used by tests). Equivalent to [`connect`](Connection::connect)
     /// over a [`LocalTransport`].
+    #[cfg(feature = "local")]
     pub fn handshake(
         stream: UnixStream,
         colors: Option<ClientColors>,
@@ -178,6 +186,7 @@ impl Connection {
 
     /// Like [`handshake`](Connection::handshake) but with an explicit
     /// hello-handshake timeout (used by tests that connect a raw socket pair).
+    #[cfg(feature = "local")]
     pub fn handshake_with_timeout(
         stream: UnixStream,
         colors: Option<ClientColors>,
@@ -211,7 +220,7 @@ impl Connection {
     /// never answers the hello surfaces [`ClientError::HandshakeTimeout`] after
     /// the deadline instead of blocking forever
     /// (`rt-review-screen-hangs-on-connecting`).
-    fn connect_with_timeout(
+    pub fn connect_with_timeout(
         transport: Box<dyn Transport>,
         colors: Option<ClientColors>,
         capabilities: &[&str],
@@ -516,6 +525,7 @@ impl Connection {
 /// [`ClientError::HandshakeTimeout`] when it stayed silent past the deadline, and
 /// [`ClientError::UnexpectedEof`] when it dropped the connection before replying
 /// (both of which the caller reads as "not answering").
+#[cfg(feature = "local")]
 pub fn probe_handshake(stream: &UnixStream, timeout: Duration) -> Result<(), ClientError> {
     stream.set_read_timeout(Some(timeout)).map_err(ClientError::Io)?;
     stream.set_write_timeout(Some(timeout)).map_err(ClientError::Io)?;
@@ -575,7 +585,7 @@ fn read_session_hello<R: Read + ?Sized>(stream: &mut R) -> Result<(Vec<String>, 
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "local"))]
 mod tests {
     use super::*;
     use shelbi_core::platform::ipc::{accept_within, UnixListener};

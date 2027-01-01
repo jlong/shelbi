@@ -46,17 +46,19 @@ pub fn raise_file_limit() -> std::io::Result<(u64, u64)> {
         if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        // `rlim_t` is `u64` on every platform shelbi targets (macOS, Linux), so
-        // the limits are read as `u64` directly — no cross-platform cast dance.
-        let prev_soft: u64 = lim.rlim_cur;
-        let hard: u64 = lim.rlim_max;
+        // `rlim_t` is `u64` on 64-bit macOS and Linux but `u32` on 32-bit
+        // Android, so the limits are widened to `u64` (a no-op where they
+        // already are one, hence the allow).
+        #[allow(clippy::unnecessary_cast)]
+        let (prev_soft, hard) = (lim.rlim_cur as u64, lim.rlim_max as u64);
         // Never lower the soft limit; aim for the target but never exceed the
         // hard limit (raising the soft limit above it would be rejected).
         let target = TARGET_SOFT_NOFILE.min(hard).max(prev_soft);
         if target == prev_soft {
             return Ok((prev_soft, prev_soft));
         }
-        lim.rlim_cur = target;
+        // `target` is at most `hard`, which came from an `rlim_t`, so it fits.
+        lim.rlim_cur = target as libc::rlim_t;
         if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) != 0 {
             return Err(std::io::Error::last_os_error());
         }

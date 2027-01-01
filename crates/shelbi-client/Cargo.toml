@@ -10,6 +10,9 @@ description = "Runtime-agnostic client for shelbi session processes (discover, s
 
 [dependencies]
 shelbi-proto = { workspace = true }
+# The portable half (connection, reader, relay channel), which builds for
+# phones; re-exported whole. `local` adds this machine's session sockets.
+shelbi-client-core = { workspace = true, features = ["local"] }
 # The detached-spawn recipe and the session on-disk layout / lifetime lock live
 # here; the client delegates `spawn` to it and reads its `meta.json` + lock for
 # discovery. No tokio — the dependency is plain-threaded like this crate.

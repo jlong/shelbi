@@ -27,6 +27,11 @@
 //!
 //! ## Modules
 //!
+//! The portable modules ([`connect`], [`reader`], [`transport`], [`colors`],
+//! [`error`] and the hub's end of [`relay`]) live in `shelbi-client-core`,
+//! which builds for phones; this crate re-exports them and adds what needs the
+//! machine's own Shelbi home, processes or local sockets.
+//!
 //! - [`discovery`]: enumerate sessions by scanning the sessions directory, and
 //!   reap the directories of dead ones.
 //! - [`spawn`]: launch a detached `shelbi __session` with an explicit
@@ -48,16 +53,15 @@
 //! session-side by `rt-replay`), which a client emulator feeds to end up
 //! identical to the session's.
 
-pub mod colors;
-pub mod connect;
 pub mod control;
 pub mod discovery;
-pub mod error;
-pub mod reader;
 pub mod relay;
 pub mod snapshot;
 pub mod spawn;
-pub mod transport;
+
+// The portable half, built for phones too (see `shelbi-client-core`).
+// Re-exported whole, so these paths name the same items as before the split.
+pub use shelbi_client_core::{colors, connect, error, reader, transport};
 
 pub use connect::{probe_handshake, Connection, SessionEvents};
 pub use control::{fresh_client_id, hostname, retry_through_drain, ControlClient, Notice, Subscription};
