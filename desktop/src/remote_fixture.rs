@@ -824,6 +824,8 @@ fn relay(
         // The fake far panes (none: an older far Shelbi).
         pane,
         simulator,
+        remote: None,
+        refuse_local_sessions: false,
     };
     let root = dir.join("sessions");
     std::thread::spawn(move || {

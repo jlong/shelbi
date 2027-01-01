@@ -1,0 +1,27 @@
+{
+  "type": "hello",
+  "protocols": [
+    1
+  ],
+  "shelbi_version": "0.19.0",
+  "client": "recorded client",
+  "features": [
+    "machine.summary",
+    "projects.list",
+    "needs_you.list",
+    "board.read",
+    "issue.read",
+    "sessions.list",
+    "jobs.list",
+    "review.read",
+    "review.diff",
+    "issues.move",
+    "review.accept",
+    "review.send_back",
+    "issues.add",
+    "issues.edit",
+    "issues.start",
+    "zen.set",
+    "changes.notify"
+  ]
+}

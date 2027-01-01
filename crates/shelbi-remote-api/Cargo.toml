@@ -1,0 +1,16 @@
+[package]
+name = "shelbi-remote-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "The remote API's messages: what a phone (or a remote window) asks a hub, agreed by feature and not by version. Types only, no I/O"
+
+# Builds for phones, like `shelbi-client-core`, which depends on it: serde and
+# `shelbi-proto` (for the session targets a phone attaches to), nothing else.
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+shelbi-proto = { workspace = true }

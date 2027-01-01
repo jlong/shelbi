@@ -61,10 +61,10 @@ pub mod spawn;
 
 // The portable half, built for phones too (see `shelbi-client-core`).
 // Re-exported whole, so these paths name the same items as before the split.
-pub use shelbi_client_core::{colors, connect, error, reader, transport};
+pub use shelbi_client_core::{colors, connect, error, reader, remote, transport};
 
 pub use connect::{probe_handshake, Connection, SessionEvents};
-pub use control::{fresh_client_id, hostname, retry_through_drain, ControlClient, Notice, Subscription};
+pub use control::{fresh_client_id, hostname, retry_through_drain, ControlClient, MutationDone, Notice, Subscription};
 pub use discovery::{
     choose_session, list, probe_reachable, probe_socket, reap_dead, reap_dead_keeping_recent,
     zombies_to_reap, DiscoveredSession, SocketReachability,
@@ -73,8 +73,9 @@ pub use error::ClientError;
 pub use reader::SessionEvent;
 pub use relay::{
     link_lost, serve_relay, serve_relay_with, DropRouter, PaneHandler, QueryHandler, QueryStream, RelayChannel, RelayServices,
-    RelayStream, SessionOpener, SimHandler, SimHost, SimRouter, SimServices,
+    RelayStream, RemoteConn, RemoteHandler, RemoteOutbox, SessionOpener, SimHandler, SimHost, SimRouter, SimServices,
 };
+pub use remote::{CallError, RemoteClient, RemoteEvent, RemoteOpenError};
 pub use snapshot::{snapshot, Snapshot, SnapshotSource};
 pub use spawn::{spawn, spawn_with_exe, ExitRecord, Meta, PaneMeta, SpawnSpec, SpawnedSession};
 pub use transport::{LocalTransport, Transport};

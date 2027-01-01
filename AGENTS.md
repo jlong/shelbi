@@ -20,10 +20,16 @@ a Rust workspace plus a Next.js marketing/docs site.
 - `crates/shelbi-client`: client side of the session protocol (discover, spawn,
   connect, request, stream output and events)
 - `crates/shelbi-client-core`: the part of `shelbi-client` a phone runs
-  (connection, reader, the hub's end of the relay) over any byte stream. Only
-  `shelbi-proto` and `thiserror`; local sockets sit behind its `local` feature.
+  (connection, reader, the hub's end of the relay, the remote API client) over
+  any byte stream. Only `shelbi-proto`, `shelbi-remote-api` and `thiserror`;
+  local sockets sit behind its `local` feature.
   `shelbi-client` re-exports it whole. Check a change to it with
   `scripts/ci/check-phone-crate.sh` (iOS and Android; CI runs it too)
+- `crates/shelbi-remote-api`: the remote API's messages (what Shelbi Remote
+  reads and does on a hub), types only. Agreed by feature, never by version:
+  only add within a feature, and keep each release's recorded answers
+  (`recorded/`, `scripts/release/record-remote-api.sh`). The hub's end is
+  `shelbi-orchestrator`'s `remote_api`
 - `crates/shelbi-term`: toolkit-independent session rendering (emulator,
   scrollback, selection, search, input encoding)
 - `crates/shelbi-app`: shared, toolkit-independent application model (nav,

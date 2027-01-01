@@ -348,6 +348,7 @@ const LINKED: &[&str] = &[
     "shelbi-orchestrator",
     "shelbi-palette",
     "shelbi-proto",
+    "shelbi-remote-api",
     "shelbi-session",
     "shelbi-ssh",
     "shelbi-state",

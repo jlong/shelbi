@@ -1,0 +1,13 @@
+{
+  "type": "reply",
+  "id": 0,
+  "ok": {
+    "answer": "machine_summary",
+    "machine": "devbox",
+    "shelbi_version": "recorded",
+    "daemon_running": true,
+    "projects": 1,
+    "working": 1,
+    "needs_you": 2
+  }
+}

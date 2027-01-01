@@ -1,0 +1,7 @@
+{
+  "type": "request",
+  "id": 1,
+  "call": {
+    "method": "projects"
+  }
+}

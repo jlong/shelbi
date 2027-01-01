@@ -44,8 +44,22 @@
 //!   stream for another of the project's machines goes on through that
 //!   machine's relay (a remote window's second hop).
 //!
-//! It never starts the daemon: `control` and `changes` fail to open while it
-//! is stopped. Not intended for direct use by hand.
+//! - `remote`: the remote API (`shelbi_orchestrator::remote_api`), what a
+//!   phone reads and does on this machine's hub, agreed by feature rather than
+//!   by version. `--device` names the paired phone it serves, so the
+//!   per-device rules in `remote.yaml` apply.
+//!
+//! A relay started with `--device` serves a phone, and offers only what a
+//! phone needs: `remote`, and `session` for the orchestrator and workspace
+//! agents the remote API names to attach to. Everything else (`query`,
+//! `control`, `changes`, `pane`, `drop`, `simulator`, `session`'s other
+//! targets, and the relay's own session list and `Open` by short id) is
+//! refused, so the device limits in `remote.yaml` can't be gone
+//! around through a same-version service they don't cover.
+//!
+//! Opening a service never starts the daemon: `control` and `changes` fail to
+//! open while it is stopped. A remote API write starts it, as the same
+//! `shelbi issue` command would. Not intended for direct use by hand.
 
 use std::io::{stdin, stdout, Read, Write};
 
@@ -53,25 +67,36 @@ use anyhow::Result;
 use clap::Parser;
 use shelbi_client::RelayServices;
 
-/// Arguments for `shelbi relay`. There are none today: the relay serves the one
-/// stdio channel it was started with and discovers sessions from the default
-/// `~/.shelbi/sessions/` root.
+/// Arguments for `shelbi relay`. The relay serves the one stdio channel it was
+/// started with and discovers sessions from the default `~/.shelbi/sessions/`
+/// root.
 #[derive(Debug, Parser)]
-pub struct Args {}
+pub struct Args {
+    /// The paired device this relay serves, by name: what the remote API's
+    /// per-device rules in `remote.yaml` apply to. Set by a phone's
+    /// `authorized_keys` line, never typed; without it the relay serves this
+    /// machine's own user.
+    #[arg(long, hide = true)]
+    pub device: Option<String>,
+}
 
 /// Dispatch `shelbi relay`: serve the relay protocol over stdin/stdout until the
 /// channel closes.
-pub fn run(_args: Args) -> Result<()> {
+pub fn run(args: Args) -> Result<()> {
     let root = shelbi_state::sessions_dir()?;
     remove_old_drops();
     let read: Box<dyn Read + Send> = Box::new(stdin());
     let write: Box<dyn Write + Send> = Box::new(stdout());
-    shelbi_client::serve_relay_with(read, write, &root, services())?;
+    shelbi_client::serve_relay_with(read, write, &root, services(args.device))?;
     Ok(())
 }
 
-/// The services this machine's relay offers.
-fn services() -> RelayServices {
+/// The services this machine's relay offers, to `device` (`None`: this
+/// machine's own user).
+fn services(device: Option<String>) -> RelayServices {
+    if device.is_some() {
+        return phone_services(device);
+    }
     RelayServices {
         // This machine's project source (`shelbi_orchestrator::source::
         // LocalSource`), the code a local window reads its project through,
@@ -89,7 +114,35 @@ fn services() -> RelayServices {
         ),
         // This machine's simulators, for a window on another.
         simulator: Some(shelbi_orchestrator::sim_far::services()),
+        // The remote API, agreed by feature: what a phone reads and does here.
+        remote: Some(shelbi_orchestrator::remote_api::handler(device)),
+        // This machine's own user: every session, by short id.
+        refuse_local_sessions: false,
     }
+}
+
+/// What a relay for a paired device (a phone) offers: the remote API, whose
+/// rules hold it to `remote.yaml`, and the terminals of the agents it names.
+fn phone_services(device: Option<String>) -> RelayServices {
+    RelayServices {
+        session: Some(agents_only(shelbi_orchestrator::session_connect::relay_opener())),
+        remote: Some(shelbi_orchestrator::remote_api::handler(device)),
+        // No session by short id: those reach any terminal on this machine.
+        refuse_local_sessions: true,
+        ..RelayServices::default()
+    }
+}
+
+/// `open`, refusing every target but the ones the remote API's sessions name
+/// to attach to: the orchestrator and a workspace's agent.
+fn agents_only(open: shelbi_client::SessionOpener) -> shelbi_client::SessionOpener {
+    use shelbi_proto::SessionTarget;
+    std::sync::Arc::new(move |project: &str, target: &SessionTarget| match target {
+        SessionTarget::Orchestrator | SessionTarget::Workspace { .. } => open(project, target),
+        _ => Err(shelbi_proto::SessionOpenError::Failed {
+            message: "this device can open only the orchestrator's and the workspaces' agents".into(),
+        }),
+    })
 }
 
 /// Where `drop` saves what is dropped on this machine's terminals from another:
@@ -136,5 +189,31 @@ mod tests {
         env.set("XDG_RUNTIME_DIR", &runtime);
         env.set("TMPDIR", &runtime);
         assert_eq!(drop_dir(), Some(home.join("tmp").join("drops")));
+    }
+
+    #[test]
+    fn a_relay_for_a_device_offers_only_what_a_phone_needs() {
+        let phone = services(Some("phone".into()));
+        assert!(phone.remote.is_some() && phone.session.is_some());
+        assert!(phone.query.is_none() && phone.control_socket.is_none() && phone.hub_socket.is_none());
+        assert!(phone.pane.is_none() && phone.simulator.is_none() && phone.drop.is_none() && phone.drop_dir.is_none());
+        assert!(phone.refuse_local_sessions, "a phone can't list or open sessions by id");
+        assert!(!services(None).refuse_local_sessions, "this machine's own user still can");
+
+        // Its sessions: the agents, nothing else.
+        let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = opened.clone();
+        let open = agents_only(std::sync::Arc::new(move |_: &str, target: &shelbi_proto::SessionTarget| {
+            seen.lock().unwrap().push(target.clone());
+            Err(shelbi_proto::SessionOpenError::Failed { message: "not here".into() })
+        }));
+        use shelbi_proto::SessionTarget;
+        for target in [SessionTarget::Orchestrator, SessionTarget::Workspace { workspace: "alpha".into() }] {
+            assert!(open("web", &target).is_err());
+        }
+        let pane = SessionTarget::Pane { id: "p1".into() };
+        let Err(refused) = open("web", &pane) else { panic!("a pane opened") };
+        assert!(refused.to_wire().contains("only the orchestrator"), "{}", refused.to_wire());
+        assert_eq!(opened.lock().unwrap().len(), 2, "the pane never reached the opener");
     }
 }

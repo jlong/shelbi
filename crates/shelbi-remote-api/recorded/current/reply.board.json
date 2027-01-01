@@ -1,0 +1,53 @@
+{
+  "type": "reply",
+  "id": 0,
+  "ok": {
+    "answer": "board",
+    "project": "web",
+    "columns": [
+      {
+        "id": "backlog",
+        "label": "backlog",
+        "issues": [
+          {
+            "id": "web-3",
+            "title": "Remote clipboard",
+            "revision": {
+              "status": "backlog",
+              "updated_at": "2027-01-01T00:00:01+00:00"
+            }
+          }
+        ]
+      },
+      {
+        "id": "in-progress",
+        "label": "in progress",
+        "issues": [
+          {
+            "id": "web-2",
+            "title": "Idle CPU",
+            "revision": {
+              "status": "in-progress",
+              "updated_at": "2027-01-01T00:00:01+00:00"
+            },
+            "workspace": "alpha"
+          }
+        ]
+      },
+      {
+        "id": "review",
+        "label": "review",
+        "issues": [
+          {
+            "id": "web-1",
+            "title": "Fix the find field",
+            "revision": {
+              "status": "review",
+              "updated_at": "2027-01-01T00:00:01+00:00"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

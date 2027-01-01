@@ -118,6 +118,7 @@ pub mod linear_setup;
 pub mod markdown_edit;
 pub mod nav;
 pub mod new_project;
+pub mod notify;
 pub mod onboarding;
 pub mod orchestrator_switch;
 pub mod opencode_models;

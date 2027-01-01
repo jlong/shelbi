@@ -363,6 +363,22 @@ fn map_to_kind(m: &Mutation) -> Result<(String, String, MutationKind), ExecError
     })
 }
 
+/// Run one of the daemon's mutations, `kind`, on issue `id` of `project`
+/// (this machine's), expecting the issue at `expected`: for a caller that
+/// builds the daemon's request itself (the remote API,
+/// `shelbi_orchestrator::remote_api`). Answers the issue's state right after
+/// and the issue it acted on (for an add, the id it created).
+pub fn mutate_kind(
+    project: &str,
+    id: &str,
+    expected: Option<ExpectedState>,
+    kind: MutationKind,
+) -> Result<shelbi_client::MutationDone, ExecError> {
+    on_local_daemon(|client| {
+        send_mutation_done(client, project, id, expected.clone(), kind.clone(), &mut |_, _| {})
+    })
+}
+
 /// Ensure the daemon, connect, send the mutation, and map the result to an
 /// [`ExecError`]. `Ok` carries the issue's post-change state, when reported.
 fn route(
@@ -437,6 +453,18 @@ fn send_mutation(
     kind: MutationKind,
     on_line: &mut dyn FnMut(Stream, &str),
 ) -> Result<Option<ExpectedState>, ExecError> {
+    send_mutation_done(client, project, id, expected, kind, on_line).map(|done| done.state)
+}
+
+/// [`send_mutation`], answering everything the daemon's `Done` carries.
+fn send_mutation_done(
+    client: &mut ControlClient,
+    project: &str,
+    id: &str,
+    expected: Option<ExpectedState>,
+    kind: MutationKind,
+    on_line: &mut dyn FnMut(Stream, &str),
+) -> Result<shelbi_client::MutationDone, ExecError> {
     // Out-of-date gate (removing-tmux Phase 4f, "Versions and upgrades"): if the
     // daemon answered its hello with a different version than ours, this client
     // is out of date and must NOT send a mutation — it should re-exec / relaunch
@@ -454,7 +482,7 @@ fn send_mutation(
         expected,
         kind,
     };
-    client.mutate(&req, on_line).map_err(map_client_err)
+    client.mutate_done(&req, on_line).map_err(map_client_err)
 }
 
 /// The out-of-date mutation gate: `Some(err)` when `daemon_version` differs

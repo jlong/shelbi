@@ -1,0 +1,14 @@
+{
+  "type": "request",
+  "id": 1,
+  "call": {
+    "method": "accept",
+    "project": "web",
+    "id": "web-1",
+    "head": "0000000000000000000000000000000000000012",
+    "expected": {
+      "status": "review",
+      "updated_at": "2027-01-01T00:00:01+00:00"
+    }
+  }
+}

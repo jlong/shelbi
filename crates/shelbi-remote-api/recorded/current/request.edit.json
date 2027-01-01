@@ -1,0 +1,15 @@
+{
+  "type": "request",
+  "id": 1,
+  "call": {
+    "method": "edit",
+    "project": "web",
+    "id": "web-2",
+    "title": "Idle CPU, fixed",
+    "expect_title": "Idle CPU",
+    "expected": {
+      "status": "in-progress",
+      "updated_at": "2027-01-01T00:00:01+00:00"
+    }
+  }
+}

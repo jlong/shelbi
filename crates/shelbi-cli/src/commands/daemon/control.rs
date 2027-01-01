@@ -785,50 +785,18 @@ fn run_job(origin: u64, req: MutationRequest, state: ControlState, tx: Outbox) {
     let lock = state.issue_lock(&req.project, &req.id);
     let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
 
-    // Expected-state gate: refuse up front if the issue already moved on. A
-    // pure revision bump with an unchanged status on a remote board is a
-    // self-write, not a conflict — see `mutate::is_stale_change`.
-    if let Some(expected) = req.expected.clone() {
-        match mutate::current_state(&req.project, &req.id) {
-            Ok(actual) if mutate::is_stale_change(&req.project, &req.id, &expected, &actual) => {
-                let _ = tx.send(ServerMsg::Failed {
-                    request_id,
-                    error: MutationError::Stale { expected, actual },
-                });
-                return;
-            }
-            Ok(_) => {}
-            Err(e) => {
-                let _ = tx.send(ServerMsg::Failed {
-                    request_id,
-                    error: e.into(),
-                });
-                return;
-            }
-        }
-    }
-
     let mut sink = DaemonSink {
         tx: tx.clone(),
         request_id,
     };
-    // Recheck closure: re-read current state and compare to `expected`,
-    // immediately before the irreversible step `mutate::apply` performs.
-    let project = req.project.clone();
-    let id = req.id.clone();
-    let expected = req.expected.clone();
-    let mut recheck = move || -> Result<(), mutate::MutateError> {
-        let Some(expected) = expected.clone() else {
-            return Ok(());
-        };
-        let actual = mutate::current_state(&project, &id)?;
-        if mutate::is_stale_change(&project, &id, &expected, &actual) {
-            return Err(mutate::MutateError::Stale { expected, actual });
-        }
-        Ok(())
+    // Expected-state gate: refused up front if the issue already moved on,
+    // and rechecked immediately before the irreversible step `mutate::apply`
+    // performs. A pure revision bump with an unchanged status on a remote
+    // board is a self-write, not a conflict: see `mutate::is_stale_change`.
+    let apply = |project: &str, id: &str, kind: &MutationKind, sink: &mut dyn OutputSink, recheck: mutate::Recheck<'_>| {
+        (state.inner.apply)(project, id, kind, sink, recheck)
     };
-
-    match (state.inner.apply)(&req.project, &req.id, &req.kind, &mut sink, &mut recheck) {
+    match mutate::apply_expecting(&req.project, &req.id, req.expected.as_ref(), &req.kind, &mut sink, &apply) {
         Ok(note) => {
             // The requester learns the revision its own change produced, so a
             // follow-up on the same issue isn't refused as stale.

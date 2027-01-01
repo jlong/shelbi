@@ -163,7 +163,7 @@ pub fn execute_merge_action(
     to: &str,
 ) -> Result<Option<ActionOutcome>> {
     let caps = shelbi_state::git_host::for_project(project);
-    let outcome = merge_action(project, project_name, task, task_body, workflow, from, to, &caps)?;
+    let outcome = merge_action(project, project_name, task, task_body, workflow, from, to, &caps, None)?;
     if outcome.is_some() {
         // The first part of the edge: its cleanup runs after the move.
         record_skips(project_name, task, workflow, from, to, &caps);
@@ -183,6 +183,7 @@ fn merge_action(
     from: &str,
     to: &str,
     caps: &Capabilities,
+    reviewed: Option<&str>,
 ) -> Result<Option<ActionOutcome>> {
     if !workflow
         .actions_for_transition(from, to)
@@ -191,15 +192,29 @@ fn merge_action(
         return Ok(None);
     }
     let target = resolve_effective_target(workflow, task, from, to)?;
-    let line = run_action(
-        project,
-        project_name,
-        task,
-        task_body,
-        TransitionAction::Merge,
-        target.as_deref(),
-        caps,
-    )?;
+    let line = match reviewed {
+        // Held to the reviewed commit: the same merge (skipped where the
+        // project can't run it), told which commit it lands.
+        Some(_) => match caps.skips(TransitionAction::Merge) {
+            Some(reason) => format!("skipped:{}", reason.token()),
+            None => merge_line(&actions::merge_reviewed(
+                project,
+                project_name,
+                task,
+                target.as_deref(),
+                reviewed,
+            )?),
+        },
+        None => run_action(
+            project,
+            project_name,
+            task,
+            task_body,
+            TransitionAction::Merge,
+            target.as_deref(),
+            caps,
+        )?,
+    };
     Ok(Some(ActionOutcome {
         action: TransitionAction::Merge,
         line,
@@ -260,6 +275,25 @@ pub fn run_gated_merge(
     to: &str,
     workspace_label: &str,
 ) -> Result<Option<GatedMerge>> {
+    run_gated_merge_reviewed(project, project_name, task, task_body, workflow, from, to, workspace_label, None)
+}
+
+/// [`run_gated_merge`], its merge held to `reviewed`, the commit the person
+/// accepting reviewed ([`actions::merge_reviewed`]). `None`: as
+/// [`run_gated_merge`]. The pre-merge prefix runs as ever: a `push_branch`
+/// that publishes a commit nobody reviewed leaves the merge refused.
+#[allow(clippy::too_many_arguments)]
+pub fn run_gated_merge_reviewed(
+    project: &Project,
+    project_name: &str,
+    task: &Issue,
+    task_body: &str,
+    workflow: &Workflow,
+    from: &str,
+    to: &str,
+    workspace_label: &str,
+    reviewed: Option<&str>,
+) -> Result<Option<GatedMerge>> {
     let edge_actions = workflow.actions_for_transition(from, to);
     let merge_pos = match edge_actions
         .iter()
@@ -307,7 +341,7 @@ pub fn run_gated_merge(
         }
     }
 
-    match merge_action(project, project_name, task, task_body, workflow, from, to, &caps) {
+    match merge_action(project, project_name, task, task_body, workflow, from, to, &caps, reviewed) {
         Ok(Some(outcome)) => {
             let detail = outcome.line.replace('\n', "; ");
             // A skipped merge merged nothing, so nothing says it did.
@@ -830,6 +864,13 @@ fn wait_ready(host: &Host, env: &TransitionEnv<'_>, probe: &str, timeout: Durati
     }
 }
 
+/// A merge's outcome as the action's line: the merge, then each restack.
+fn merge_line(result: &actions::MergeResult) -> String {
+    let mut lines = vec![result.merge.as_line()];
+    lines.extend(result.restacks.iter().map(|r| r.as_line()));
+    lines.join("\n")
+}
+
 /// Dispatch a single [`TransitionAction`] to its [`crate::actions`]
 /// primitive, returning the primitive's one-line result: `skipped:<reason>`
 /// for one the project can't run ([`Capabilities::skips`]), which never
@@ -863,12 +904,7 @@ fn run_action(
             Some(pr) => Ok(pr.to_string()),
             None => Ok("none".to_string()),
         },
-        TransitionAction::Merge => {
-            let result = actions::merge(project, project_name, task, target)?;
-            let mut lines = vec![result.merge.as_line()];
-            lines.extend(result.restacks.iter().map(|r| r.as_line()));
-            Ok(lines.join("\n"))
-        }
+        TransitionAction::Merge => Ok(merge_line(&actions::merge(project, project_name, task, target)?)),
         TransitionAction::DeleteBranch => Ok(actions::delete_branch(project, task)?.as_line()),
         // `restack` isn't a self-contained edge action: it needs the
         // parent branch it's rebasing *from*, which a `from -> to` status

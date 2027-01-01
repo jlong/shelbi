@@ -13,6 +13,7 @@ members = [
     "crates/shelbi-proto",
     "crates/shelbi-client",
     "crates/shelbi-client-core",
+    "crates/shelbi-remote-api",
     "crates/shelbi-term",
     "crates/shelbi-session",
     "crates/shelbi-docs",
@@ -124,6 +125,7 @@ shelbi-app = { path = "crates/shelbi-app" }
 shelbi-proto = { path = "crates/shelbi-proto" }
 shelbi-client = { path = "crates/shelbi-client" }
 shelbi-client-core = { path = "crates/shelbi-client-core" }
+shelbi-remote-api = { path = "crates/shelbi-remote-api" }
 shelbi-term = { path = "crates/shelbi-term" }
 shelbi-session = { path = "crates/shelbi-session" }
 shelbi-docs = { path = "crates/shelbi-docs" }

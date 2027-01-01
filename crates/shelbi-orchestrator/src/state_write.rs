@@ -58,6 +58,7 @@ pub fn apply_with_progress(project: &str, write: &StateWrite, progress: &mut dyn
         // `toggle_zen_mode` keeps its own daemon-version guard; here it asks
         // this daemon about itself, which always matches.
         StateWrite::ToggleZen { source } => shelbi_state::toggle_zen_mode(project, source).map(|_| ()),
+        StateWrite::SetZen { to, expected, source } => return set_zen(project, to, expected, source),
         StateWrite::AppendError { message, source } => {
             shelbi_state::append_error(project, message, source.as_deref())
         }
@@ -68,6 +69,24 @@ pub fn apply_with_progress(project: &str, write: &StateWrite, progress: &mut dyn
         StateWrite::SwitchOrchestrator { .. } | StateWrite::SwitchSession { .. } => unreachable!("handled above"),
     };
     result.map_err(|e| e.to_string())
+}
+
+/// [`StateWrite::SetZen`]: `to` when Zen Mode is `expected`, in one step.
+fn set_zen(project: &str, to: &str, expected: &str, source: &str) -> Result<(), String> {
+    use shelbi_state::{ZenModeState, ZenSet};
+    let mode = |token: &str| {
+        [ZenModeState::Off, ZenModeState::On, ZenModeState::Paused]
+            .into_iter()
+            .find(|m| m.as_str() == token)
+            .ok_or_else(|| format!("`{token}` isn't a Zen Mode"))
+    };
+    let (to, expected) = (mode(to)?, mode(expected)?);
+    match shelbi_state::set_zen_mode_expecting(project, expected, to, source).map_err(|e| e.to_string())? {
+        ZenSet::Changed | ZenSet::Already => Ok(()),
+        ZenSet::Stale(now) => Err(format!(
+            "Zen Mode is {now} now, not {expected}, so it wasn't set to {to}: nothing was changed"
+        )),
+    }
 }
 
 /// The runner kind a [`StateWrite::SwitchOrchestrator`] or
@@ -225,6 +244,24 @@ mod tests {
         assert_eq!(shelbi_state::unread_error_count(PROJECT).unwrap(), 0);
         apply(PROJECT, &StateWrite::ClearErrors).unwrap();
         assert!(shelbi_state::read_errors(PROJECT).unwrap().is_empty());
+    }
+
+    #[test]
+    fn set_zen_sets_only_from_the_mode_it_names() {
+        let _home = HomeGuard::new();
+        let zen = || shelbi_state::read_state(PROJECT).unwrap().zen_mode;
+        let set = |to: &str, expected: &str| {
+            apply(PROJECT, &StateWrite::SetZen { to: to.into(), expected: expected.into(), source: "user:remote".into() })
+        };
+        set("paused", "off").unwrap();
+        assert_eq!(zen(), shelbi_state::ZenModeState::Paused);
+        let err = set("off", "on").unwrap_err();
+        assert_eq!(err, "Zen Mode is paused now, not on, so it wasn't set to off: nothing was changed");
+        assert_eq!(zen(), shelbi_state::ZenModeState::Paused, "a toggle would have turned it on");
+        set("off", "paused").unwrap();
+        assert_eq!(zen(), shelbi_state::ZenModeState::Off);
+        set("off", "on").unwrap();
+        assert!(set("sideways", "off").unwrap_err().contains("isn't a Zen Mode"));
     }
 
     #[test]

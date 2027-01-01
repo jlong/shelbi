@@ -1,0 +1,31 @@
+{
+  "type": "reply",
+  "id": 0,
+  "ok": {
+    "answer": "review",
+    "card": {
+      "id": "web-1",
+      "title": "Fix the find field",
+      "revision": {
+        "status": "review",
+        "updated_at": "2027-01-01T00:00:01+00:00"
+      }
+    },
+    "outcome": "done",
+    "summary": "The heading lands under the find field.",
+    "branch": "jlong/web-1",
+    "pr": {
+      "number": 3180,
+      "url": "https://example.invalid/pull/3180"
+    },
+    "files": [
+      {
+        "path": "src/find.rs",
+        "change": "modified",
+        "added": 1,
+        "removed": 1
+      }
+    ],
+    "head": "0000000000000000000000000000000000000012"
+  }
+}

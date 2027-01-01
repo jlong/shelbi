@@ -1,0 +1,29 @@
+{
+  "type": "reply",
+  "id": 0,
+  "ok": {
+    "answer": "sessions",
+    "sessions": [
+      {
+        "kind": "orchestrator",
+        "name": "Orchestrator",
+        "state": "awaiting_input",
+        "machine": "",
+        "attach": {
+          "kind": "orchestrator"
+        }
+      },
+      {
+        "kind": "workspace",
+        "name": "alpha",
+        "state": "working",
+        "issue": "web-2",
+        "machine": "local",
+        "attach": {
+          "kind": "workspace",
+          "workspace": "alpha"
+        }
+      }
+    ]
+  }
+}

@@ -31,6 +31,10 @@
 //! lists, starts and stops the far machine's simulators, and carries one's
 //! picture down and its touches up, paced to what the link takes.
 //!
+//! **The remote API.** The `remote` service ([`remote`]) carries what a phone
+//! reads and does on this machine's hub, agreed by feature rather than by
+//! version. Like `drop`, it came without a new relay version.
+//!
 //! **Drops.** The `drop` service ([`drops`]) saves files for a session. It came
 //! without a new version: an older relay refuses it as unknown
 //! ([`shelbi_proto::UNKNOWN_SERVICE`]).
@@ -47,9 +51,11 @@ use shelbi_proto::{frame_boundary, ProtoError, RelayFrame, RelaySession};
 
 pub mod drop_cleanup;
 pub mod drops;
+pub mod remote;
 pub mod services;
 pub mod sims;
 
+pub use remote::{RemoteConn, RemoteHandler, RemoteOutbox};
 pub use services::{control_refusal, DropRouter, PaneHandler, QueryHandler, SessionOpener};
 pub use shelbi_client_core::relay::*;
 pub use sims::{SimHandler, SimHost, SimRouter, SimServices};
@@ -111,6 +117,16 @@ pub struct RelayServices {
     /// simulators, and the way to another machine's. The far CLI injects one
     /// backed by `shelbi_orchestrator::sim_far`. `None`: no `simulator`.
     pub simulator: Option<SimServices>,
+    /// Serves the `remote` service: the remote API on this machine's hub
+    /// ([`remote`]). The far CLI injects one backed by
+    /// `shelbi_orchestrator::remote_api`. `None`: no `remote`.
+    pub remote: Option<RemoteHandler>,
+    /// Refuse this machine's sessions by short id: `ListSessions` answers an
+    /// empty list and `Open` an [`RelayFrame::OpenError`]. Set for a relay
+    /// serving a paired device (`shelbi relay --device`), which reaches only
+    /// the terminals the `session` service lets it open. `false` (the
+    /// default): every local session is listed and opens, as it always has.
+    pub refuse_local_sessions: bool,
 }
 
 impl std::fmt::Debug for RelayServices {
@@ -125,6 +141,8 @@ impl std::fmt::Debug for RelayServices {
             .field("session", &self.session.is_some())
             .field("pane", &self.pane.is_some())
             .field("simulator", &self.simulator.is_some())
+            .field("remote", &self.remote.is_some())
+            .field("refuse_local_sessions", &self.refuse_local_sessions)
             .finish()
     }
 }
@@ -194,6 +212,10 @@ pub fn serve_relay_with(
     }
 }
 
+/// Why an `Open` by short id is refused on a relay for a paired device.
+pub const LOCAL_SESSIONS_REFUSED: &str =
+    "this device can't open a session by id: it opens the agents the remote API names";
+
 fn handle_server_frame(
     frame: RelayFrame,
     out: &SharedOut,
@@ -204,8 +226,21 @@ fn handle_server_frame(
     match frame {
         RelayFrame::Hello { .. } => {}
         RelayFrame::ListSessions => {
-            let sessions = discover_sessions(sessions_root);
+            let sessions = if services.refuse_local_sessions {
+                Vec::new()
+            } else {
+                discover_sessions(sessions_root)
+            };
             let _ = send_out(out, &RelayFrame::SessionList { sessions });
+        }
+        RelayFrame::Open { stream, .. } if services.refuse_local_sessions => {
+            let _ = send_out(
+                out,
+                &RelayFrame::OpenError {
+                    stream,
+                    error: LOCAL_SESSIONS_REFUSED.into(),
+                },
+            );
         }
         RelayFrame::Open { stream, short_id } => {
             open_session_stream(stream, &short_id, out, links, sessions_root);

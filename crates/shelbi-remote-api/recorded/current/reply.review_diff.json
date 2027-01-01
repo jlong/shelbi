@@ -1,0 +1,39 @@
+{
+  "type": "reply",
+  "id": 0,
+  "ok": {
+    "answer": "review_diff",
+    "id": "web-1",
+    "files": [
+      {
+        "file": {
+          "path": "src/find.rs",
+          "change": "modified",
+          "added": 1,
+          "removed": 1
+        },
+        "hunks": [
+          {
+            "header": "@@ -1,2 +1,2 @@",
+            "lines": [
+              {
+                "kind": "context",
+                "text": "fn find() {"
+              },
+              {
+                "kind": "removed",
+                "text": "    above();"
+              },
+              {
+                "kind": "added",
+                "text": "    below();"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "omitted": [],
+    "head": "0000000000000000000000000000000000000012"
+  }
+}
