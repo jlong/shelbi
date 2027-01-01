@@ -1,0 +1,31 @@
+{
+  "type": "reply",
+  "id": 0,
+  "ok": {
+    "answer": "needs_you",
+    "items": [
+      {
+        "project": "web",
+        "project_label": "Web",
+        "kind": "question",
+        "target": {
+          "kind": "orchestrator"
+        },
+        "title": "The orchestrator is waiting for you",
+        "body": "Web: it finished a turn and may need an answer."
+      },
+      {
+        "project": "web",
+        "project_label": "Web",
+        "kind": "review",
+        "target": {
+          "kind": "review",
+          "id": "web-1"
+        },
+        "title": "Ready for review: Fix the find field",
+        "body": "Web: web-1 reached review.",
+        "issue": "web-1"
+      }
+    ]
+  }
+}

@@ -48,6 +48,9 @@
 //!   ([`super::sims`]), or another of the project's machines', through its
 //!   own relay.
 //!
+//! - **`remote`**: the remote API ([`super::remote`]), served by a
+//!   [`super::RemoteHandler`] the far CLI injects.
+//!
 //! None of them starts the far daemon: `control` and `changes` connect to its
 //! sockets and fail the open with [`RelayFrame::OpenError`] when it is not
 //! running.
@@ -275,6 +278,10 @@ pub(crate) fn open(
         RelayService::Pane { project } => open_pane(stream, project, services, out, links),
         RelayService::Simulator { project, machine, attach } => {
             super::sims::open(stream, project, machine, attach, services.simulator.clone(), out, links);
+            return;
+        }
+        RelayService::Remote { project } => {
+            super::remote::open(stream, project, services, out, links);
             return;
         }
         RelayService::Unknown => Err(shelbi_proto::UNKNOWN_SERVICE.to_string()),

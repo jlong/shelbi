@@ -2307,8 +2307,10 @@ dependencies = [
 name = "shelbi-client-core"
 version = "0.18.0"
 dependencies = [
+ "serde_json",
  "shelbi-core",
  "shelbi-proto",
+ "shelbi-remote-api",
  "tempfile",
  "thiserror 1.0.69",
 ]
@@ -2367,6 +2369,7 @@ dependencies = [
  "shelbi-core",
  "shelbi-docs",
  "shelbi-proto",
+ "shelbi-remote-api",
  "shelbi-session",
  "shelbi-ssh",
  "shelbi-state",
@@ -2394,6 +2397,15 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "shelbi-remote-api"
+version = "0.18.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "shelbi-proto",
 ]
 
 [[package]]

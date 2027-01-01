@@ -336,7 +336,11 @@ squash-merged pull request, not a direct push.
    newest-first note dated to when the work landed on `main`, folding internal
    refactors into the capability they enabled).
 2. On a branch, bump the Cargo workspace version to the new `VERSION` and include
-   the changelog entry. Open a PR and squash-merge it into `main`.
+   the changelog entry. Then keep this release's remote API answers with
+   `scripts/release/record-remote-api.sh` and commit the
+   `crates/shelbi-remote-api/recorded/<VERSION>/` folder it makes: later clients
+   are tested against it, and `check-version.sh` refuses a tag without it. Open a
+   PR and squash-merge it into `main`.
 3. Sync `main` and confirm the version:
 
    ```bash

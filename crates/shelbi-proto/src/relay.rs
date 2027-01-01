@@ -57,6 +57,14 @@
 //! did too: an older relay answers it with [`UNKNOWN_SERVICE`], which says as
 //! much as a version would.
 //!
+//! ## The remote API
+//!
+//! [`RelayService::Remote`] came without a new version, as `drop` did: an
+//! older relay answers it with [`UNKNOWN_SERVICE`], and the client names the
+//! far Shelbi as too old (`shelbi_remote_api::FIRST_SHELBI_VERSION`). What
+//! rides it is agreed by feature, not by this version
+//! (`shelbi_remote_api`).
+//!
 //! ## Simulators (v4)
 //!
 //! Version 4 adds no frame. It adds the [`RelayService::Simulator`] service:
@@ -221,6 +229,11 @@ pub struct RelaySession {
 ///   `shelbi_app::panes::remote`'s; the relay doesn't look inside them. The
 ///   session itself is then attached through
 ///   [`Session`](RelayService::Session) with [`SessionTarget::Pane`].
+/// - [`Remote`](RelayService::Remote): the remote API, what a phone (or a
+///   remote window) reads and does on this machine's hub. Messages both ways,
+///   framed `[len: u32 BE][json]`, agreed by feature and not by version
+///   (`shelbi_remote_api`). With `project`, the connection may touch only
+///   that project.
 ///
 /// On the wire it is `{"name": "<service>", ...}`. A name this build does not
 /// know decodes as [`Unknown`](RelayService::Unknown), which the relay answers
@@ -278,6 +291,14 @@ pub enum RelayService {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attach: Option<String>,
     },
+    /// The remote API (`shelbi_remote_api`). Came without a new relay
+    /// version: an older relay answers [`UNKNOWN_SERVICE`].
+    Remote {
+        /// The one project the connection may touch (a remote window's).
+        /// `None`: every project on the machine (a phone's).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+    },
     /// A service this build does not know (a newer client's).
     #[serde(other)]
     Unknown,
@@ -294,6 +315,7 @@ impl RelayService {
             RelayService::Session { .. } => "session",
             RelayService::Pane { .. } => "pane",
             RelayService::Simulator { .. } => "simulator",
+            RelayService::Remote { .. } => "remote",
             RelayService::Unknown => "unknown",
         }
     }
@@ -721,6 +743,16 @@ mod tests {
             stream: 10,
             service: RelayService::Changes {
                 project: "demo".into(),
+            },
+        });
+        roundtrip(RelayFrame::OpenService {
+            stream: 11,
+            service: RelayService::Remote { project: None },
+        });
+        roundtrip(RelayFrame::OpenService {
+            stream: 12,
+            service: RelayService::Remote {
+                project: Some("demo".into()),
             },
         });
         roundtrip(RelayFrame::Opened { stream: 7 });

@@ -374,6 +374,19 @@ pub(crate) fn remote_diff_session_command(
 /// hand move runs it: its `run:` commands (a deploy) gate the move, and its git
 /// actions are the returned cleanup.
 pub fn approve_review_task(project_name: &str, task_id: &str) -> Result<AcceptCleanup> {
+    approve_reviewed_task(project_name, task_id, None)
+}
+
+/// [`approve_review_task`], the merge held to `reviewed`, the commit the person
+/// accepting reviewed ([`crate::actions::merge_reviewed`]): a PR merges only at
+/// that head, a branch merged with git only when it is at that commit. `None`:
+/// as [`approve_review_task`]. An accept edge that doesn't merge (an issue that
+/// hands off a result, with no branch) has nothing to hold, and runs as ever.
+pub fn approve_reviewed_task(
+    project_name: &str,
+    task_id: &str,
+    reviewed: Option<&str>,
+) -> Result<AcceptCleanup> {
     let project = shelbi_state::load_project(project_name)?;
     let store = shelbi_state::resolve_issue_store(project_name, &project.issue_tracker)?;
     let tf = store
@@ -401,7 +414,7 @@ pub fn approve_review_task(project_name: &str, task_id: &str) -> Result<AcceptCl
         .assigned_to
         .clone()
         .unwrap_or_else(|| "board".to_string());
-    let merged = crate::transition::run_gated_merge(
+    let merged = crate::transition::run_gated_merge_reviewed(
         &project,
         project_name,
         &tf.task,
@@ -410,6 +423,7 @@ pub fn approve_review_task(project_name: &str, task_id: &str) -> Result<AcceptCl
         &from_status,
         &to_status,
         &ws_label,
+        reviewed,
     )?;
 
     // A non-merge terminal edge's `run:` commands gate the move like a merge:

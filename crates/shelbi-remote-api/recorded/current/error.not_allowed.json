@@ -1,0 +1,14 @@
+{
+  "type": "reply",
+  "id": 0,
+  "error": {
+    "kind": "feature_missing",
+    "message": "This device isn't allowed to do this on devbox.",
+    "missing": {
+      "feature": "zen.set",
+      "reason": "not_allowed",
+      "machine": "devbox",
+      "shelbi_version": "0.18.0"
+    }
+  }
+}

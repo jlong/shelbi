@@ -1,0 +1,14 @@
+{
+  "type": "reply",
+  "id": 0,
+  "error": {
+    "kind": "feature_missing",
+    "message": "This is turned off in Shelbi on devbox.",
+    "missing": {
+      "feature": "review.diff",
+      "reason": "turned_off",
+      "machine": "devbox",
+      "shelbi_version": "0.18.0"
+    }
+  }
+}

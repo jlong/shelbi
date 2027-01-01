@@ -1,0 +1,18 @@
+{
+  "type": "reply",
+  "id": 0,
+  "ok": {
+    "answer": "projects",
+    "projects": [
+      {
+        "name": "web",
+        "label": "Web",
+        "zen": "off",
+        "working": 1,
+        "needs_you": 2,
+        "in_review": 1,
+        "running_jobs": 1
+      }
+    ]
+  }
+}

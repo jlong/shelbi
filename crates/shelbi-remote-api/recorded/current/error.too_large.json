@@ -1,0 +1,8 @@
+{
+  "type": "reply",
+  "id": 0,
+  "error": {
+    "kind": "too_large",
+    "message": "Shelbi's answer is too large to send (1 MB; the most it sends is 1 MB)."
+  }
+}

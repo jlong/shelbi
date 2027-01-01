@@ -248,6 +248,40 @@ fn change_note(store: &dyn IssueStore, project: &str, id: &str, verb: &str) -> C
     }
 }
 
+/// How the daemon runs one mutation: [`apply`]'s signature, so a test can
+/// stand in for it.
+pub type ApplyFn<'a> = &'a dyn Fn(&str, &str, &MutationKind, &mut dyn OutputSink, Recheck<'_>) -> Result<ChangeNote, MutateError>;
+
+/// Run one mutation behind the daemon's expected-state gate: refused as
+/// [`MutateError::Stale`] up front when issue `id` already moved on from
+/// `expected` ([`is_stale_change`]), and again by the recheck `apply` makes
+/// right before its irreversible step. `None` expects nothing. The daemon's
+/// control socket runs every mutation through this, under its per-issue lock.
+pub fn apply_expecting(
+    project: &str,
+    id: &str,
+    expected: Option<&ExpectedState>,
+    kind: &MutationKind,
+    sink: &mut dyn OutputSink,
+    apply: ApplyFn<'_>,
+) -> Result<ChangeNote, MutateError> {
+    let stale = |expected: &ExpectedState| -> Result<(), MutateError> {
+        let actual = current_state(project, id)?;
+        if is_stale_change(project, id, expected, &actual) {
+            return Err(MutateError::Stale {
+                expected: expected.clone(),
+                actual,
+            });
+        }
+        Ok(())
+    };
+    if let Some(expected) = expected {
+        stale(expected)?;
+    }
+    let mut recheck = || expected.map_or(Ok(()), stale);
+    apply(project, id, kind, sink, &mut recheck)
+}
+
 /// Run a mutation and return the change to announce. Dispatches by
 /// [`MutationKind`]; `recheck` is invoked immediately before any irreversible
 /// step (see the module docs). The issue id (and project) are the enclosing
@@ -344,8 +378,12 @@ pub fn apply(
                 }
             }
         }
-        MutationKind::Approve => {
-            apply_approve(project, id, sink, recheck)?;
+        MutationKind::Approve | MutationKind::ApproveReviewed { .. } => {
+            let reviewed = match kind {
+                MutationKind::ApproveReviewed { head } => Some(head.as_str()),
+                _ => None,
+            };
+            apply_approve(project, id, reviewed, sink, recheck)?;
             let store = issue_store(project)?;
             Ok(change_note(store.as_ref(), project, id, kind.verb()))
         }
@@ -615,12 +653,14 @@ fn apply_unassign(
 fn apply_approve(
     project: &str,
     id: &str,
+    reviewed: Option<&str>,
     sink: &mut dyn OutputSink,
     recheck: Recheck<'_>,
 ) -> Result<(), MutateError> {
     // The accept runs a gated merge (irreversible); recheck immediately before.
     recheck()?;
-    let cleanup = crate::review_ui::approve_review_task(project, id).map_err(MutateError::backend)?;
+    let cleanup =
+        crate::review_ui::approve_reviewed_task(project, id, reviewed).map_err(MutateError::backend)?;
     sink.out(&format!("✓ {id} approved"));
     // The merge and the move have landed: the reply goes out now, so the client
     // that asked (a review waiting to close) isn't held up by the branch delete

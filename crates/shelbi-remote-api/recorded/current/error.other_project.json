@@ -1,0 +1,8 @@
+{
+  "type": "reply",
+  "id": 0,
+  "error": {
+    "kind": "not_allowed",
+    "message": "This connection is for project `web`, not `theirs`."
+  }
+}

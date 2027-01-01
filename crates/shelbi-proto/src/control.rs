@@ -109,7 +109,13 @@ use crate::error::ProtoError;
 ///
 /// v16 adds `fresh` to [`MutationKind::Resume`]: `shelbi issue resume --fresh`
 /// relaunches the worker in a new conversation.
-pub const CONTROL_PROTOCOL_VERSION: u32 = 16;
+///
+/// v17 adds, for the remote API (`shelbi_orchestrator::remote_api`):
+/// [`StateWrite::SetZen`], set Zen Mode to one mode when it is another, in one
+/// step, where two phones' toggles at once could undo each other; and
+/// [`MutationKind::ApproveReviewed`], an accept whose merge lands only the
+/// commit that was reviewed.
+pub const CONTROL_PROTOCOL_VERSION: u32 = 17;
 
 /// The [`ServerMsg::Line`] a [`ReviewSessionOp::Bump`] sends before its
 /// `Done` when the swap waits for the workspace's agent to finish its turn.
@@ -317,6 +323,15 @@ pub enum MutationKind {
     Add(Box<AddSpec>),
     Edit(Box<EditSpec>),
     Approve,
+    /// [`MutationKind::Approve`], its merge held to `head`, the commit the
+    /// person accepting reviewed: a pull request is merged with
+    /// `--match-head-commit head`, and a branch merged with git is refused
+    /// unless it is at `head`. Sent by the remote API, whose accept names the
+    /// head its review was read at; a person's own accept (the TUI, the
+    /// desktop app, the CLI) sends `Approve`.
+    ApproveReviewed {
+        head: String,
+    },
     Reject {
         reason: String,
     },
@@ -364,7 +379,7 @@ impl MutationKind {
             MutationKind::Unassign => "unassign",
             MutationKind::Add(_) => "add",
             MutationKind::Edit(_) => "edit",
-            MutationKind::Approve => "approve",
+            MutationKind::Approve | MutationKind::ApproveReviewed { .. } => "approve",
             MutationKind::Reject { .. } => "reject",
             MutationKind::Prioritize { .. } => "prioritize",
             MutationKind::Delete => "delete",
@@ -563,6 +578,15 @@ pub enum StateWrite {
     /// Flip Zen Mode (`state.json`) and log the change; `source` is the
     /// event's actor (`user:palette`).
     ToggleZen { source: String },
+    /// Set Zen Mode (`state.json`) to `to` if it is `expected` now, in one
+    /// step, and log the change (protocol v17). Modes are `state.json`'s
+    /// tokens: `off`, `on`, `paused`. Already at `to` succeeds; another mode
+    /// than `expected` fails, changing nothing.
+    SetZen {
+        to: String,
+        expected: String,
+        source: String,
+    },
     /// Append an entry to the project's error log.
     AppendError {
         message: String,
@@ -665,7 +689,7 @@ impl StateWrite {
         match self {
             StateWrite::SetWorkspaceFilter { .. } => "workspace-filter",
             StateWrite::SetColumnOverride { .. } => "column-override",
-            StateWrite::ToggleZen { .. } => "zen",
+            StateWrite::ToggleZen { .. } | StateWrite::SetZen { .. } => "zen",
             StateWrite::AppendError { .. } => "append-error",
             StateWrite::ClearErrors => "clear-errors",
             StateWrite::MarkErrorsRead => "mark-errors-read",
@@ -1199,6 +1223,11 @@ mod tests {
             },
             StateWrite::ToggleZen {
                 source: "user:palette".into(),
+            },
+            StateWrite::SetZen {
+                to: "off".into(),
+                expected: "paused".into(),
+                source: "user:remote".into(),
             },
             StateWrite::AppendError {
                 message: "Zen toggle failed: x".into(),

@@ -136,13 +136,17 @@ impl Harness {
     }
 
     fn start_relay_with(&mut self, ka: Keepalive) -> RelayChannel {
+        self.start_relay_serving(ka, shelbi_client::RelayServices::default())
+    }
+
+    fn start_relay_serving(&mut self, ka: Keepalive, services: shelbi_client::RelayServices) -> RelayChannel {
         let (hub, relay) = UnixStream::pair().unwrap();
         let root = self.sessions_root.clone();
         let relay_read = relay.try_clone().unwrap();
         // The relay thread is detached: it exits when the channel's socket
         // closes, and otherwise leaks harmlessly until the test process exits.
         std::thread::spawn(move || {
-            let _ = shelbi_client::serve_relay(Box::new(relay_read), Box::new(relay), &root);
+            let _ = shelbi_client::serve_relay_with(Box::new(relay_read), Box::new(relay), &root, services);
         });
         let hub_read = hub.try_clone().unwrap();
         RelayChannel::with_keepalive(Box::new(hub_read), Box::new(hub), ka).expect("relay channel")
@@ -253,6 +257,41 @@ fn the_program_in_front_is_pushed_through_the_relay() {
     front(Some("sleep"));
     conn.input(b"\x03").unwrap();
     front(None);
+}
+
+/// A relay serving a paired device (`refuse_local_sessions`, as `shelbi relay
+/// --device` sets it) lists no session and opens none by short id, while one
+/// for this machine's own user, over the same sessions, does both.
+#[test]
+fn a_relay_for_a_device_neither_lists_nor_opens_sessions_by_id() {
+    let _g = serial();
+    let mut h = Harness::new();
+    h.start_session("demo/ws/a", 80, 24, sh_c(ECHO_IDLE));
+
+    let own = h.start_relay();
+    let listed = own.list_sessions().expect("list sessions");
+    assert_eq!(listed.len(), 1, "this machine's own user sees the session: {listed:?}");
+    let short = listed[0].short_id.clone();
+    let (conn, _events) = connect(&own, &short);
+    conn.snapshot(None).expect("the session answers over the relay");
+
+    let device = h.start_relay_serving(
+        Keepalive::default(),
+        shelbi_client::RelayServices {
+            refuse_local_sessions: true,
+            ..Default::default()
+        },
+    );
+    assert!(device.list_sessions().expect("a list, empty").is_empty(), "a device is shown no session");
+    match device.open(&short) {
+        Err(ClientError::Relay(why)) => {
+            assert_eq!(why, shelbi_client::relay::LOCAL_SESSIONS_REFUSED);
+        }
+        Err(other) => panic!("refused for the wrong reason: {other:?}"),
+        Ok(_) => panic!("a device opened a session by id"),
+    }
+    // The channel stays up after the refusal.
+    assert!(device.list_sessions().expect("still answering").is_empty());
 }
 
 #[test]

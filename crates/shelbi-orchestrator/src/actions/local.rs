@@ -21,7 +21,7 @@
 use shelbi_core::{validate_branch, Error, Host, Issue, MergeStrategy, Project, Result};
 
 use super::{
-    checked_landing, is_ancestor, merge_into_worktree, rev_parse_commit, run_capture_stdout,
+    check_reviewed, checked_landing, is_ancestor, merge_into_worktree, reviewed_landing, rev_parse_commit, run_capture_stdout,
     run_in_dir, run_or_command_err, tree_of, unique_temp_worktree_path, workspace_holding_branch,
     worktree_head, HubMerge, RestackOutcome,
 };
@@ -44,6 +44,7 @@ fn heads(branch: &str) -> String {
 ///
 /// Under a `pin` it merges the commit compared with the pin, and a branch that
 /// has to be rebased first is rebased only for the merge: its ref stays.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn merge(
     host: &Host,
     wt: &str,
@@ -52,6 +53,7 @@ pub(super) fn merge(
     strategy: MergeStrategy,
     task_id: &str,
     pin: Option<&GitLandingPin>,
+    reviewed: Option<&str>,
 ) -> Result<HubMerge> {
     let Some(branch_tip) = rev_parse_commit(host, wt, &heads(branch))? else {
         return Err(Error::Other(format!(
@@ -65,8 +67,18 @@ pub(super) fn merge(
         )));
     };
 
+    // Held to the reviewed commit: the tip read once above is the one checked
+    // and the one merged.
+    if let Some(reviewed) = reviewed {
+        check_reviewed(branch, &branch_tip, reviewed)?;
+    }
     let source = if let Some(pin) = pin {
         match checked_landing(host, wt, branch, &branch_tip, target, &target_tip, task_id, pin)? {
+            Some(source) => source,
+            None => return Ok(HubMerge::AlreadyIntegrated),
+        }
+    } else if reviewed.is_some() {
+        match reviewed_landing(host, wt, branch, &branch_tip, target, &target_tip, task_id)? {
             Some(source) => source,
             None => return Ok(HubMerge::AlreadyIntegrated),
         }

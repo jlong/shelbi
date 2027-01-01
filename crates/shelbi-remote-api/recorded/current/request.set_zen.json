@@ -1,0 +1,10 @@
+{
+  "type": "request",
+  "id": 1,
+  "call": {
+    "method": "set_zen",
+    "project": "web",
+    "to": "on",
+    "expected": "off"
+  }
+}

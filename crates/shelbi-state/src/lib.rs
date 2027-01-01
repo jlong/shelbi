@@ -3101,6 +3101,46 @@ pub fn toggle_zen_mode(project: &str, source: &str) -> Result<ZenModeState> {
     Ok(target)
 }
 
+/// What [`set_zen_mode_expecting`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZenSet {
+    /// It was `expected`, and is now the target.
+    Changed,
+    /// It was already the target: nothing to do.
+    Already,
+    /// It was neither `expected` nor the target, so nothing changed: it is
+    /// this.
+    Stale(ZenModeState),
+}
+
+/// Set `project`'s Zen Mode to `target` if it is `expected` now, in one step
+/// under `state.json`'s lock, so two writers at once can't undo each other
+/// (as two toggles can). Already at `target` is a success. Logs the change as
+/// [`set_zen_mode`] does, with `source` as its actor.
+pub fn set_zen_mode_expecting(
+    project: &str,
+    expected: ZenModeState,
+    target: ZenModeState,
+    source: &str,
+) -> Result<ZenSet> {
+    hub_version::ensure_daemon_matches_for_mutation()?;
+    let outcome = update_state(project, |state| {
+        let now = state.zen_mode;
+        Ok(if now == target {
+            ZenSet::Already
+        } else if now != expected {
+            ZenSet::Stale(now)
+        } else {
+            state.zen_mode = target;
+            ZenSet::Changed
+        })
+    })?;
+    if outcome == ZenSet::Changed {
+        let _ = append_zen_mode_event(project, expected.as_str(), target.as_str(), source);
+    }
+    Ok(outcome)
+}
+
 // ---------------------------------------------------------------------------
 // Agent markdown files
 
@@ -6736,6 +6776,44 @@ mod tests {
             !log.contains("project=bravo mode=zen"),
             "no bravo-scoped zen line should exist; got: {log}"
         );
+        std::env::remove_var("SHELBI_HOME");
+    }
+
+    #[test]
+    fn set_zen_mode_expecting_sets_only_from_what_was_seen() {
+        use ZenModeState::{Off, On, Paused};
+        let _g = TEST_LOCK.lock().unwrap();
+        let home = fresh_home();
+        std::env::set_var("SHELBI_HOME", &home);
+        let at = |mode| {
+            write_state("p", &State { zen_mode: mode, ..State::default() }).unwrap();
+        };
+
+        // Off from each mode, seen as it is.
+        for from in [On, Paused] {
+            at(from);
+            assert_eq!(set_zen_mode_expecting("p", from, Off, "user:remote").unwrap(), ZenSet::Changed);
+            assert_eq!(read_state("p").unwrap().zen_mode, Off, "off from {from:?}");
+        }
+        assert_eq!(set_zen_mode_expecting("p", On, Off, "user:remote").unwrap(), ZenSet::Already);
+
+        // Paused seen as on is stale: nothing changes.
+        at(Paused);
+        assert_eq!(set_zen_mode_expecting("p", On, Off, "user:remote").unwrap(), ZenSet::Stale(Paused));
+        assert_eq!(read_state("p").unwrap().zen_mode, Paused);
+
+        // Two writers at once, both turning it off: off, whatever the order.
+        at(On);
+        let writers: Vec<_> = (0..8)
+            .map(|_| std::thread::spawn(|| set_zen_mode_expecting("p", On, Off, "user:remote").unwrap()))
+            .collect();
+        let outcomes: Vec<ZenSet> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+        assert_eq!(outcomes.iter().filter(|o| **o == ZenSet::Changed).count(), 1, "{outcomes:?}");
+        assert!(outcomes.iter().all(|o| matches!(o, ZenSet::Changed | ZenSet::Already)), "{outcomes:?}");
+        assert_eq!(read_state("p").unwrap().zen_mode, Off);
+
+        let log = std::fs::read_to_string(events_log_path().unwrap()).unwrap();
+        assert_eq!(log.matches("project=p mode=zen on -> off reason=user:remote").count(), 2, "{log}");
         std::env::remove_var("SHELBI_HOME");
     }
 

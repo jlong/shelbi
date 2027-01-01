@@ -670,8 +670,32 @@ pub fn merge(
     task: &Issue,
     target_override: Option<&str>,
 ) -> Result<MergeResult> {
+    merge_reviewed(project, project_name, task, target_override, None)
+}
+
+/// [`merge`], held to `reviewed` when it is given: the commit the person
+/// accepting reviewed, which is the only one it lands. A pull request is
+/// merged with `gh pr merge --match-head-commit <reviewed>`, so GitHub refuses
+/// it if the head moved, however late. A branch merged with git is read once,
+/// refused unless it is at `reviewed`, and merged by that commit, so nothing
+/// fetched meanwhile can join it (a branch that doesn't descend from the
+/// target is rebased for the merge only, and stays as it is on origin).
+pub fn merge_reviewed(
+    project: &Project,
+    project_name: &str,
+    task: &Issue,
+    target_override: Option<&str>,
+    reviewed: Option<&str>,
+) -> Result<MergeResult> {
     crate::git::require_git(project)?;
     let branch = require_branch(task)?;
+    if reviewed.is_some_and(|head| head.trim().is_empty()) {
+        return Err(Error::Other(format!(
+            "`{}` can't be accepted: the commit that was reviewed isn't known, so what would \
+             merge can't be checked against it",
+            task.id
+        )));
+    }
     let strategy = require_supported_strategy(project.merge_strategy())?;
     let target = match target_override {
         Some(t) => t.to_string(),
@@ -696,9 +720,9 @@ pub fn merge(
         let pin = crate::zen_flow::git_landing_pin(project, task)?;
         let pin = pin.as_ref();
         let merged = if hosting.has_origin() {
-            merge_via_origin(&host, &wt, &branch, &target, strategy, &task.id, pin)?
+            merge_via_origin(&host, &wt, &branch, &target, strategy, &task.id, pin, reviewed)?
         } else {
-            local::merge(&host, &wt, &branch, &target, strategy, &task.id, pin)?
+            local::merge(&host, &wt, &branch, &target, strategy, &task.id, pin, reviewed)?
         };
         let outcome = match merged {
             HubMerge::Merged(sha) => MergeOutcome::HubSide { sha, target: target.clone() },
@@ -715,9 +739,16 @@ pub fn merge(
         // A Zen-flowed task lands only the commit CI graded, on the base it was
         // graded against. Checked first: a refusal must leave the PR alone.
         let pin = crate::zen_flow::landing_pin(project, task, &host, &wt, Some(pr))?;
+        // Zen pins the head CI graded; a review, the one it read. Both must be
+        // the same commit for either to hold.
+        if let (Some(pin), Some(reviewed)) = (&pin, reviewed) {
+            if pin.integration_sha != reviewed {
+                return Err(moved_after_review(&branch, reviewed, &pin.integration_sha));
+            }
+        }
         refuse_empty_pr(project, project_name, task, &host, &wt, pr)?;
         let pr_base = lookup_pr_base(&host, &wt, pr)?;
-        let sha = merge_via_pr(&host, &wt, pr, strategy, pin.as_ref())?;
+        let sha = merge_via_pr(&host, &wt, pr, strategy, pin.as_ref(), reviewed)?;
         crate::pr_record::note_finished(project, pr, Some(&branch), PrState::Merged);
         (MergeOutcome::ViaPr { pr, sha }, pr_base)
     } else if let Some(merged) = lookup_merged_pr(&host, &wt, &branch)? {
@@ -751,7 +782,11 @@ pub fn merge(
         // A Zen flow lands through its PR, so a flow that reached this point
         // has lost it. Integrating the branch here would skip every pin.
         crate::zen_flow::landing_pin(project, task, &host, &wt, None)?;
-        match merge_hub_side(&host, &wt, &branch, &target, strategy, &task.id)? {
+        let merged = match reviewed {
+            None => merge_hub_side(&host, &wt, &branch, &target, strategy, &task.id)?,
+            Some(_) => merge_via_origin(&host, &wt, &branch, &target, strategy, &task.id, None, reviewed)?,
+        };
+        match merged {
             HubMerge::Merged(sha) => (
                 MergeOutcome::HubSide {
                     sha,
@@ -1249,7 +1284,33 @@ pub fn merge_pr(
     pr: u64,
     strategy: MergeStrategy,
 ) -> Result<Option<String>> {
-    merge_via_pr(host, wt, pr, strategy, None)
+    merge_via_pr(host, wt, pr, strategy, None, None)
+}
+
+/// Why a merge held to the reviewed commit `reviewed` is refused: `branch` is
+/// at `now`.
+fn moved_after_review(branch: &str, reviewed: &str, now: &str) -> Error {
+    Error::Other(format!(
+        "branch `{branch}` moved after it was reviewed: the review read {}, and the branch is \
+         now at {}. Review it again before accepting",
+        short_sha(reviewed),
+        short_sha(now)
+    ))
+}
+
+/// The first 12 characters of a commit id, for a person to read.
+fn short_sha(sha: &str) -> &str {
+    sha.get(..12).unwrap_or(sha)
+}
+
+/// Refuse unless `tip`, the commit about to be merged from `branch`, is
+/// `reviewed`, the one the person accepting reviewed.
+pub(crate) fn check_reviewed(branch: &str, tip: &str, reviewed: &str) -> Result<()> {
+    if tip == reviewed {
+        Ok(())
+    } else {
+        Err(moved_after_review(branch, reviewed, tip))
+    }
 }
 
 /// Unique-per-call `$TMPDIR` path for a throwaway git worktree. The
@@ -1300,6 +1361,7 @@ fn merge_via_pr(
     pr: u64,
     strategy: MergeStrategy,
     pin: Option<&crate::zen_flow::LandingPin>,
+    reviewed: Option<&str>,
 ) -> Result<Option<String>> {
     let repo = pin.map(|p| p.repository.as_str());
     // Pin the squash commit's title to the PR title so a bounce-and-rework
@@ -1310,7 +1372,9 @@ fn merge_via_pr(
         MergeStrategy::Squash => Some(squash_merge_subject(&pr_title(host, wt, pr, repo)?, pr)),
         _ => None,
     };
-    let head = pin.map(|p| p.integration_sha.as_str());
+    // GitHub refuses the merge unless the head is this commit: the one Zen's
+    // CI graded, or the one reviewed (the caller made sure they agree).
+    let head = reviewed.or(pin.map(|p| p.integration_sha.as_str()));
     let out = gh_pr_merge(host, wt, pr, strategy, repo, subject.as_deref(), head)?;
     if !out.status.success() {
         return Err(Error::Command {
@@ -1380,13 +1444,15 @@ fn merge_hub_side(
     strategy: MergeStrategy,
     task_id: &str,
 ) -> Result<HubMerge> {
-    merge_via_origin(host, wt, branch, target, strategy, task_id, None)
+    merge_via_origin(host, wt, branch, target, strategy, task_id, None, None)
 }
 
-/// [`merge_hub_side`], held to `pin` when there is one. Then the tips are read
-/// once after the fetch, and the commits compared with the pin are the ones
-/// merged, whatever else fetches meanwhile. A branch that has to be rebased is
-/// rebased only for the merge, and stays as it is on origin.
+/// [`merge_hub_side`], held to `pin` and to the `reviewed` commit when there
+/// are. Then the tips are read once after the fetch, and the commits compared
+/// with them are the ones merged, whatever else fetches meanwhile. A branch
+/// that has to be rebased is rebased only for the merge, and stays as it is on
+/// origin.
+#[allow(clippy::too_many_arguments)]
 fn merge_via_origin(
     host: &Host,
     wt: &str,
@@ -1395,6 +1461,7 @@ fn merge_via_origin(
     strategy: MergeStrategy,
     task_id: &str,
     pin: Option<&GitLandingPin>,
+    reviewed: Option<&str>,
 ) -> Result<HubMerge> {
     // Probe `origin` for the branch *before* fetching so we can surface
     // the workflow-contract violation directly. A bare `git fetch
@@ -1408,13 +1475,20 @@ fn merge_via_origin(
         )));
     }
 
-    if let Some(pin) = pin {
+    if pin.is_some() || reviewed.is_some() {
         let (branch_tip, target_tip) = fetch_tips(host, wt, branch, target)?;
-        let source =
-            checked_landing(host, wt, branch, &branch_tip, target, &target_tip, task_id, pin)?;
+        if let Some(reviewed) = reviewed {
+            check_reviewed(branch, &branch_tip, reviewed)?;
+        }
+        let source = match pin {
+            Some(pin) => {
+                checked_landing(host, wt, branch, &branch_tip, target, &target_tip, task_id, pin)?
+            }
+            None => reviewed_landing(host, wt, branch, &branch_tip, target, &target_tip, task_id)?,
+        };
         return match source {
             Some(source) => merge_tips_and_push(
-                host, wt, &source, &target_tip, branch, target, strategy, task_id, Some(pin),
+                host, wt, &source, &target_tip, branch, target, strategy, task_id, pin,
             ),
             None => Ok(HubMerge::AlreadyIntegrated),
         };
@@ -1517,6 +1591,30 @@ fn checked_landing(
     }
     pin.check_target(target, target_tip)?;
     if nothing_to_merge || is_ancestor(host, wt, target_tip, branch_tip)? {
+        return Ok(Some(branch_tip.to_string()));
+    }
+    local::rebase_detached(host, wt, branch, branch_tip, target, target_tip, task_id).map(Some)
+}
+
+/// The commit to merge for a branch held to the reviewed commit `branch_tip`
+/// (already checked) into `target_tip`: the tip itself, or a rebase of it when
+/// it doesn't descend from the target. `None` when its work is on the target
+/// already. Nothing here moves a branch.
+fn reviewed_landing(
+    host: &Host,
+    wt: &str,
+    branch: &str,
+    branch_tip: &str,
+    target: &str,
+    target_tip: &str,
+    task_id: &str,
+) -> Result<Option<String>> {
+    if is_ancestor(host, wt, branch_tip, target_tip)?
+        || local::content_already_in(host, wt, branch_tip, target_tip)
+    {
+        return Ok(None);
+    }
+    if is_ancestor(host, wt, target_tip, branch_tip)? {
         return Ok(Some(branch_tip.to_string()));
     }
     local::rebase_detached(host, wt, branch, branch_tip, target, target_tip, task_id).map(Some)
@@ -5068,6 +5166,210 @@ exit 0
             ],
         );
         assert!(is_ancestor.is_ok(), "{is_ancestor:?}");
+    }
+
+    // --- merge held to the reviewed commit (remote API accept) ------------
+
+    /// `origin/<branch>`'s commit in `local`, fetched first.
+    fn origin_tip(local: &std::path::Path, branch: &str) -> String {
+        run_git(local, &["fetch", "-q", "origin"]);
+        let wt = local.to_string_lossy().into_owned();
+        run_capture_stdout(&Host::Local, &wt, &["git", "rev-parse", &format!("origin/{branch}")])
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+
+    /// Push a commit nobody reviewed onto `parent`, as someone working from
+    /// another machine would. Returns the branch's new tip.
+    fn push_unseen_commit(local: &std::path::Path) -> String {
+        run_git(local, &["checkout", "-q", "parent"]);
+        std::fs::write(local.join("unseen.txt"), "pushed after the review\n").unwrap();
+        run_git(local, &["add", "unseen.txt"]);
+        run_git(local, &["commit", "-q", "-m", "unseen work"]);
+        run_git(local, &["push", "-q", "origin", "parent"]);
+        run_git(local, &["checkout", "-q", "main"]);
+        origin_tip(local, "parent")
+    }
+
+    #[test]
+    fn a_reviewed_pr_merges_only_at_the_head_that_was_reviewed() {
+        let _home = crate::test_lock::shared_home();
+        let (tmp, _remote, local) = fixture_repo_with_stacked_branches();
+        let reviewed = origin_tip(&local, "parent");
+        let now = push_unseen_commit(&local);
+        assert_ne!(reviewed, now);
+
+        // GitHub, as far as it matters here: `--match-head-commit` must name
+        // the PR's head, or the merge is refused.
+        let calls = tmp.path().join("gh-calls");
+        let _gh = crate::test_lock::stub_gh(&format!(
+            r#"#!/bin/sh
+echo "$*" >> '{calls}'
+case "$*" in
+  *"pr list"*"--head parent"*) echo 7 ;;
+  *"pr list"*) : ;;
+  *"changedFiles"*) echo 1 ;;
+  *"baseRefName"*) echo main ;;
+  *"--json title"*) echo "parent feature" ;;
+  *"pr merge"*"--match-head-commit {now}"*) : ;;
+  *"pr merge"*"--match-head-commit"*) echo "Head branch was modified. Review and try the merge again." >&2; exit 1 ;;
+  *"pr merge"*) : ;;
+  *"state,mergeCommit"*) echo "MERGED feedfacecafebeef" ;;
+esac
+exit 0
+"#,
+            calls = calls.display(),
+        ));
+        let merges = || -> Vec<String> {
+            std::fs::read_to_string(&calls)
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.contains("pr merge"))
+                .map(String::from)
+                .collect()
+        };
+        let mut task = bare_task("par");
+        task.branch = Some("parent".into());
+        write_task_file("fixture", &task);
+        let project = project_with_no_workspaces(&local);
+
+        // The branch moved after the review: the merge names the reviewed
+        // head, and GitHub refuses it.
+        let err = merge_reviewed(&project, "fixture", &task, None, Some(&reviewed)).unwrap_err();
+        assert!(err.to_string().contains("Head branch was modified"), "{err}");
+        let tried = merges();
+        assert_eq!(tried.len(), 1, "{tried:?}");
+        assert!(tried[0].contains(&format!("--match-head-commit {reviewed}")), "{tried:?}");
+
+        // Reviewed at the head it's at: merged, pinned to it.
+        let merged = merge_reviewed(&project, "fixture", &task, None, Some(&now)).unwrap();
+        assert!(matches!(merged.merge, MergeOutcome::ViaPr { pr: 7, .. }), "{:?}", merged.merge);
+        assert!(merges()[1].contains(&format!("--match-head-commit {now}")), "{:?}", merges());
+
+        // A person's own accept doesn't pin the head, as before.
+        merge(&project, "fixture", &task, None).unwrap();
+        assert!(!merges()[2].contains("--match-head-commit"), "{:?}", merges());
+
+        // No reviewed commit to hold it to: refused before anything runs.
+        let err = merge_reviewed(&project, "fixture", &task, None, Some("")).unwrap_err();
+        assert!(err.to_string().contains("the commit that was reviewed isn't known"), "{err}");
+        assert_eq!(merges().len(), 3);
+    }
+
+    #[test]
+    fn a_reviewed_branch_merged_with_git_lands_only_the_commit_that_was_reviewed() {
+        let _home = crate::test_lock::shared_home();
+        let (_tmp, _remote, local) = fixture_repo_with_stacked_branches();
+        // No PR: the branch is merged with git, through origin.
+        let _gh = crate::test_lock::stub_gh("#!/bin/sh\nexit 0\n");
+        let reviewed = origin_tip(&local, "parent");
+        let now = push_unseen_commit(&local);
+        let main_before = origin_tip(&local, "main");
+        let mut task = bare_task("par");
+        task.branch = Some("parent".into());
+        write_task_file("fixture", &task);
+        let project = project_with_no_workspaces(&local);
+
+        // Moved after the review: refused, and main doesn't move.
+        let err = merge_reviewed(&project, "fixture", &task, None, Some(&reviewed)).unwrap_err().to_string();
+        assert!(err.contains("moved after it was reviewed"), "{err}");
+        assert!(err.contains(&reviewed[..12]) && err.contains(&now[..12]), "{err}");
+        assert_eq!(origin_tip(&local, "main"), main_before, "nothing merged");
+
+        // At the reviewed commit: merged, with the commit that was reviewed.
+        let merged = merge_reviewed(&project, "fixture", &task, None, Some(&now)).unwrap();
+        assert!(matches!(merged.merge, MergeOutcome::HubSide { .. }), "{:?}", merged.merge);
+        let main_after = origin_tip(&local, "main");
+        assert_ne!(main_after, main_before);
+        let wt = local.to_string_lossy().into_owned();
+        let files = run_capture_stdout(&Host::Local, &wt, &["git", "ls-tree", "--name-only", &main_after]).unwrap();
+        assert!(files.lines().any(|f| f == "unseen.txt"), "{files}");
+    }
+
+    /// The daemon's accept for the remote API (`ApproveReviewed`) carries the
+    /// reviewed head all the way into the merge: refused when the branch
+    /// moved, the issue left in review; merged and moved on when it didn't.
+    #[test]
+    fn the_daemons_reviewed_accept_carries_the_head_into_the_merge() {
+        use shelbi_proto::control::MutationKind;
+        let _home = crate::test_lock::shared_home();
+        let (_tmp, _remote, local) = fixture_repo_with_stacked_branches();
+        let _gh = crate::test_lock::stub_gh("#!/bin/sh\nexit 0\n");
+        let reviewed = origin_tip(&local, "parent");
+        let now = push_unseen_commit(&local);
+        let main_before = origin_tip(&local, "main");
+
+        let mut project = project_with_no_workspaces(&local);
+        project.default_workflow = Some("land".into());
+        shelbi_state::save_project(&project).unwrap();
+        shelbi_state::save_project_statuses("fixture", &shelbi_core::default_project_statuses()).unwrap();
+        let wf_path = shelbi_state::workflow_path("fixture", "land").unwrap();
+        std::fs::create_dir_all(wf_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &wf_path,
+            "name: land\n\
+             statuses:\n\
+             \x20 - { id: in-progress, owner: agent, agent: developer }\n\
+             \x20 - { id: review, owner: user }\n\
+             \x20 - { id: done, owner: user }\n\
+             transitions:\n\
+             \x20 - { from: review, to: done, actions: [merge] }\n",
+        )
+        .unwrap();
+        let mut task = bare_task("par");
+        task.branch = Some("parent".into());
+        task.workflow = Some("land".into());
+        task.column = Column::review();
+        write_task_file("fixture", &task);
+        let column = || shelbi_state::load_task("fixture", "par").unwrap().task.column;
+        let accept = |head: &str| {
+            crate::mutate::apply(
+                "fixture",
+                "par",
+                &MutationKind::ApproveReviewed { head: head.to_string() },
+                &mut crate::mutate::NullSink,
+                &mut || Ok(()),
+            )
+        };
+
+        let err = accept(&reviewed).unwrap_err().to_string();
+        assert!(err.contains("moved after it was reviewed"), "{err}");
+        assert_eq!(column(), Column::review(), "a refused accept leaves it in review");
+        assert_eq!(origin_tip(&local, "main"), main_before, "nothing merged");
+
+        accept(&now).unwrap();
+        assert_eq!(column(), Column::done());
+        assert_ne!(origin_tip(&local, "main"), main_before, "merged");
+    }
+
+    #[test]
+    fn a_reviewed_branch_in_a_repo_without_origin_is_held_to_the_reviewed_commit() {
+        let _home = crate::test_lock::shared_home();
+        let (_tmp, _remote, local) = fixture_repo_with_stacked_branches();
+        run_git(&local, &["remote", "remove", "origin"]);
+        let wt = local.to_string_lossy().into_owned();
+        let tip = |rev: &str| run_capture_stdout(&Host::Local, &wt, &["git", "rev-parse", rev]).unwrap().trim().to_string();
+        let reviewed = tip("parent");
+        run_git(&local, &["checkout", "-q", "parent"]);
+        std::fs::write(local.join("unseen.txt"), "committed after the review\n").unwrap();
+        run_git(&local, &["add", "unseen.txt"]);
+        run_git(&local, &["commit", "-q", "-m", "unseen work"]);
+        run_git(&local, &["checkout", "-q", "main"]);
+        let now = tip("parent");
+        let main_before = tip("main");
+        let mut task = bare_task("par");
+        task.branch = Some("parent".into());
+        write_task_file("fixture", &task);
+        let project = project_off_github(&local);
+
+        let err = merge_reviewed(&project, "fixture", &task, None, Some(&reviewed)).unwrap_err().to_string();
+        assert!(err.contains("moved after it was reviewed"), "{err}");
+        assert_eq!(tip("main"), main_before, "nothing merged");
+
+        let merged = merge_reviewed(&project, "fixture", &task, None, Some(&now)).unwrap();
+        assert!(matches!(merged.merge, MergeOutcome::HubSide { .. }), "{:?}", merged.merge);
+        assert_ne!(tip("main"), main_before);
     }
 
     #[test]

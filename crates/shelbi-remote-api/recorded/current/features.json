@@ -1,0 +1,59 @@
+{
+  "type": "features",
+  "features": [
+    {
+      "name": "machine.summary"
+    },
+    {
+      "name": "projects.list"
+    },
+    {
+      "name": "needs_you.list"
+    },
+    {
+      "name": "board.read"
+    },
+    {
+      "name": "issue.read"
+    },
+    {
+      "name": "sessions.list"
+    },
+    {
+      "name": "jobs.list",
+      "missing": "turned_off"
+    },
+    {
+      "name": "review.read"
+    },
+    {
+      "name": "review.diff",
+      "missing": "turned_off"
+    },
+    {
+      "name": "issues.move"
+    },
+    {
+      "name": "review.accept"
+    },
+    {
+      "name": "review.send_back"
+    },
+    {
+      "name": "issues.add"
+    },
+    {
+      "name": "issues.edit"
+    },
+    {
+      "name": "issues.start"
+    },
+    {
+      "name": "zen.set",
+      "missing": "not_allowed"
+    },
+    {
+      "name": "changes.notify"
+    }
+  ]
+}

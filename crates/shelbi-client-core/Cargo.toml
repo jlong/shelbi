@@ -13,6 +13,8 @@ description = "The portable half of shelbi's session client: connection, reader 
 # both targets (`app-ci.yml`, job `phone-targets`).
 [dependencies]
 shelbi-proto = { workspace = true }
+# The remote API's messages (types only, serde): `remote`.
+shelbi-remote-api = { workspace = true }
 thiserror = { workspace = true }
 # `local`: sessions on this machine, over its local sockets (`ipc::UnixStream`,
 # which is AF_UNIX on Windows too). `shelbi-client` turns it on; a phone
@@ -25,4 +27,5 @@ local = ["dep:shelbi-core"]
 
 [dev-dependencies]
 shelbi-core = { workspace = true }
+serde_json = { workspace = true }
 tempfile = "3"

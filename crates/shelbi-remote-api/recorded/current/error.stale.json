@@ -1,0 +1,18 @@
+{
+  "type": "reply",
+  "id": 0,
+  "error": {
+    "kind": "stale",
+    "message": "web-2 moved to in-progress since you last looked (you saw it in backlog). Nothing was changed: refresh and try again.",
+    "stale": {
+      "expected": {
+        "status": "backlog",
+        "updated_at": "2027-01-01T00:00:00+00:00"
+      },
+      "actual": {
+        "status": "in-progress",
+        "updated_at": "2027-01-01T00:00:02+00:00"
+      }
+    }
+  }
+}

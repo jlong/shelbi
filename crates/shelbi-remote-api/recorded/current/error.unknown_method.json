@@ -1,0 +1,8 @@
+{
+  "type": "reply",
+  "id": 0,
+  "error": {
+    "kind": "unknown_method",
+    "message": "Shelbi on devbox doesn't know this request."
+  }
+}

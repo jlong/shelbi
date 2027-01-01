@@ -1,0 +1,77 @@
+{
+  "type": "welcome",
+  "protocol": 1,
+  "shelbi_version": "0.18.0",
+  "machine": "devbox",
+  "features": [
+    {
+      "name": "machine.summary",
+      "missing": "unsettled"
+    },
+    {
+      "name": "projects.list",
+      "missing": "unsettled"
+    },
+    {
+      "name": "needs_you.list",
+      "missing": "unsettled"
+    },
+    {
+      "name": "board.read",
+      "missing": "unsettled"
+    },
+    {
+      "name": "issue.read",
+      "missing": "unsettled"
+    },
+    {
+      "name": "sessions.list",
+      "missing": "unsettled"
+    },
+    {
+      "name": "jobs.list",
+      "missing": "unsettled"
+    },
+    {
+      "name": "review.read",
+      "missing": "unsettled"
+    },
+    {
+      "name": "review.diff",
+      "missing": "unsettled"
+    },
+    {
+      "name": "issues.move",
+      "missing": "unsettled"
+    },
+    {
+      "name": "review.accept",
+      "missing": "unsettled"
+    },
+    {
+      "name": "review.send_back",
+      "missing": "unsettled"
+    },
+    {
+      "name": "issues.add",
+      "missing": "unsettled"
+    },
+    {
+      "name": "issues.edit",
+      "missing": "unsettled"
+    },
+    {
+      "name": "issues.start",
+      "missing": "unsettled"
+    },
+    {
+      "name": "zen.set",
+      "missing": "unsettled"
+    },
+    {
+      "name": "changes.notify",
+      "missing": "unsettled"
+    }
+  ],
+  "notice": "remote.yaml doesn't read: line 3"
+}

@@ -1,0 +1,10 @@
+{
+  "type": "refused",
+  "hub_protocols": [
+    1
+  ],
+  "update": "hub",
+  "message": "Shelbi on devbox (0.18.0) is too old for this app. Update Shelbi on devbox.",
+  "shelbi_version": "0.18.0",
+  "machine": "devbox"
+}

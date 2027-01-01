@@ -1,0 +1,8 @@
+{
+  "type": "reply",
+  "id": 0,
+  "error": {
+    "kind": "bad_request",
+    "message": "The `board` request didn't read: a message didn't read: missing field `project`."
+  }
+}

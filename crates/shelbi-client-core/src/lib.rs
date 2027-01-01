@@ -7,7 +7,8 @@
 //!
 //! It is what a phone needs from `shelbi-client`, so it depends on nothing that
 //! a phone can't have: no `shelbi-session`, no process starting, no PTY, no
-//! local Shelbi home, no C code. Its dependencies are `shelbi-proto` and
+//! local Shelbi home, no C code. Its dependencies are `shelbi-proto`,
+//! `shelbi-remote-api` (the remote API's messages, types only) and
 //! `thiserror`. It builds for `aarch64-apple-ios` and `aarch64-linux-android`
 //! (CI checks both). `shelbi-client` re-exports all of it, so desktop callers
 //! name these types through `shelbi_client` as before.
@@ -43,6 +44,8 @@
 //!   channel messages.
 //! - [`relay`]: the hub's end of `shelbi relay`, and the framing of its
 //!   request/response service streams.
+//! - [`remote`]: the client end of the remote API: a phone's reads and
+//!   writes on a hub, agreed by feature rather than by version.
 //! - [`transport`]: the [`Transport`] seam a connection runs over.
 //! - [`colors`]: the colors this process draws sessions in, told to each one
 //!   it shows.
@@ -53,6 +56,7 @@ pub mod connect;
 pub mod error;
 pub mod reader;
 pub mod relay;
+pub mod remote;
 pub mod transport;
 
 #[cfg(feature = "local")]
@@ -61,6 +65,7 @@ pub use connect::{Connection, SessionEvents};
 pub use error::ClientError;
 pub use reader::SessionEvent;
 pub use relay::{link_lost, QueryStream, RelayChannel, RelayStream};
+pub use remote::{CallError, RemoteClient, RemoteEvent, RemoteOpenError};
 #[cfg(feature = "local")]
 pub use transport::LocalTransport;
 pub use transport::Transport;

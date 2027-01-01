@@ -1,0 +1,11 @@
+{
+  "type": "reply",
+  "id": 0,
+  "ok": {
+    "answer": "written",
+    "revision": {
+      "status": "todo",
+      "updated_at": "2027-01-01T00:00:02+00:00"
+    }
+  }
+}

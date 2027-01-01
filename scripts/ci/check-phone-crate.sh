@@ -11,7 +11,8 @@
 #       CI (`app-ci.yml`, job `phone-targets`) runs it on Linux; run it on a
 #       Mac before handing off a change to the crate.
 #
-# Its only Shelbi dependency may be `shelbi-proto`: `shelbi-session`,
+# Its only Shelbi dependencies may be `shelbi-proto` and `shelbi-remote-api`
+# (the remote API's messages: types only, serde): `shelbi-session`,
 # `shelbi-state` and `shelbi-core` start processes, own PTYs or read a
 # machine's Shelbi home, and `shelbi-core` doesn't build for 32-bit Android.
 # The local-socket support that needs `shelbi-core` sits behind the crate's
@@ -46,7 +47,7 @@ for target in "${targets[@]}"; do
   deps="$(cargo tree -p shelbi-client-core --locked -e normal --target "$target" \
     --prefix none --format '{p}' | awk '{print $1}' | sort -u)"
 
-  shelbi="$(grep -E '^shelbi-' <<<"$deps" | grep -vxE 'shelbi-client-core|shelbi-proto' || true)"
+  shelbi="$(grep -E '^shelbi-' <<<"$deps" | grep -vxE 'shelbi-client-core|shelbi-proto|shelbi-remote-api' || true)"
   if [ -n "$shelbi" ]; then
     echo "error: shelbi-client-core ($target) depends on Shelbi crates a phone can't use:" >&2
     echo "$shelbi" >&2
@@ -62,7 +63,7 @@ for target in "${targets[@]}"; do
 done
 
 if [ "$status" -ne 0 ]; then
-  echo "Keep shelbi-client-core to shelbi-proto and plain Rust. Code that needs this" >&2
+  echo "Keep shelbi-client-core to shelbi-proto, shelbi-remote-api and plain Rust. Code that needs this" >&2
   echo "machine belongs in shelbi-client, or behind shelbi-client-core's \`local\` feature." >&2
   exit 1
 fi

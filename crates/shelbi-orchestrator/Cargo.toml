@@ -24,6 +24,8 @@ shelbi-session = { workspace = true }
 # free and does not depend on this crate, so there is no cycle.
 shelbi-app = { workspace = true }
 shelbi-docs = { workspace = true }
+# The remote API's messages (`remote_api`, the hub's end).
+shelbi-remote-api = { workspace = true }
 serde = { workspace = true }
 regex = { workspace = true }
 serde_json = { workspace = true }

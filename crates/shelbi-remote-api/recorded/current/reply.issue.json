@@ -1,0 +1,20 @@
+{
+  "type": "reply",
+  "id": 0,
+  "ok": {
+    "answer": "issue",
+    "card": {
+      "id": "web-2",
+      "title": "Idle CPU",
+      "revision": {
+        "status": "in-progress",
+        "updated_at": "2027-01-01T00:00:01+00:00"
+      },
+      "workspace": "alpha"
+    },
+    "status_label": "in-progress",
+    "body": "Idle CPU, in detail.",
+    "branch": "jlong/web-2",
+    "depends_on": []
+  }
+}

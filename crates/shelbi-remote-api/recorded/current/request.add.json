@@ -1,0 +1,9 @@
+{
+  "type": "request",
+  "id": 1,
+  "call": {
+    "method": "add",
+    "project": "web",
+    "title": "Phone pairing"
+  }
+}

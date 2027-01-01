@@ -1,0 +1,59 @@
+{
+  "type": "welcome",
+  "protocol": 1,
+  "shelbi_version": "0.18.0",
+  "machine": "devbox",
+  "features": [
+    {
+      "name": "machine.summary"
+    },
+    {
+      "name": "projects.list"
+    },
+    {
+      "name": "needs_you.list"
+    },
+    {
+      "name": "board.read"
+    },
+    {
+      "name": "issue.read"
+    },
+    {
+      "name": "sessions.list"
+    },
+    {
+      "name": "jobs.list"
+    },
+    {
+      "name": "review.read"
+    },
+    {
+      "name": "review.diff"
+    },
+    {
+      "name": "issues.move"
+    },
+    {
+      "name": "review.accept"
+    },
+    {
+      "name": "review.send_back"
+    },
+    {
+      "name": "issues.add"
+    },
+    {
+      "name": "issues.edit"
+    },
+    {
+      "name": "issues.start"
+    },
+    {
+      "name": "zen.set"
+    },
+    {
+      "name": "changes.notify"
+    }
+  ]
+}
