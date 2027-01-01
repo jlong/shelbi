@@ -212,7 +212,7 @@ Each phase ends with something usable. Issues are filed once this plan is approv
 
 - [x] `rm-client-split`: the parts of `shelbi-client` a phone needs, without `shelbi-session`
 - [x] `rm-api`: `shelbi-remote-api`, the `remote` relay service, feature lists, compatibility tests
-- [ ] `rm-pairing`: `shelbi remote pair` and `phones`, Settings ▸ Phones, removal
+- [x] `rm-pairing`: `shelbi remote pair` and `phones`, Settings ▸ Phones, removal
 - [x] `rm-session-size`: input that doesn't claim the size
 
 ### 2. iPhone, watch and answer
