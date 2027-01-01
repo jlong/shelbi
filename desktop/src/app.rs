@@ -11329,6 +11329,7 @@ impl ShelbiWindow {
             });
             tab_bar::render(
                 TabBarProps {
+                    full_screen: sidebar::full_screen(window),
                     tabs: &tabs,
                     hovered: self.hovered_tab.as_deref(),
                     rename: self.rename_at(NamePlace::Tab),
@@ -12260,6 +12261,10 @@ mod notice_tests;
 #[cfg(test)]
 #[path = "app_tabs_tests.rs"]
 mod tabs_tests;
+
+#[cfg(test)]
+#[path = "app_full_screen_tests.rs"]
+mod full_screen_tests;
 
 #[cfg(test)]
 #[path = "app_tab_slide_tests.rs"]

@@ -191,8 +191,8 @@ pub struct DragState {
     /// Where in the tab the pointer pressed.
     pub grab: Point<f32>,
     /// Where the tab sat in its window, and where that window's first tab
-    /// starts: a window torn off from it puts its tab (its first) under the
-    /// pointer the same way.
+    /// starts out of full screen: a window torn off from it puts its tab (its
+    /// first) under the pointer the same way.
     pub tab_origin: Point<f32>,
     pub first_x: f32,
     /// The tab can leave its window: not a remote window's (its tabs are its

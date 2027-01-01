@@ -80,6 +80,9 @@ pub fn ease_out(t: f32) -> f32 {
 pub struct TabLayout {
     /// The window x where the first tab's slot starts.
     pub first_x: f32,
+    /// Where the bar's first item starts ([`super::tab_bar::lead_x`]), which
+    /// `first_x` is counted past.
+    pub lead: f32,
     /// Each tab's slot width, by project.
     widths: HashMap<String, f32>,
     /// How far into the dragged tab the pointer pressed: the ghost is drawn
@@ -107,6 +110,12 @@ pub struct TabLayout {
 pub type SharedLayout = Rc<RefCell<TabLayout>>;
 
 impl TabLayout {
+    /// Where the first tab's slot would start with the traffic lights beside
+    /// it: in a window that isn't in full screen, whatever this one is.
+    pub fn windowed_first_x(&self) -> f32 {
+        self.first_x - self.lead + super::tab_bar::LEAD_X
+    }
+
     /// The dragged tab's ghost is still up.
     pub fn ghost_alive(&self) -> bool {
         self.ghost.as_ref().is_some_and(|g| g.upgrade().is_some())

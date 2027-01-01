@@ -82,7 +82,7 @@ impl ShelbiWindow {
             state.tab_w = (state.slot_w - 1.0).max(0.0);
             state.grab = point(layout.grab_x, layout.grab_y);
             state.tab_origin = point(layout.tab_origin.0, layout.tab_origin.1);
-            state.first_x = layout.first_x;
+            state.first_x = layout.windowed_first_x();
         }
         state.reduce_motion = (self.reduce_motion)();
         // Any tab can leave: a remote one takes its host along.
@@ -120,7 +120,10 @@ impl ShelbiWindow {
             }
             let spot = handle
                 .update(cx, |w, window, _| {
-                    let bar = w.tab_reorder.layout.borrow().bar?;
+                    // One nobody can see takes no tab: on another Space, as
+                    // every window is from one in full screen, it would
+                    // still be somewhere under the pointer.
+                    let bar = w.tab_reorder.layout.borrow().bar.filter(|_| window.is_visible())?;
                     let frame = screen::content_frame(window);
                     Some(BarSpot { window: id, frame, bar: on_screen(bar, &frame) })
                 })
@@ -244,9 +247,12 @@ impl ShelbiWindow {
             }
             (None, Some(state)) => {
                 // Its only tab, and nowhere to go: the window goes where it
-                // was dropped, its tab under the pointer.
+                // was dropped, its tab under the pointer. In full screen it
+                // is the screen, and stays.
                 self.tab_reorder.cancel();
-                screen::move_window(window, state.pointer - state.tab_origin - state.grab, cx);
+                if !sidebar::full_screen(window) {
+                    screen::move_window(window, state.pointer - state.tab_origin - state.grab, cx);
+                }
             }
             _ => self.tab_reorder.cancel(),
         }
@@ -398,8 +404,8 @@ struct TearOff {
     at: Option<Point<f32>>,
     /// Where in the tab the pointer held it.
     grab: Point<f32>,
-    /// Where the source window's first tab starts (the new window's only
-    /// tab starts there too: it has the same sidebar).
+    /// Where the source window's first tab starts out of full screen (the
+    /// new window's only tab starts there too: it has the same sidebar).
     first_x: f32,
 }
 

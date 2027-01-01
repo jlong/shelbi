@@ -99,8 +99,27 @@ pub const WINDOW_CONTROLS_W: f32 = if cfg!(windows) {
 const TRAFFIC_LIGHTS_GAP: f32 = 12.0;
 /// Where a titlebar's content starts beside the traffic lights (the workflow
 /// editor's Back, the collapsed sidebar's Show button):
-/// every no-sidebar titlebar takes its left edge from here.
+/// every no-sidebar titlebar takes its left edge from here, through
+/// [`beside_traffic_lights`].
 pub const BESIDE_TRAFFIC_LIGHTS: f32 = TRAFFIC_LIGHTS_RIGHT + TRAFFIC_LIGHTS_GAP;
+
+/// Whether `window` is in macOS full screen (the green button, ⌃⌘F), where it
+/// has no traffic lights and its titlebar row keeps no room for them. The one
+/// place that is decided. A zoomed window has its buttons; Linux and Windows
+/// draw the same row in full screen.
+pub fn full_screen(window: &Window) -> bool {
+    crate::keys::MAC && window.is_fullscreen()
+}
+
+/// [`BESIDE_TRAFFIC_LIGHTS`] in `window`: in full screen only the gap, from
+/// the window's edge, as where there are no traffic lights at all.
+pub fn beside_traffic_lights(window: &Window) -> f32 {
+    if full_screen(window) {
+        TRAFFIC_LIGHTS_GAP
+    } else {
+        BESIDE_TRAFFIC_LIGHTS
+    }
+}
 
 /// The close button's origin for gpui's `traffic_light_position` (the
 /// button's frame, inside a titlebar as tall as the button plus twice the
@@ -114,6 +133,8 @@ pub fn traffic_light_position() -> gpui::Point<Pixels> {
 /// 8pt above and below. The task panels' and Settings' frames keep 12pt.
 const BLOCK_X: f32 = 8.0;
 const BLOCK_Y: f32 = 8.0;
+/// Where its rows (their highlights) start from the window's left edge.
+pub const ROWS_X: f32 = EDGE + BLOCK_X;
 
 /// A nav item's height (Orchestrator, Issues, Changelog).
 const NAV_ITEM_H: f32 = 34.0;

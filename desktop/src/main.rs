@@ -427,6 +427,8 @@ fn main() {
             // System Settings' "Show scroll bars", which the terminals'
             // scrollbar follows (read now and on every change).
             elements::terminal::scrollbar::SystemScrollbars::follow(cx);
+            // Full screen has no traffic lights to keep room for.
+            platform::full_screen::follow(cx);
             // Image and file-promise drops onto a terminal pane (gpui's window
             // takes only Finder drops on its own).
             drops::install(cx);

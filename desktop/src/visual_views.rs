@@ -1448,6 +1448,7 @@ impl gpui::Render for TabHotkeysView {
         let tabs = self.tabs.clone();
         let bar = tab_bar::render(
             TabBarProps {
+                full_screen: false,
                 tabs: &tabs,
                 hovered: Some(Self::HOVERED),
                 rename: None,
@@ -1606,6 +1607,7 @@ impl gpui::Render for SwitcherView {
             .collect();
         let bar = tab_bar::render(
             TabBarProps {
+                full_screen: false,
                 tabs: &tabs,
                 hovered: None,
                 rename: None,

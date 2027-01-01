@@ -243,6 +243,7 @@ is left, and how it was verified.
 | `desktop-idle-cpu` | A quiet window stops drawing every refresh: the breathing project dot, spinners and the progress bar ask for frames on a timer (15 or 30 a second, 10 in a window that isn't key, one shared tick per window) instead of every vsync; every frame request is traced by source, and `idle-cpu.sh` counts draws in working, multi-window, background and output scenarios | [`status/desktop-idle-cpu.md`](status/desktop-idle-cpu.md) |
 | `desktop-working-cpu` | macOS animates a working project's dot in a layer of its own, so a window with an agent at work draws nothing; gpui takes the dot back when it moves or something is over it; the feed thread sleeps until it is woken; `idle-cpu.sh` reports load, the window server and draws by window | [`status/desktop-working-cpu.md`](status/desktop-working-cpu.md) |
 | `icon-dot-ring` | A working project's icon is whole again whenever its dot has faded: the piece cut for the dot fades against it, in gpui and in CoreAnimation; icons get macOS corners and are 20pt in a tab | [`status/icon-dot-ring.md`](status/icon-dot-ring.md) |
+| `fullscreen-traffic-lights` | In macOS full screen the tab bar and every other title bar drop the room they keep for the traffic lights: the first thing in the tab bar lines up with the sidebar's rows; a tab torn off there still lands under the pointer | [`theme.md`](theme.md) |
 
 The plan's Phase 7 also rewrites the product docs in the ContextStore
 (`Product/vision.md`, `principles.md`, `positioning.md`) to describe one

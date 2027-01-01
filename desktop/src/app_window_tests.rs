@@ -752,7 +752,7 @@ fn visible_frame(cx: &mut TestAppContext) -> Frame {
     cx.update(|cx| bounds_frame(cx.primary_display().unwrap().visible_bounds()))
 }
 
-fn frame_of(cx: &mut TestAppContext, handle: WindowHandle<ShelbiWindow>) -> Frame {
+pub(super) fn frame_of(cx: &mut TestAppContext, handle: WindowHandle<ShelbiWindow>) -> Frame {
     cx.update(|cx| {
         handle
             .update(cx, |_, window, _| bounds_frame(window.window_bounds().get_bounds()))

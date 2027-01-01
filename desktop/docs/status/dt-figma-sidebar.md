@@ -120,7 +120,8 @@ variable measured from the 1x PNGs.
   draws them 20pt apart; only the close button's center is placed. Offscreen
   renders draw no traffic lights at all.
 - In full screen AppKit hides the lights and gpui restores their frames; the
-  titlebar row keeps its 52pt with the buttons at the right.
+  titlebar row keeps its 52pt, and since `fullscreen-traffic-lights` drops the
+  lights' room (see [`theme.md`](../theme.md)).
 
 ## Follow-up: the shared section order (`dt-sidebar-order-chevron`)
 
