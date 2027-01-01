@@ -210,7 +210,7 @@ Each phase ends with something usable. Issues are filed once this plan is approv
 ### 1. The hub
 
 - [x] `rm-client-split`: the parts of `shelbi-client` a phone needs, without `shelbi-session`
-- [ ] `rm-api`: `shelbi-remote-api`, the `remote` relay service, feature lists, compatibility tests
+- [x] `rm-api`: `shelbi-remote-api`, the `remote` relay service, feature lists, compatibility tests
 - [ ] `rm-pairing`: `shelbi remote pair` and `phones`, Settings ▸ Phones, removal
 - [x] `rm-session-size`: input that doesn't claim the size
 
