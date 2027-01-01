@@ -30,6 +30,8 @@ mod bench_activity;
 mod bench_board;
 #[cfg(all(feature = "visual-check", target_os = "macos"))]
 mod bench_builder;
+#[cfg(all(feature = "visual-check", target_os = "macos"))]
+mod bench_docs;
 #[cfg(feature = "visual-check")]
 mod bench_push;
 #[cfg(all(feature = "visual-check", target_os = "macos"))]
@@ -150,6 +152,10 @@ enum Mode {
     /// `visual-check`).
     #[cfg(all(feature = "visual-check", target_os = "macos"))]
     BenchBuilder(Vec<String>),
+    /// `--bench-docs [options]`: time the document editor's frames on short
+    /// and long documents, offscreen (feature `visual-check`).
+    #[cfg(all(feature = "visual-check", target_os = "macos"))]
+    BenchDocs(Vec<String>),
     /// `--bench-activity [options]`: time the Activity feed's first paint
     /// and frames on a large fixture events log, offscreen (feature
     /// `visual-check`).
@@ -200,13 +206,15 @@ fn parse_args() -> Mode {
         Some("--bench-builder") => Mode::BenchBuilder(args.collect()),
         #[cfg(all(feature = "visual-check", target_os = "macos"))]
         Some("--bench-activity") => Mode::BenchActivity(args.collect()),
+        #[cfg(all(feature = "visual-check", target_os = "macos"))]
+        Some("--bench-docs") => Mode::BenchDocs(args.collect()),
         // gpui-pre 0.3.9 has `VisualTestAppContext` (the offscreen render
         // these modes draw through) only on macOS (`docs/gpui.md`).
         #[cfg(all(feature = "visual-check", not(target_os = "macos")))]
         Some(
             flag @ ("--visual-check" | "--visual-views" | "--visual-workspace" | "--visual-review"
             | "--visual-figma" | "--bench-board" | "--bench-builder" | "--bench-activity"
-            | "--bench-slide"),
+            | "--bench-slide" | "--bench-docs"),
         ) => macos_only(flag),
         #[cfg(feature = "bench")]
         Some(flag @ ("--bench-term" | "--bench-feed" | "--bench-record" | "--bench-client")) => {
@@ -355,6 +363,10 @@ fn main() {
     #[cfg(all(feature = "visual-check", target_os = "macos"))]
     if let Mode::BenchActivity(args) = &mode {
         bench_activity::run(args);
+    }
+    #[cfg(all(feature = "visual-check", target_os = "macos"))]
+    if let Mode::BenchDocs(args) = &mode {
+        bench_docs::run(args);
     }
     #[cfg(feature = "bench")]
     if let Mode::Bench(flag, args) = &mode {

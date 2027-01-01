@@ -4320,6 +4320,43 @@ mod tests {
         view.read_with(cx, |v, _| v.state.mode.clone())
     }
 
+    /// A long issue's body costs what shows of it and what's typed in it, as
+    /// a long document does (`long-docs-slow`): the same editor, in the
+    /// task's pane.
+    #[gpui::test]
+    fn a_long_body_costs_what_shows_and_what_changed(cx: &mut gpui::TestAppContext) {
+        use crate::views::board_state::tests::issue;
+        use crate::views::doc_editor::{sample, work};
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let text = sample::document(2000);
+        let mut long = issue("A", "todo");
+        long.body = text.clone();
+        let (view, mut cx) = open_board_sized(cx, vec![long], Some(gpui::size(px(1160.0), px(1024.0))));
+        view.update(&mut cx, |v, cx| v.open_task("A", cx));
+        let (_, body) = editors(&view, &mut cx);
+        let at = text.find("## Section 25\n").unwrap();
+        cx.update(|window, cx| body.update(cx, |b, cx| b.go_to(at, window, cx)));
+        for _ in 0..3 {
+            drawn(&mut cx, "pane-body-editor");
+        }
+        // A frame with nothing changed: the window's worth of rows, as they
+        // were shaped.
+        work::take();
+        drawn(&mut cx, "pane-body-editor");
+        body.update(&mut cx, |_, cx| cx.notify());
+        work::take();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let still = work::take();
+        assert_eq!((still.shaped, still.laid_out), (0, 0), "{still:?}");
+        assert!(still.painted > 10 && still.painted < 100, "{still:?}");
+        // A letter: the heading it went in, at each width gpui asks for.
+        cx.simulate_input("x");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let typed = work::take();
+        assert!((1..=8).contains(&typed.shaped), "{typed:?}");
+        assert!(body.read_with(&cx, |b, _| b.text().contains("## xSection 25\n")));
+    }
+
     #[gpui::test]
     fn the_body_is_typed_into_where_it_reads_and_keeps_the_keys(cx: &mut gpui::TestAppContext) {
         use crate::views::board_state::tests::issue;

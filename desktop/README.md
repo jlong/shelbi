@@ -480,6 +480,7 @@ desktop/
   src/bench/           `--bench-term` (feature `bench`): the terminal performance bench and its helpers
   src/bench_push.rs    `--bench-push` (feature `visual-check`): frame timing of the column push
   src/bench_slide.rs   `--bench-slide` (feature `visual-check`): frame timing of the focus card's slide between two busy terminals
+  src/bench_docs.rs    `--bench-docs` (feature `visual-check`): frame timing of the document editor on short and long documents
 ```
 
 Which subtask fills what:
@@ -657,7 +658,18 @@ cargo run --release --features visual-check -- --bench-push              # a rea
 cargo run --release --features visual-check -- --bench-push --offscreen  # no display needed (a locked screen)
 ```
 
-All three run in a sandboxed Shelbi root under `/tmp` with the hub's socket
+The document editor (`long-docs-slow`): a frame with nothing changed, a scroll
+step, and a keystroke at the top, the middle and the end, in documents of about
+100, 1,800 and 5,000 lines with tables, code and images. Each row has the
+frame's time, the editor's layout, prepaint and paint, and how many texts were
+shaped and rows painted:
+
+```sh
+cargo run --release --features visual-check -- --bench-docs                # the three sizes, macOS
+cargo run --release --features visual-check -- --bench-docs --lines 20000  # another size
+```
+
+These run in a sandboxed Shelbi root under `/tmp` with the hub's socket
 variables unset. `multiclient-check.sh` and `idle-cpu.sh` drive the
 `shelbi` CLI in `$SHELBI_BIN` (default `PATH`), which must speak this
 branch's control protocol for the full app (`target/debug/shelbi` from the

@@ -10,6 +10,7 @@
 //! never changes.
 
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Instant;
 
 use super::blocks::{Doc, Marker, Row, RowKind};
@@ -49,7 +50,8 @@ pub struct LinkTarget {
 #[derive(Debug, Clone)]
 pub struct Editor {
     text: String,
-    doc: Doc,
+    /// Shared, so a view keeps the one it drew without copying it.
+    doc: Arc<Doc>,
     plain: bool,
     anchor: usize,
     head: usize,
@@ -91,7 +93,7 @@ impl Editor {
         };
         let mut e = Editor {
             text: text.to_string(),
-            doc,
+            doc: Arc::new(doc),
             plain,
             anchor: 0,
             head: 0,
@@ -116,6 +118,12 @@ impl Editor {
 
     pub fn doc(&self) -> &Doc {
         &self.doc
+    }
+
+    /// The doc to hold on to. The same one (by its address) is the same
+    /// document: whatever changes it makes another.
+    pub fn shared_doc(&self) -> Arc<Doc> {
+        self.doc.clone()
     }
 
     pub fn is_plain(&self) -> bool {
@@ -407,11 +415,11 @@ impl Editor {
     }
 
     fn read(&mut self) {
-        self.doc = if self.plain {
+        self.doc = Arc::new(if self.plain {
             Doc::plain(&self.text)
         } else {
             Doc::parse(&self.text)
-        };
+        });
         self.stretched = false;
     }
 
@@ -1876,24 +1884,42 @@ impl Editor {
     // ---- UTF-16 offsets (the platform's input method counts in them) ------------------------
 
     pub fn utf16_len(&self) -> usize {
-        self.text.encode_utf16().count()
+        utf16_units(&self.text)
     }
 
     pub fn to_utf16(&self, byte: usize) -> usize {
         let byte = floor_char(&self.text, byte.min(self.text.len()));
-        self.text[..byte].encode_utf16().count()
+        utf16_units(&self.text[..byte])
     }
 
     pub fn from_utf16(&self, units: usize) -> usize {
-        let mut seen = 0;
-        for (i, c) in self.text.char_indices() {
+        // A piece at a time as far as the one it's in, then a character.
+        const PIECE: usize = 4096;
+        let (mut at, mut seen) = (0, 0);
+        while at < self.text.len() {
+            let to = floor_char(&self.text, (at + PIECE).min(self.text.len()));
+            let more = utf16_units(&self.text[at..to]);
+            if seen + more >= units {
+                break;
+            }
+            (at, seen) = (to, seen + more);
+        }
+        for (i, c) in self.text[at..].char_indices() {
             if seen >= units {
-                return i;
+                return at + i;
             }
             seen += c.len_utf16();
         }
         self.text.len()
     }
+}
+
+/// How many UTF-16 units `s` takes: one for each character, and one more for
+/// each past the first 65,536 (those UTF-8 spends four bytes on). Counted by
+/// its bytes, which is many times quicker than by its characters: the input
+/// method asks a few times a key, about the whole text.
+fn utf16_units(s: &str) -> usize {
+    s.bytes().map(|b| usize::from(b & 0xC0 != 0x80) + usize::from(b >= 0xF0)).sum()
 }
 
 /// Where `query` shows in `s`, ignoring case: byte ranges of `s`.

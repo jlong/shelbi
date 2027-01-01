@@ -30,14 +30,26 @@
 //! visual line as tall as all of it, and a click picks the source offset by
 //! the piece under the point: an image's start or end, by the half it falls
 //! in.
+//!
+//! A long document costs what changed and what shows (`long-docs-slow`). A
+//! layout is made from the one before it ([`Was`]): a row, a cell or a piece
+//! of an image row whose text, runs and room are what they were keeps its
+//! shaping ([`Text`], shared), and only its place is worked out again. The
+//! shaping keeps no colors (they're laid on as it's painted,
+//! [`super::element`]), so a theme that changes, or a focus that moves,
+//! shapes nothing. What looks a place up ([`DocLayout::rows_in`],
+//! [`DocLayout::visual_at_y`], [`DocLayout::caret`]) goes to the rows it
+//! needs, by their tops, rather than through every visual line.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
-use std::ops::{Range, RangeInclusive};
+use std::ops::{Deref, Range, RangeInclusive};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    font, point, px, size, App, Bounds, Font, FontStyle, FontWeight, Hsla, Pixels, Point, RenderImage, ShapedLine,
-    SharedString, StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window, WrappedLine,
+    font, point, px, size, Bounds, DecorationRun, Font, FontStyle, FontWeight, Hsla, LineLayout, Pixels, Point, RenderImage,
+    ShapedRun, SharedString, StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window, WrapBoundary, WrappedLineLayout,
 };
 use shelbi_app::diff::highlight::{SyntaxClass, SyntaxSpan};
 use shelbi_app::markdown_edit::{column_widths, Align, CellAt, Doc, Gap, Marker, Piece, Row, RowKind, Style, TablePart};
@@ -121,6 +133,19 @@ pub enum Picture {
     Failed(SharedString),
 }
 
+impl PartialEq for Picture {
+    /// Whether they draw the same: the same decoded image, or the same
+    /// placeholder.
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Picture::Ready(a), Picture::Ready(b)) => Arc::ptr_eq(a, b),
+            (Picture::Loading, Picture::Loading) => true,
+            (Picture::Failed(a), Picture::Failed(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 impl std::fmt::Debug for Picture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -131,6 +156,172 @@ impl std::fmt::Debug for Picture {
     }
 }
 
+/// One `\n`-separated line of a text, shaped: its glyphs, and where it wraps.
+pub struct Line {
+    /// Where it starts, in the text's display.
+    pub start: usize,
+    shaped: Arc<WrappedLineLayout>,
+    /// Each visual line's own glyphs, for a line that wraps, made when it's
+    /// first painted ([`Line::parts`]).
+    parts: OnceCell<Vec<LineLayout>>,
+}
+
+impl Deref for Line {
+    type Target = WrappedLineLayout;
+
+    fn deref(&self) -> &WrappedLineLayout {
+        &self.shaped
+    }
+}
+
+impl Line {
+    /// How many visual lines it takes.
+    pub fn count(&self) -> usize {
+        self.shaped.wrap_boundaries.len() + 1
+    }
+
+    /// Its visual lines, each as a line of its own whose glyphs keep their
+    /// indexes in the whole one, so the whole line's colors paint each.
+    pub fn parts(&self) -> &[LineLayout] {
+        let whole = &self.shaped.unwrapped_layout;
+        if self.shaped.wrap_boundaries.is_empty() {
+            return std::slice::from_ref(whole);
+        }
+        self.parts.get_or_init(|| {
+            let ends = self.shaped.wrap_boundaries.iter().copied();
+            let end = WrapBoundary { run_ix: whole.runs.len(), glyph_ix: 0 };
+            let mut from = WrapBoundary { run_ix: 0, glyph_ix: 0 };
+            ends.chain([end])
+                .map(|to| {
+                    let part = part(whole, from, to);
+                    from = to;
+                    part
+                })
+                .collect()
+        })
+    }
+}
+
+/// The glyphs of `whole` from `from` up to `to`, set from its left edge.
+fn part(whole: &LineLayout, from: WrapBoundary, to: WrapBoundary) -> LineLayout {
+    let x = |b: WrapBoundary| whole.runs.get(b.run_ix).and_then(|r| r.glyphs.get(b.glyph_ix)).map_or(whole.width, |g| g.position.x);
+    let left = x(from);
+    let runs = (from.run_ix..=to.run_ix)
+        .filter_map(|i| {
+            let run = whole.runs.get(i)?;
+            let a = if i == from.run_ix { from.glyph_ix } else { 0 };
+            let b = if i == to.run_ix { to.glyph_ix } else { run.glyphs.len() };
+            let glyphs: Vec<_> = run
+                .glyphs
+                .get(a..b)?
+                .iter()
+                .map(|g| {
+                    let mut g = g.clone();
+                    g.position.x -= left;
+                    g
+                })
+                .collect();
+            (!glyphs.is_empty()).then_some(ShapedRun { font_id: run.font_id, glyphs })
+        })
+        .collect();
+    LineLayout {
+        font_size: whole.font_size,
+        width: x(to) - left,
+        ascent: whole.ascent,
+        descent: whole.descent,
+        runs,
+        len: whole.len,
+    }
+}
+
+/// How a text was set, as far as its shaping goes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Set {
+    family: &'static str,
+    size: f32,
+    weight: FontWeight,
+}
+
+/// A text shaped and wrapped, shared by every layout it's the same in.
+#[derive(Default)]
+pub struct Text {
+    lines: Vec<Line>,
+    /// How it was set (`None` for no text: a row left out, or drawn as
+    /// something else).
+    set: Option<Set>,
+    /// The width it was wrapped at (`None`: not wrapped).
+    wrap: Option<Pixels>,
+    /// The composition underlined in it, in display offsets.
+    marked: Option<Range<usize>>,
+}
+
+impl Deref for Text {
+    type Target = [Line];
+
+    fn deref(&self) -> &[Line] {
+        &self.lines
+    }
+}
+
+impl Text {
+    /// Whether shaping the same text in `set`, `marked` underlined, in
+    /// `wrap` would come out as this did: always at the width it was wrapped
+    /// at, and at any other its lines fit without wrapping.
+    fn keeps(&self, set: Set, wrap: Pixels, marked: &Option<Range<usize>>) -> bool {
+        self.set == Some(set) && self.marked == *marked && (self.wrap == Some(wrap) || self.fits(wrap))
+    }
+
+    /// Whether no line of it wraps, or would in `wrap`.
+    fn fits(&self, wrap: Pixels) -> bool {
+        self.lines.iter().all(|l| l.wrap_boundaries.is_empty() && l.unwrapped_layout.width <= wrap)
+    }
+
+    /// The height of its lines, `line_height` each (one for no text).
+    fn height(&self, line_height: Pixels) -> Pixels {
+        (line_height * self.lines.iter().map(Line::count).sum::<usize>() as f32).max(line_height)
+    }
+}
+
+/// Shape `text` in `runs` at `f`'s size, wrapped at `wrap`.
+fn shape(text: &str, f: &Face, runs: &[TextRun], wrap: Option<Pixels>, marked: Option<Range<usize>>, window: &mut Window) -> Text {
+    super::work::count(|w| w.shaped += 1);
+    let shaped = window
+        .text_system()
+        .shape_text(SharedString::from(text.to_string()), px(f.size), runs, wrap, None)
+        .unwrap_or_default();
+    let mut start = 0;
+    let lines = shaped
+        .into_iter()
+        .map(|line| {
+            let at = start;
+            start += line.len() + 1;
+            Line { start: at, shaped: Arc::clone(&line), parts: OnceCell::new() }
+        })
+        .collect();
+    Text { lines, set: Some(f.set()), wrap, marked }
+}
+
+/// The colors and lines `runs` (setting a whole text) lay on `line` of it.
+pub fn inks(runs: &[TextRun], line: &Line) -> Vec<DecorationRun> {
+    let end = line.start + line.len();
+    let mut out = Vec::new();
+    let mut at = 0;
+    for run in runs {
+        let (a, b) = (at.max(line.start), (at + run.len).min(end));
+        if a < b {
+            out.push(DecorationRun {
+                len: (b - a) as u32,
+                color: run.color,
+                background_color: run.background_color,
+                underline: run.underline,
+                strikethrough: run.strikethrough,
+            });
+        }
+        at += run.len;
+    }
+    out
+}
+
 /// One piece of a row drawn with its images.
 pub enum Figure {
     /// Text between images: its display range's start in the row, and its
@@ -138,7 +329,7 @@ pub enum Figure {
     Text {
         bounds: Bounds<Pixels>,
         start: usize,
-        lines: Vec<(usize, WrappedLine)>,
+        lines: Rc<Text>,
         line_height: Pixels,
     },
     /// Image `index` of the row ([`Row::images`]) at its drawn size.
@@ -151,9 +342,71 @@ pub enum Figure {
     Placeholder {
         bounds: Bounds<Pixels>,
         index: usize,
-        text: Box<ShapedLine>,
+        label: Label,
         line_height: Pixels,
     },
+}
+
+/// A placeholder's line: the alt text ("Image" without one), and why there's
+/// no image after it (nothing while it loads).
+#[derive(Clone)]
+pub struct Label {
+    pub text: SharedString,
+    /// Where the why starts, when there is one.
+    why: Option<usize>,
+    line: Arc<LineLayout>,
+    set: Set,
+}
+
+impl Label {
+    fn of(alt: &str, why: Option<&str>) -> (String, Option<usize>) {
+        let alt = alt.trim();
+        let alt = if alt.is_empty() { "Image" } else { alt };
+        match why {
+            Some(why) => (format!("{alt} \u{00b7} {why}"), Some(alt.len())),
+            None => (alt.to_string(), None),
+        }
+    }
+
+    fn shape(alt: &str, why: Option<&str>, f: &Face, theme: &Theme, window: &mut Window) -> Label {
+        super::work::count(|w| w.shaped += 1);
+        let (text, why) = Self::of(alt, why);
+        let run = |len: usize, color: Hsla| TextRun {
+            len,
+            font: Font { weight: f.weight, ..font(f.family) },
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let runs = match why {
+            Some(at) => vec![run(at, f.color), run(text.len() - at, theme.muted)],
+            None => vec![run(text.len(), theme.muted)],
+        };
+        let text = SharedString::from(text);
+        let line = window.text_system().shape_line(text.clone(), px(f.size), &runs, None);
+        Label { text, why, line: Arc::clone(&line), set: f.set() }
+    }
+
+    pub fn line(&self) -> &LineLayout {
+        &self.line
+    }
+
+    /// Its colors: the alt text in the row's `color` and the why muted, or
+    /// all of it muted while it loads.
+    pub fn inks(&self, color: Hsla, theme: &Theme) -> Vec<DecorationRun> {
+        let run = |len: usize, color: Hsla| DecorationRun {
+            len: len as u32,
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        match self.why {
+            Some(at) => vec![run(at, color), run(self.text.len() - at, theme.muted)],
+            None => vec![run(self.text.len(), theme.muted)],
+        }
+    }
 }
 
 impl Figure {
@@ -192,12 +445,14 @@ impl Code<'_> {
 pub struct RowLayout {
     /// The top of the row's text.
     pub top: Pixels,
+    /// How tall all of it is (0 for a row left out).
+    pub height: Pixels,
     /// The left edge of its text.
     pub left: Pixels,
     pub line_height: Pixels,
     /// Each `\n`-separated line of the display: where it starts, and its
     /// shaping.
-    pub lines: Vec<(usize, WrappedLine)>,
+    pub lines: Rc<Text>,
     pub gutter: Option<(Gutter, Bounds<Pixels>)>,
     /// Left out: no lines, no height, no visual line.
     pub hidden: bool,
@@ -219,9 +474,13 @@ pub struct CellLayout {
     pub text: Bounds<Pixels>,
     /// Each `\n`-separated line of the cell's display: where it starts, and
     /// its shaping (wrapped to the column).
-    pub lines: Vec<(usize, WrappedLine)>,
+    pub lines: Rc<Text>,
     pub line_height: Pixels,
     pub align: TextAlign,
+    /// What its text wants of its column (its widest line) and holds open
+    /// (its widest word).
+    want: f32,
+    least: f32,
 }
 
 /// One visual line of a cell's text.
@@ -244,8 +503,8 @@ impl CellLayout {
     pub fn visuals(&self) -> Vec<CellVisual> {
         let mut out = Vec::new();
         let mut top = self.text.top();
-        for (li, (off, line)) in self.lines.iter().enumerate() {
-            let l = &line.unwrapped_layout;
+        for (li, line) in self.lines.iter().enumerate() {
+            let (off, l) = (line.start, &line.unwrapped_layout);
             let subs = sub_lines(line);
             let last = subs.len() - 1;
             for (k, (s, e)) in subs.into_iter().enumerate() {
@@ -284,8 +543,8 @@ impl CellLayout {
     pub fn caret(&self, d: usize) -> Bounds<Pixels> {
         let visuals = self.visuals();
         let v = visuals[self.visual_of(&visuals, d)];
-        let x = self.lines.get(v.line).map_or(px(0.0), |(off, line)| {
-            let l = &line.unwrapped_layout;
+        let x = self.lines.get(v.line).map_or(px(0.0), |line| {
+            let (off, l) = (line.start, &line.unwrapped_layout);
             l.x_for_index(d.clamp(v.start, v.end) - off) - l.x_for_index(v.start - off)
         });
         Bounds {
@@ -297,10 +556,10 @@ impl CellLayout {
     /// The display offset on visual line `v` closest to `x`, in a cell
     /// showing `display`.
     pub fn offset_at_x(&self, v: &CellVisual, x: Pixels, display: &str) -> usize {
-        let Some((off, line)) = self.lines.get(v.line) else {
+        let Some(line) = self.lines.get(v.line) else {
             return 0;
         };
-        let l = &line.unwrapped_layout;
+        let (off, l) = (line.start, &line.unwrapped_layout);
         let i = l.closest_index_for_x(x - v.left + l.x_for_index(v.start - off)) + off;
         let mut i = i.clamp(v.start, v.end).min(display.len());
         // Past the end of a wrapped line: before the space it wrapped at.
@@ -326,6 +585,8 @@ fn shift(align: TextAlign, room: Pixels) -> Pixels {
 /// A table drawn as a grid.
 pub struct TableLayout {
     pub block: usize,
+    /// The document's rows it's drawn for (its delimiter line's too).
+    rows: RangeInclusive<usize>,
     /// The box it shows in: the grid's width, or the editor's when the grid
     /// is wider (it scrolls inside it), and the scroll bar's room.
     pub bounds: Bounds<Pixels>,
@@ -353,17 +614,23 @@ pub struct DocLayout {
 }
 
 /// How a row's text is set: its font, size, line height and color.
-struct Face {
+pub struct Face {
     family: &'static str,
     size: f32,
     line_height: f32,
     weight: FontWeight,
-    color: Hsla,
+    pub color: Hsla,
+}
+
+impl Face {
+    fn set(&self) -> Set {
+        Set { family: self.family, size: self.size, weight: self.weight }
+    }
 }
 
 /// How the editor sets its text: [`super::DocEditor`]'s scale, body line
 /// height and heading scale.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sizing {
     /// The body's size over [`Type::Base`]'s: every text size (but a
     /// heading's), line height, gap and inset in proportion.
@@ -389,7 +656,7 @@ impl Sizing {
 /// ([`Headings::style`]). With `body_line_height`, a body row's line height
 /// is instead its size times that ratio
 /// ([`super::DocEditor::set_body_line_height`]).
-fn face(field: Field, row: &Row, theme: &Theme, sizing: Sizing) -> Face {
+pub fn face(field: Field, row: &Row, theme: &Theme, sizing: Sizing) -> Face {
     let Sizing {
         scale,
         body_line_height,
@@ -487,7 +754,7 @@ fn gap(g: Gap) -> f32 {
 /// The runs that set `row`'s display in `f`, `marked` (display offsets)
 /// underlined for an input method's composition, `syntax` (a code line's
 /// highlights) in their classes' colors.
-fn runs(
+pub fn runs(
     row: &Row,
     f: &Face,
     marked: Option<std::ops::Range<usize>>,
@@ -579,6 +846,19 @@ fn runs(
     out
 }
 
+/// The part of composition `marked` (source offsets) that `row` shows, in
+/// display offsets.
+pub fn marked_in(row: &Row, marked: Option<&Range<usize>>) -> Option<Range<usize>> {
+    let m = marked.filter(|m| row.lines.start <= m.start && m.start <= row.lines.end)?;
+    Some(row.display_of(m.start)..row.display_of(m.end.min(row.lines.end)))
+}
+
+/// [`marked_in`] for a table's cell, which a composition is inside of or
+/// not in.
+pub fn marked_in_cell(cell: &Row, marked: Option<&Range<usize>>) -> Option<Range<usize>> {
+    marked_in(cell, marked.filter(|m| m.end <= cell.lines.end))
+}
+
 /// The distinct colors `row` is set in, with `syntax` its highlights.
 #[cfg(test)]
 pub fn run_colors(row: &Row, field: Field, syntax: &[SyntaxSpan], theme: &Theme) -> Vec<Hsla> {
@@ -617,11 +897,94 @@ fn room_above(headings: Headings, prev: Option<&RowKind>, row: &RowKind, body: f
     }
 }
 
-/// Lay `doc` out at `width`. `marked` is the composition, in source
-/// offsets; `code` the rows left out and the code lines' highlights;
-/// `sizing` the editor's scale (every text size but a heading's, line
-/// height, gap and inset in proportion; 1 for the UI's sizes), body line
-/// height and heading scale.
+/// A layout made before, to keep the shaping of what reads the same.
+pub struct Was<'a> {
+    pub doc: &'a Doc,
+    pub layout: &'a DocLayout,
+    pub spans: &'a [Vec<SyntaxSpan>],
+}
+
+/// Which of an earlier layout's rows each row was: an edit changes rows in
+/// one place, so the ones above it and the ones below keep theirs.
+struct Kept<'a> {
+    was: &'a Was<'a>,
+    /// How many rows from the top, and then from the bottom, read as they
+    /// did.
+    above: usize,
+    below: usize,
+    rows: usize,
+}
+
+/// Whether `a` and `b` read the same in the same styles.
+fn reads_as(a: &Row, b: &Row) -> bool {
+    a.display == b.display && a.styles == b.styles
+}
+
+impl<'a> Kept<'a> {
+    fn new(doc: &Doc, was: &'a Was<'a>) -> Self {
+        let (new, old) = (&doc.rows, &was.doc.rows);
+        let (above, below) = if std::ptr::eq(doc, was.doc) {
+            (new.len(), 0)
+        } else {
+            let above = new.iter().zip(old).take_while(|(a, b)| reads_as(a, b)).count();
+            let rest = new.len().min(old.len()) - above;
+            (above, new.iter().rev().zip(old.iter().rev()).take(rest).take_while(|(a, b)| reads_as(a, b)).count())
+        };
+        Kept { was, above, below, rows: new.len() }
+    }
+
+    /// Whether row `ri` is outside what changed.
+    fn same(&self, ri: usize) -> bool {
+        ri < self.above || ri + self.below >= self.rows
+    }
+
+    /// Row `ri` as it was laid out, and as it read then: where the rows
+    /// changed, the one that was in its place.
+    fn row(&self, ri: usize) -> Option<(&'a Row, &'a RowLayout, usize)> {
+        let old = self.was.doc.rows.len();
+        let at = if ri + self.below >= self.rows {
+            old - (self.rows - ri)
+        } else if ri + self.below < old {
+            ri
+        } else {
+            return None;
+        };
+        Some((self.was.doc.rows.get(at)?, self.was.layout.rows.get(at)?, at))
+    }
+
+    /// Row `ri`'s text as it was shaped, if it reads as `row` does now, with
+    /// `spans` its highlights.
+    fn text(&self, ri: usize, row: &Row, spans: &[SyntaxSpan]) -> Option<&'a Rc<Text>> {
+        let (old, laid, at) = self.row(ri)?;
+        let had = self.was.spans.get(at).map_or(&[][..], Vec::as_slice);
+        ((self.same(ri) || reads_as(old, row)) && had == spans).then_some(&laid.lines)
+    }
+
+    /// Cell `col` of row `ri` as it was laid out, if it reads as `cell` does
+    /// now.
+    fn cell(&self, ri: usize, col: usize, cell: &Row) -> Option<&'a CellLayout> {
+        let (old, laid, _) = self.row(ri)?;
+        let had = old.table()?.cells.get(col)?;
+        (self.same(ri) || reads_as(had, cell)).then(|| laid.cells.get(col)).flatten()
+    }
+
+    /// Row `ri`'s figures as they were laid out, if it reads as `row` does
+    /// now.
+    fn figures(&self, ri: usize, row: &Row) -> &'a [Figure] {
+        match self.row(ri) {
+            Some((old, laid, _)) if self.same(ri) || reads_as(old, row) => &laid.figures,
+            _ => &[],
+        }
+    }
+}
+
+/// Lay `doc` out at `width`, keeping the shaping of what reads as it did in
+/// any of `was`. `marked` is the composition, in source offsets; `code` the rows
+/// left out and the code lines' highlights; `sizing` the editor's scale
+/// (every text size but a heading's, line height, gap and inset in
+/// proportion; 1 for the UI's sizes), body line height and heading scale.
+/// (`theme` tells runs of different colors apart, which are shaped apart; no
+/// color is kept.)
 #[allow(clippy::too_many_arguments)]
 pub fn layout(
     doc: &Doc,
@@ -630,11 +993,14 @@ pub fn layout(
     marked: Option<std::ops::Range<usize>>,
     code: Code<'_>,
     sizing: Sizing,
+    was: &[Was<'_>],
     theme: &Theme,
     window: &mut Window,
-    _cx: &mut App,
 ) -> DocLayout {
     let Sizing { scale, headings, .. } = sizing;
+    super::work::count(|w| w.laid_out += 1);
+    let kept: Vec<Kept<'_>> = was.iter().map(|was| Kept::new(doc, was)).collect();
+    let no_text: Rc<Text> = Rc::default();
     let mut rows = Vec::with_capacity(doc.rows.len());
     let mut y = px(0.0);
     let mut blocks: Vec<Bounds<Pixels>> = Vec::new();
@@ -683,7 +1049,7 @@ pub fn layout(
                 index: tables.len(),
                 marked: marked.clone(),
             };
-            let (table, laid) = lay_table(doc, ri..=last, at, sizing, theme, window);
+            let (table, laid) = lay_table(doc, ri..=last, at, sizing, &kept, theme, window);
             y = table.bounds.origin.y + table.bounds.size.height;
             tables.push(table);
             rows.extend(laid);
@@ -698,9 +1064,10 @@ pub fn layout(
             }
             rows.push(RowLayout {
                 top: y,
+                height: px(0.0),
                 left: px(CODE_INSET * scale),
                 line_height: lh,
-                lines: Vec::new(),
+                lines: no_text.clone(),
                 gutter: None,
                 hidden: true,
                 cells: Vec::new(),
@@ -760,13 +1127,11 @@ pub fn layout(
             }
         };
         let text_w = (width - left - if row.block.is_some() { px(CODE_INSET * scale) } else { px(0.0) }).max(px(20.0));
-        let marked_here = marked
-            .as_ref()
-            .filter(|m| row.lines.start <= m.start && m.start <= row.lines.end)
-            .map(|m| row.display_of(m.start)..row.display_of(m.end.min(row.lines.end)));
+        let marked_here = marked_in(row, marked.as_ref());
         if code.images(ri) {
             let at = point(left, y);
-            let (figures, height) = lay_figures(row, &f, at, text_w, &code, scale, theme, window);
+            let had: Vec<&Figure> = kept.iter().flat_map(|k| k.figures(ri, row)).collect();
+            let (figures, height) = lay_figures(row, &f, at, text_w, &code, scale, &had, theme, window);
             if row.kind == RowKind::Quote {
                 bars.push(Bounds {
                     origin: point(px(0.0), y),
@@ -775,9 +1140,10 @@ pub fn layout(
             }
             rows.push(RowLayout {
                 top: y,
+                height,
                 left,
                 line_height: height,
-                lines: Vec::new(),
+                lines: no_text.clone(),
                 gutter,
                 hidden: false,
                 cells: Vec::new(),
@@ -787,30 +1153,15 @@ pub fn layout(
             y += height;
             continue;
         }
-        let text: SharedString = row.display.clone().into();
-        let shaped = window
-            .text_system()
-            .shape_text(
-                text,
-                px(f.size),
-                &runs(row, &f, marked_here, code.spans(ri), theme),
-                Some(text_w),
-                None,
-            )
-            .map(|v| v.into_iter().collect::<Vec<_>>())
-            .unwrap_or_default();
-        let mut lines = Vec::with_capacity(shaped.len());
-        let mut at = 0;
-        let mut height = px(0.0);
-        for line in shaped {
-            let len = line.len();
-            height += lh * (line.wrap_boundaries().len() + 1) as f32;
-            lines.push((at, line));
-            at += len + 1;
-        }
-        if lines.is_empty() {
-            height = lh;
-        }
+        let spans = code.spans(ri);
+        let lines = match kept.iter().filter_map(|k| k.text(ri, row, spans)).find(|t| t.keeps(f.set(), text_w, &marked_here)) {
+            Some(text) => text.clone(),
+            None => {
+                let runs = runs(row, &f, marked_here.clone(), spans, theme);
+                Rc::new(shape(&row.display, &f, &runs, Some(text_w), marked_here, window))
+            }
+        };
+        let height = lines.height(lh);
         if row.kind == RowKind::Rule {
             rules.push(Bounds {
                 origin: point(px(0.0), y + lh / 2.0),
@@ -836,6 +1187,7 @@ pub fn layout(
         }
         rows.push(RowLayout {
             top: y,
+            height,
             left,
             line_height: lh,
             lines,
@@ -861,7 +1213,7 @@ pub fn layout(
 }
 
 /// `runs` (setting a whole row) cut to `range` of it.
-fn slice_runs(runs: &[TextRun], range: Range<usize>) -> Vec<TextRun> {
+pub fn slice_runs(runs: &[TextRun], range: Range<usize>) -> Vec<TextRun> {
     let mut out = Vec::new();
     let mut at = 0;
     for run in runs {
@@ -891,12 +1243,29 @@ fn lay_figures(
     width: Pixels,
     code: &Code<'_>,
     scale: f32,
+    was: &[&Figure],
     theme: &Theme,
     window: &mut Window,
 ) -> (Vec<Figure>, Pixels) {
     let lh = px(f.line_height);
     let gap = px(FIGURE_GAP * scale);
-    let row_runs = runs(row, f, None, &[], theme);
+    // The shaping it had of the text from `start`, and of a label.
+    let had_text = |start: usize, len: usize| {
+        was.iter().find_map(|figure| match figure {
+            Figure::Text { start: at, lines, .. } if *at == start => {
+                let was = lines.last().map_or(0, |l| l.start + l.len());
+                (was == len && lines.keeps(f.set(), width, &None)).then(|| lines.clone())
+            }
+            _ => None,
+        })
+    };
+    let had_label = |alt: &str, why: Option<&str>| {
+        let (text, _) = Label::of(alt, why);
+        was.iter().find_map(|figure| match figure {
+            Figure::Placeholder { label, .. } if label.set == f.set() && label.text == text => Some(label.clone()),
+            _ => None,
+        })
+    };
     let mut out = Vec::new();
     let mut y = at.y;
     for (pi, piece) in row.pieces().into_iter().enumerate() {
@@ -905,12 +1274,11 @@ fn lay_figures(
         }
         match piece {
             Piece::Text(range) => {
-                let lines = shape_lines(&row.display[range.clone()], f, &slice_runs(&row_runs, range.clone()), Some(width), window);
-                let height = lines
-                    .iter()
-                    .map(|(_, l)| lh * (l.wrap_boundaries().len() + 1) as f32)
-                    .fold(px(0.0), |a, b| a + b)
-                    .max(lh);
+                let lines = had_text(range.start, range.len()).unwrap_or_else(|| {
+                    let runs = slice_runs(&runs(row, f, None, &[], theme), range.clone());
+                    Rc::new(shape(&row.display[range.clone()], f, &runs, Some(width), None, window))
+                });
+                let height = lines.height(lh);
                 out.push(Figure::Text {
                     bounds: Bounds {
                         origin: point(at.x, y),
@@ -938,9 +1306,10 @@ fn lay_figures(
                                 Picture::Failed(why) => Some(why),
                                 _ => None,
                             };
-                            let text = placeholder_line(&image.alt, why.as_deref(), f, theme, window);
+                            let label = had_label(&image.alt, why.as_deref())
+                                .unwrap_or_else(|| Label::shape(&image.alt, why.as_deref(), f, theme, window));
                             let (pad_x, pad_y) = (px(PLACEHOLDER_PAD_X * scale), px(PLACEHOLDER_PAD_Y * scale));
-                            ((text.width + pad_x * 2.0).min(width), lh + pad_y * 2.0, Err(Box::new(text)))
+                            ((label.line.width + pad_x * 2.0).min(width), lh + pad_y * 2.0, Err(label))
                         }
                     };
                     if x > px(0.0) && x + w > width {
@@ -954,10 +1323,10 @@ fn lay_figures(
                     };
                     out.push(match drawn {
                         Ok(image) => Figure::Image { bounds, index, image },
-                        Err(text) => Figure::Placeholder {
+                        Err(label) => Figure::Placeholder {
                             bounds,
                             index,
-                            text,
+                            label,
                             line_height: lh,
                         },
                     });
@@ -971,34 +1340,6 @@ fn lay_figures(
     (out, (y - at.y).max(lh))
 }
 
-/// A placeholder's line: the alt text ("Image" without one) in the row's
-/// color, and why there's no image after it, muted (nothing while it
-/// loads).
-fn placeholder_line(alt: &str, why: Option<&str>, f: &Face, theme: &Theme, window: &mut Window) -> ShapedLine {
-    let alt = alt.trim();
-    let alt = if alt.is_empty() { "Image" } else { alt };
-    let base = Font {
-        weight: f.weight,
-        ..font(f.family)
-    };
-    let run = |len: usize, color: Hsla| TextRun {
-        len,
-        font: base.clone(),
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let (text, runs) = match why {
-        Some(why) => {
-            let tail = format!(" \u{00b7} {why}");
-            (format!("{alt}{tail}"), vec![run(alt.len(), f.color), run(tail.len(), theme.muted)])
-        }
-        None => (alt.to_string(), vec![run(alt.len(), theme.muted)]),
-    };
-    window.text_system().shape_line(text.into(), px(f.size), &runs, None)
-}
-
 /// Where a table's grid goes: its top, the editor's width, its scroll, and
 /// its index in [`DocLayout::tables`].
 struct Grid {
@@ -1008,25 +1349,6 @@ struct Grid {
     index: usize,
     /// An input method's composition, in source offsets.
     marked: Option<Range<usize>>,
-}
-
-/// `text`'s lines shaped in `runs`, wrapped at `wrap`: each one's start and
-/// shaping.
-fn shape_lines(text: &str, f: &Face, runs: &[TextRun], wrap: Option<Pixels>, window: &mut Window) -> Vec<(usize, WrappedLine)> {
-    let shaped = window
-        .text_system()
-        .shape_text(SharedString::from(text.to_string()), px(f.size), runs, wrap, None)
-        .map(|v| v.into_iter().collect::<Vec<_>>())
-        .unwrap_or_default();
-    let mut at = 0;
-    shaped
-        .into_iter()
-        .map(|line| {
-            let start = at;
-            at += line.len() + 1;
-            (start, line)
-        })
-        .collect()
 }
 
 /// The words of `text` (runs of non-whitespace), as byte ranges.
@@ -1058,12 +1380,24 @@ fn text_align(a: Align) -> TextAlign {
     }
 }
 
+/// A table cell's face: the body's (a paragraph's), the header's semibold and
+/// loud.
+pub fn cell_face(header: bool, cell: &Row, sizing: Sizing, theme: &Theme) -> Face {
+    let mut f = face(Field::Body, cell, theme, sizing);
+    if header {
+        f.weight = Type::BaseSemibold.weight();
+        f.color = theme.text_loud;
+    }
+    f
+}
+
 /// Lay a table's rows (`rows`, every one drawn as its grid) out at `at`.
 fn lay_table(
     doc: &Doc,
     rows: RangeInclusive<usize>,
     at: Grid,
     sizing: Sizing,
+    kept: &[Kept<'_>],
     theme: &Theme,
     window: &mut Window,
 ) -> (TableLayout, Vec<RowLayout>) {
@@ -1073,39 +1407,43 @@ fn lay_table(
     let scale = sizing.scale;
     let (pad_x, pad_y) = (CELL_PAD_X * scale, CELL_PAD_Y * scale);
     let rule = px(1.0);
-    // A cell's face: the body's (a paragraph's), the header's semibold and
-    // loud.
-    let cell_face = |header: bool, cell: &Row| {
-        let mut f = face(Field::Body, cell, theme, sizing);
-        if header {
-            f.weight = Type::BaseSemibold.weight();
-            f.color = theme.text_loud;
-        }
-        f
-    };
     let lines_of = |i: usize| doc.rows[i].table().filter(|t| t.part != TablePart::Delimiter);
 
     // What each column wants (its widest line) and holds open (its widest
     // word).
     let mut want = vec![0.0f32; n];
     let mut least = vec![0.0f32; n];
+    // Each cell's measure, and the shaping it took, unwrapped.
+    let mut measured: Vec<Vec<(f32, f32, Option<Text>)>> = Vec::new();
     for i in rows.clone() {
         let Some(t) = lines_of(i) else {
+            measured.push(Vec::new());
             continue;
         };
-        for (j, cell) in t.cells.iter().enumerate().take(n) {
-            let f = cell_face(t.part == TablePart::Header, cell);
-            let runs = runs(cell, &f, None, &[], theme);
-            for (off, line) in shape_lines(&cell.display, &f, &runs, None, window) {
+        let header = t.part == TablePart::Header;
+        let cells = t.cells.iter().enumerate().take(n).map(|(j, cell)| {
+            let f = cell_face(header, cell, sizing, theme);
+            if let Some(had) = kept.iter().filter_map(|k| k.cell(i, j, cell)).find(|c| c.lines.set == Some(f.set())) {
+                return (had.want, had.least, None);
+            }
+            let text = shape(&cell.display, &f, &runs(cell, &f, None, &[], theme), None, None, window);
+            let (mut want, mut least) = (0.0f32, 0.0f32);
+            for line in text.iter() {
                 let l = &line.unwrapped_layout;
-                want[j] = want[j].max(l.width.as_f32());
-                let text = &cell.display[off..off + line.len()];
-                for (a, z) in words(text) {
+                want = want.max(l.width.as_f32());
+                for (a, z) in words(&cell.display[line.start..line.start + line.len()]) {
                     let w = (l.x_for_index(z) - l.x_for_index(a)).as_f32();
-                    least[j] = least[j].max(w.min(MAX_WORD * scale));
+                    least = least.max(w.min(MAX_WORD * scale));
                 }
             }
+            (want, least, Some(text))
+        });
+        let cells: Vec<_> = cells.collect();
+        for (j, (w, l, _)) in cells.iter().enumerate() {
+            want[j] = want[j].max(*w);
+            least[j] = least[j].max(*l);
         }
+        measured.push(cells);
     }
     let pad = |w: f32| (w.ceil() + 2.0 * pad_x + 1.0).max(MIN_COLUMN * scale);
     let want: Vec<f32> = want.into_iter().map(pad).collect();
@@ -1131,9 +1469,10 @@ fn lay_table(
         let Some(t) = lines_of(i) else {
             laid.push(RowLayout {
                 top: y,
+                height: px(0.0),
                 left: px(0.0),
                 line_height: px(0.0),
-                lines: Vec::new(),
+                lines: Rc::default(),
                 gutter: None,
                 hidden: true,
                 cells: Vec::new(),
@@ -1144,30 +1483,31 @@ fn lay_table(
         };
         let header = t.part == TablePart::Header;
         let mut shaped = Vec::with_capacity(n);
+        let had = std::mem::take(&mut measured[i - *rows.start()]);
         let mut text_h = px(0.0);
-        for (j, cell) in t.cells.iter().enumerate().take(n) {
-            let f = cell_face(header, cell);
+        for ((j, cell), (want, least, unwrapped)) in t.cells.iter().enumerate().take(n).zip(had) {
+            let f = cell_face(header, cell, sizing, theme);
             let lh = px(f.line_height);
             let wrap = px((cols[j] - 2.0 * pad_x).max(1.0));
-            let marked = at
-                .marked
-                .as_ref()
-                .filter(|m| cell.lines.start <= m.start && m.end <= cell.lines.end)
-                .map(|m| cell.display_of(m.start)..cell.display_of(m.end));
-            let lines = shape_lines(&cell.display, &f, &runs(cell, &f, marked, &[], theme), Some(wrap), window);
-            let h = lines
-                .iter()
-                .map(|(_, l)| lh * (l.wrap_boundaries().len() + 1) as f32)
-                .fold(px(0.0), |a, b| a + b)
-                .max(lh);
-            text_h = text_h.max(h);
-            shaped.push((lines, lh, wrap));
+            let marked = marked_in_cell(cell, at.marked.as_ref());
+            let was = kept.iter().filter_map(|k| k.cell(i, j, cell)).map(|c| &c.lines).find(|t| t.keeps(f.set(), wrap, &marked));
+            let lines = match (was, unwrapped) {
+                (Some(text), _) => text.clone(),
+                // Its column has room for it as it was measured.
+                (None, Some(text)) if text.keeps(f.set(), wrap, &marked) => Rc::new(text),
+                _ => {
+                    let runs = runs(cell, &f, marked.clone(), &[], theme);
+                    Rc::new(shape(&cell.display, &f, &runs, Some(wrap), marked, window))
+                }
+            };
+            text_h = text_h.max(lines.height(lh));
+            shaped.push((lines, lh, wrap, want, least));
         }
         let row_h = text_h + px(2.0 * pad_y);
         let cells = shaped
             .into_iter()
             .enumerate()
-            .map(|(j, (lines, lh, wrap))| CellLayout {
+            .map(|(j, (lines, lh, wrap, want, least))| CellLayout {
                 cell: Bounds {
                     origin: point(col_x[j], y),
                     size: size(px(cols[j]), row_h),
@@ -1179,13 +1519,16 @@ fn lay_table(
                 lines,
                 line_height: lh,
                 align: text_align(aligns.get(j).copied().unwrap_or_default()),
+                want,
+                least,
             })
             .collect();
         laid.push(RowLayout {
             top: y,
+            height: row_h,
             left: px(0.0),
             line_height: row_h,
-            lines: Vec::new(),
+            lines: Rc::default(),
             gutter: None,
             hidden: false,
             cells,
@@ -1226,6 +1569,7 @@ fn lay_table(
     }
     let table = TableLayout {
         block: first.block.unwrap_or(0),
+        rows,
         bounds: Bounds {
             origin: point(px(0.0), at.top),
             size: size(box_w, height),
@@ -1251,7 +1595,7 @@ pub struct Found {
 /// The boxes display offsets `d` cover in `lines` drawn in `at`, one per
 /// visual line.
 fn text_boxes(
-    lines: &[(usize, WrappedLine)],
+    lines: &[Line],
     at: Bounds<Pixels>,
     line_height: Pixels,
     align: TextAlign,
@@ -1259,8 +1603,8 @@ fn text_boxes(
     out: &mut Vec<Bounds<Pixels>>,
 ) {
     let mut y = at.top();
-    for (off, line) in lines {
-        let l = &line.unwrapped_layout;
+    for line in lines {
+        let (off, l) = (line.start, &line.unwrapped_layout);
         for (s, e) in sub_lines(line) {
             let (a, b) = (d.start.max(off + s), d.end.min(off + e));
             if a < b {
@@ -1278,9 +1622,9 @@ fn text_boxes(
 }
 
 /// A shaped line's visual (wrapped) lines: each one's start and end index.
-pub fn sub_lines(line: &WrappedLine) -> Vec<(usize, usize)> {
+pub fn sub_lines(line: &Line) -> Vec<(usize, usize)> {
     let mut starts = vec![0];
-    for b in line.wrap_boundaries() {
+    for b in &line.wrap_boundaries {
         starts.push(line.unwrapped_layout.runs[b.run_ix].glyphs[b.glyph_ix].index);
     }
     let mut out = Vec::with_capacity(starts.len());
@@ -1292,7 +1636,7 @@ pub fn sub_lines(line: &WrappedLine) -> Vec<(usize, usize)> {
 }
 
 /// One visual line of the document.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Visual {
     pub row: usize,
     pub line: usize,
@@ -1305,50 +1649,88 @@ pub struct Visual {
 }
 
 impl DocLayout {
-    /// Every visual line, top to bottom.
-    pub fn visuals(&self) -> Vec<Visual> {
+    /// The rows any of which shows between `span.start` and `span.end`.
+    pub fn rows_in(&self, span: Range<Pixels>) -> Range<usize> {
+        let from = self.rows.partition_point(|r| r.top + r.height < span.start);
+        let to = self.rows.partition_point(|r| r.top <= span.end);
+        from..to.max(from)
+    }
+
+    /// Row `ri`'s visual lines, top to bottom (none for one left out).
+    pub fn visuals(&self, ri: usize) -> Vec<Visual> {
         let mut out = Vec::new();
-        for (ri, r) in self.rows.iter().enumerate() {
-            if r.hidden {
-                continue;
-            }
-            if r.lines.is_empty() {
+        let Some(r) = self.rows.get(ri).filter(|r| !r.hidden) else {
+            return out;
+        };
+        if r.lines.is_empty() {
+            out.push(Visual {
+                row: ri,
+                line: 0,
+                sub: 0,
+                top: r.top,
+                height: r.line_height,
+                start: 0,
+                end: 0,
+            });
+            return out;
+        }
+        let mut top = r.top;
+        for (li, line) in r.lines.iter().enumerate() {
+            for (si, (s, e)) in sub_lines(line).into_iter().enumerate() {
                 out.push(Visual {
                     row: ri,
-                    line: 0,
-                    sub: 0,
-                    top: r.top,
+                    line: li,
+                    sub: si,
+                    top,
                     height: r.line_height,
-                    start: 0,
-                    end: 0,
+                    start: line.start + s,
+                    end: line.start + e,
                 });
-                continue;
-            }
-            let mut top = r.top;
-            for (li, (off, line)) in r.lines.iter().enumerate() {
-                for (si, (s, e)) in sub_lines(line).into_iter().enumerate() {
-                    out.push(Visual {
-                        row: ri,
-                        line: li,
-                        sub: si,
-                        top,
-                        height: r.line_height,
-                        start: off + s,
-                        end: off + e,
-                    });
-                    top += r.line_height;
-                }
+                top += r.line_height;
             }
         }
         out
     }
 
+    /// The nearest row shown before `ri`, and the nearest at or after it.
+    fn shown_before(&self, ri: usize) -> Option<usize> {
+        self.rows[..ri.min(self.rows.len())].iter().rposition(|r| !r.hidden)
+    }
+
+    fn shown_from(&self, ri: usize) -> Option<usize> {
+        self.rows.get(ri..)?.iter().position(|r| !r.hidden).map(|i| ri + i)
+    }
+
+    /// The visual line `by` lines under `v` (over it, for less than 0).
+    /// `None` past the document's first or last.
+    pub fn step(&self, v: &Visual, by: i32) -> Option<Visual> {
+        let mut row = v.row;
+        let mut visuals = self.visuals(row);
+        let at = visuals.iter().position(|o| o.line == v.line && o.sub == v.sub).unwrap_or(0);
+        let mut at = at as isize + by as isize;
+        loop {
+            let n = visuals.len() as isize;
+            if at < 0 {
+                row = self.shown_before(row)?;
+                visuals = self.visuals(row);
+                at += visuals.len() as isize;
+            } else if at >= n {
+                at -= n;
+                row = self.shown_from(row + 1)?;
+                visuals = self.visuals(row);
+            } else {
+                return visuals.get(at as usize).copied();
+            }
+        }
+    }
+
     /// The x of display offset `d` on visual line `v`.
     pub fn x_at(&self, v: &Visual, d: usize) -> Pixels {
         let r = &self.rows[v.row];
-        let Some((off, line)) = r.lines.get(v.line) else {
+        let Some(line) = r.lines.get(v.line) else {
             return r.left;
         };
+        let off = line.start;
         let start = v.start - off;
         let i = d.clamp(v.start, v.end) - off;
         r.left + line.unwrapped_layout.x_for_index(i) - line.unwrapped_layout.x_for_index(start)
@@ -1356,9 +1738,10 @@ impl DocLayout {
 
     /// The visual line display offset `d` of row `row` sits on: the one
     /// starting at it when it falls on a wrap.
-    pub fn visual_of(&self, visuals: &[Visual], row: usize, d: usize) -> Visual {
+    pub fn visual_of(&self, row: usize, d: usize) -> Visual {
+        let visuals = self.visuals(row);
         let mut found = None;
-        for v in visuals.iter().filter(|v| v.row == row) {
+        for v in &visuals {
             if v.start <= d && d <= v.end {
                 found = Some(*v);
                 if d < v.end {
@@ -1366,12 +1749,14 @@ impl DocLayout {
                 }
             }
         }
-        found.unwrap_or_else(|| *visuals.iter().rfind(|v| v.row == row).unwrap_or(&visuals[0]))
+        // (A row left out has none: the document's first.)
+        let first = || self.visuals(self.shown_from(0)?).first().copied();
+        found.or_else(|| visuals.last().copied()).or_else(first).unwrap_or_default()
     }
 
     /// The caret's box for display offset `d` of row `row`.
-    pub fn caret(&self, visuals: &[Visual], row: usize, d: usize) -> Bounds<Pixels> {
-        let v = self.visual_of(visuals, row, d);
+    pub fn caret(&self, row: usize, d: usize) -> Bounds<Pixels> {
+        let v = self.visual_of(row, d);
         Bounds {
             origin: point(self.x_at(&v, d), v.top),
             size: size(px(1.5), v.height),
@@ -1381,9 +1766,10 @@ impl DocLayout {
     /// The display offset on visual line `v` closest to `x`.
     pub fn offset_at_x(&self, v: &Visual, x: Pixels, row_display: &str) -> usize {
         let r = &self.rows[v.row];
-        let Some((off, line)) = r.lines.get(v.line) else {
+        let Some(line) = r.lines.get(v.line) else {
             return 0;
         };
+        let off = line.start;
         let start = v.start - off;
         let base = line.unwrapped_layout.x_for_index(start);
         let mut i = line.unwrapped_layout.closest_index_for_x(x - r.left + base) + off;
@@ -1401,12 +1787,16 @@ impl DocLayout {
     }
 
     /// The visual line at `y` (the nearest one above or below the text).
-    pub fn visual_at_y(&self, visuals: &[Visual], y: Pixels) -> Visual {
-        let mut best = visuals[0];
+    pub fn visual_at_y(&self, y: Pixels) -> Visual {
+        // It's in the first row that ends under `y`, or that one or the one
+        // before it is the nearest.
+        let under = self.rows.partition_point(|r| r.top + r.height <= y);
+        let rows = [self.shown_before(under), self.shown_from(under)];
+        let mut best = Visual::default();
         let mut dist = f32::MAX;
-        for v in visuals {
+        for v in rows.into_iter().flatten().flat_map(|ri| self.visuals(ri)) {
             if v.top <= y && y < v.top + v.height {
-                return *v;
+                return v;
             }
             let d = if y < v.top {
                 (v.top - y).as_f32()
@@ -1415,7 +1805,7 @@ impl DocLayout {
             };
             if d < dist {
                 dist = d;
-                best = *v;
+                best = v;
             }
         }
         best
@@ -1423,9 +1813,7 @@ impl DocLayout {
 
     /// The source offset at `pos`.
     pub fn hit(&self, doc: &Doc, pos: Point<Pixels>) -> usize {
-        let visuals = self.visuals();
-        let v = self.visual_at_y(&visuals, pos.y);
-        self.source_at(doc, &v, pos)
+        self.source_at(doc, &self.visual_at_y(pos.y), pos)
     }
 
     /// The source offset on visual line `v` closest to `pos`: by its x, and
@@ -1465,14 +1853,14 @@ impl DocLayout {
                 lines,
                 line_height,
             } => {
-                let subs: Vec<(usize, &WrappedLine, usize, usize, bool)> = lines
+                let subs: Vec<(usize, &Line, usize, usize, bool)> = lines
                     .iter()
-                    .flat_map(|(at, line)| {
+                    .flat_map(|line| {
                         let subs = sub_lines(line);
                         let last = subs.len().saturating_sub(1);
                         subs.into_iter()
                             .enumerate()
-                            .map(move |(k, (s, e))| (*at, line, s, e, k == last))
+                            .map(move |(k, (s, e))| (line.start, line, s, e, k == last))
                     })
                     .collect();
                 if subs.is_empty() {
@@ -1526,8 +1914,7 @@ impl DocLayout {
 
     /// The box of the row the cell at `at` is in, or of its `column`.
     pub fn track(&self, at: CellAt, column: bool) -> Option<Bounds<Pixels>> {
-        let table = self.rows.get(at.row)?.table;
-        let rows = self.rows.iter().filter(|r| r.table == table);
+        let rows = self.table_of(at.row).and_then(|t| self.rows.get(t.rows.clone())).unwrap_or_default().iter();
         let mut boxes: Vec<Bounds<Pixels>> = if column {
             rows.filter_map(|r| r.cells.get(at.col)).map(|c| c.cell).collect()
         } else {
@@ -1546,13 +1933,14 @@ impl DocLayout {
             }
         }
         let (row, d) = doc.locate(src);
-        self.caret(&self.visuals(), row, d)
+        self.caret(row, d)
     }
 
     /// The row whose checkbox is at `pos`.
     pub fn check_at(&self, pos: Point<Pixels>) -> Option<usize> {
-        self.rows.iter().position(
-            |r| matches!(r.gutter, Some((Gutter::Check(_), b)) if check_box(b).dilate(px(4.0)).contains(&pos)),
+        let near = px(CHECK);
+        self.rows_in(pos.y - near..pos.y + near).find(
+            |&i| matches!(self.rows[i].gutter, Some((Gutter::Check(_), b)) if check_box(b).dilate(px(4.0)).contains(&pos)),
         )
     }
 
@@ -1590,14 +1978,31 @@ impl DocLayout {
         out
     }
 
-    /// Selection boxes for source range `sel`.
-    pub fn selection(&self, doc: &Doc, sel: std::ops::Range<usize>) -> Vec<Bounds<Pixels>> {
+    /// [`Self::found`] for the matches in `rows`: `matches` are in order, so
+    /// the rest aren't looked at.
+    pub fn found_in(&self, doc: &Doc, matches: &[Range<usize>], rows: Range<usize>) -> Vec<Found> {
+        // The matches before row `ri` (a match is in the last row starting
+        // at or before it).
+        let before = |ri: usize| match doc.rows.get(ri) {
+            _ if ri == 0 => 0,
+            Some(row) => matches.partition_point(|m| m.start < row.lines.start),
+            None => matches.len(),
+        };
+        let from = before(rows.start);
+        let mut out = self.found(doc, &matches[from..before(rows.end).max(from)]);
+        for found in &mut out {
+            found.index += from;
+        }
+        out
+    }
+
+    /// Selection boxes for source range `sel`, in `rows`.
+    pub fn selection(&self, doc: &Doc, sel: std::ops::Range<usize>, rows: Range<usize>) -> Vec<Bounds<Pixels>> {
         if sel.is_empty() {
             return Vec::new();
         }
-        let visuals = self.visuals();
         let mut out = Vec::new();
-        for (ri, row) in doc.rows.iter().enumerate() {
+        for (ri, row) in doc.rows.iter().enumerate().take(rows.end).skip(rows.start) {
             if sel.end < row.lines.start || sel.start > row.lines.end.max(row.content_start) {
                 continue;
             }
@@ -1622,10 +2027,11 @@ impl DocLayout {
             } else {
                 row.display_of(sel.end)
             };
-            for v in visuals.iter().filter(|v| v.row == ri) {
+            let visuals = self.visuals(ri);
+            for (k, v) in visuals.iter().enumerate() {
                 let a = d0.max(v.start);
                 let b = d1.min(v.end);
-                let is_last = !visuals.iter().any(|o| o.row == ri && o.top > v.top);
+                let is_last = k + 1 == visuals.len();
                 if a > b || (a == b && !(past_end && is_last)) {
                     continue;
                 }
