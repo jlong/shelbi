@@ -64,17 +64,32 @@ mac2: Mac14,2 (Apple M2), 8 cores, 16 GB, macOS 26.4 (25E246), on AC power. It w
   - app resident memory 86.3 -> 86.3 MiB and 93.8 -> 93.8 MiB on two runs;
   - the two sessions 38.8 -> 39.2 and 38.8 -> 39.4 MiB.
   - The memory budgets (20 MiB app, 4 MiB sessions) are provisional until there are more runs.
-- **Stream, many and switch**: the window was covered or the screen locked on every run today, so they are not measured yet. The budgets come from `dt-terminal-perf-multiclient`'s runs: palette p50 10 to 17 ms and worst 18; switch p50 21 ms and worst 23; hidden frames 0.
+- **Stream, many and switch**: the window was covered or the screen locked on every run today, so they weren't measured then (see the full run below). The budgets come from `dt-terminal-perf-multiclient`'s runs: palette p50 10 to 17 ms and worst 18; switch p50 21 ms and worst 23; hidden frames 0.
+
+## Full run on a second Mac (Jan 1)
+
+The first complete run of the desktop and active suites through `check.sh`, on an unlocked and idle Mac16,12 (Apple M4), 10 cores, 32 GB, macOS 26.6.2, on AC power. The build is 0c9eb9c7, `--quick` (one run each), load 2.5 to 3.9. The budgets are still the ones set on mac2.
+
+| Scenario | Metric | Value | Budget |
+|---|---|---|---|
+| quiet | app CPU | 0.67% | 1% |
+| quiet | hub CPU | 0.20% | 1% |
+| quiet | app process starts | 0/min | 2/min |
+| working | app CPU | 0.60% | 1% |
+| 2 windows, working | app CPU | 0.47% | 1.5% |
+| hidden output | app CPU | 0.93% | 1.5% |
+| all four | draws | 0/s | 1 to 2/s |
+| stream, Claude session | palette, one sample | 23.2 ms | p50 40 ms, max 120 ms |
+| many (6 streaming) | hidden frames | 0/s | 1/s |
+| many (6 streaming) | switch p50 / max | 14.4 / 26.6 ms | 60 / 200 ms |
+| churn, 60 cycles | failures | 0 | 0 |
+| churn, 60 cycles | app / sessions memory growth | 0.1 / 0.6 MiB | 20 / 4 MiB |
+
+- `check.sh --only desktop` scenarios: all **PASS**. `check.sh --only active`: **PASS**, run separately a few minutes later.
+- `check.sh --self-test --only desktop`: **passed**. `vsync-loop` drew 60.4 times a second and `no-layers` 12.1, against a budget of 1.
+- A `bench` build finds its recorded session by the path it was built in. Copied to another Mac, the active suite comes back INCOMPLETE ("No such file or directory"). Build it on the Mac that runs it.
 
 ## Not yet verified
 
-- The desktop and active suites through `check.sh`, and `--self-test` on the desktop (both knobs). mac2's screen was locked through most of the task, and on a locked screen the Chat view never attaches (it attaches once its window lays out). `check.sh` reports those runs as INCOMPLETE with that reason. With the screen unlocked, run:
-
-  ```
-  scripts/perf/check.sh --only desktop --only active
-  scripts/perf/check.sh --self-test --only desktop
-  ```
-
-  Then record the medians and the load here, taken while the machine is quiet, and tighten the provisional budgets.
-- `app_spawns_per_min` for the quiet app: interposed, but not measured on a visible window.
+- The default three runs of each scenario. The full run above was `--quick`, one run each, so the provisional budgets stay as they are until there are more.
 - A remote that comes back (reconnect latency). The fake remote can only fail; a reachable fake needs a far `shelbi` under a scratch home, as the hub-idle-cpu profile did. The controlled failure case (`down-1`, `down-3`) covers the backoff class.
