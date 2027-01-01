@@ -26,7 +26,12 @@ How a phone (and later a remote window) reads and acts on a hub. Built in rm-api
 Every write except `add` names the state it expects (`IssueRevision`: status plus updated_at, the daemon's expected-state gate). A stale write is refused with kind `stale` and a sentence like "web-12 moved to review since you last looked (you saw it in in-progress). Nothing was changed: refresh and try again."
 
 - **Edit** names the text it replaces (`expect_title` with `title`, `expect_body` with `body`; one without the other is `bad_request`). The daemon refuses the edit when the stored text differs. This is what protects a GitHub or Linear board, where a same-status revision bump reads as Shelbi's own write.
-- **Accept** names the commit reviewed: `head`, as `Review.head` and `ReviewDiff.head` gave it (the review slot's `HEAD`; empty when the changes can't be read). The hub re-reads the slot's head and refuses as stale when it moved. The gap: the check runs in the relay just before the accept goes to the daemon, not inside the daemon's merge, so a commit that lands in that window (or reaches the branch without reaching the review slot) is merged unseen. Closing it needs the merge itself to check the head (for GitHub, `gh pr merge --match-head-commit`), a change to the control protocol.
+- **Accept** names the commit reviewed: `head`, as `Review.head` and `ReviewDiff.head` gave it (the review slot's `HEAD`; empty when the changes can't be read). For an issue with a branch:
+  - The hub re-reads the slot's head and refuses as stale when it moved. When the head can't be read, the accept is refused with why (`failed`): nothing could hold the merge to what was reviewed.
+  - Otherwise the daemon is sent `MutationKind::ApproveReviewed { head }` (control protocol v17), and its merge lands that commit and nothing else. A pull request merges with `gh pr merge --match-head-commit <head>`, so GitHub refuses it if the head moved, however late. A branch merged with git (through origin, or in a repo with none) is read once, refused unless it is at `head` ("branch `x` moved after it was reviewed ..."), and merged by that commit. A branch that doesn't descend from the target is rebased for the merge only. Under Zen, the commit CI graded and the reviewed one must be the same.
+  - An issue with no branch (it hands off a result) has nothing to merge, and is accepted as a plain `Approve`.
+  - A person's own accept (TUI, desktop app, CLI) still sends `Approve`, unpinned.
+  - What's left: a `push_branch` before `merge` on the accept edge still pushes the local branch first. If that publishes a commit nobody reviewed, the merge is refused, but the commit stays pushed.
 - **Zen** is `set_zen { to, expected }`: set to `to` when it is `expected`, in one step under `state.json`'s lock (the daemon's `StateWrite::SetZen`, control protocol v17). Already at `to` is a success, so two phones turning it off at once both end off. Paused is its own mode, not "on".
 
 The hub's writes go through a `HubDaemon`: this machine's daemon (`LiveDaemon`) in a real relay, and the daemon's own code run in-process in `local.rs`'s tests (`mutate::apply_expecting`, the gate the daemon's control socket runs too).
@@ -46,9 +51,10 @@ other_devices:
 ```
 
 - No file: everything is offered.
-- A file that can't be read or parsed (including a key it doesn't know, so a typo can't grant anything) fails closed: the relay keeps the last policy that read, and with none offers nothing, as `unsettled`, with the reason in the welcome's `notice`.
+- A file that can't be read or parsed, or is empty, fails closed. That includes a key it doesn't know, so a typo can't grant anything, and a save that truncates first, caught between. The relay keeps the last policy that read, and with none offers nothing, as `unsettled`, with the reason in the welcome's `notice`. The notice names the file (`remote.yaml`), never its path.
+- A file that read and then vanishes (an editor saving by deleting and writing again) keeps its last policy for one recheck (5 s, by time, as a relay's connections share the reader) before it counts as removed. A file that was never there means the defaults at once.
 - The device is the relay's hidden `--device <name>` argument, to be set by pairing's authorized_keys line (rm-pairing), never by the client's own hello.
-- A relay started with `--device` offers only what a phone needs: `remote`, and `session` for the orchestrator's and the workspaces' agents (what the API's `attach` names). `query`, `control`, `changes`, `pane`, `drop`, `simulator` and `session`'s other targets are refused, so device limits can't be gone around through `control`.
+- A relay started with `--device` offers only what a phone needs: `remote`, and `session` for the orchestrator's and the workspaces' agents (what the API's `attach` names). `query`, `control`, `changes`, `pane`, `drop`, `simulator` and `session`'s other targets are refused, so device limits can't be gone around through `control`. The relay's own session list and `Open` by short id are refused too (`RelayServices::refuse_local_sessions`): the list is empty and an `Open` answers an `OpenError`. Without `--device`, both work as before.
 
 ## Older hubs
 
