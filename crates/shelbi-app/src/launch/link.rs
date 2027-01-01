@@ -45,6 +45,7 @@ use super::ssh::{
 };
 use crate::source::remote::RelayLink;
 use crate::source::wire::Querier;
+use super::window::WindowAgreement;
 
 /// How long to wait for the end of `ssh`'s stderr once it has ended.
 const LAST_WORDS_WAIT: Duration = Duration::from_millis(200);
@@ -245,6 +246,9 @@ pub struct HostLink {
     opens: AtomicU64,
     /// The machine is known to be offline ([`set_offline`](Self::set_offline)).
     offline: AtomicBool,
+    /// What this machine and the host have in common, from the host's last
+    /// listing ([`agree`](Self::agree)).
+    agreement: Mutex<Option<Arc<WindowAgreement>>>,
 }
 
 impl HostLink {
@@ -262,6 +266,7 @@ impl HostLink {
             opening: Mutex::new(None),
             opens: AtomicU64::new(0),
             offline: AtomicBool::new(false),
+            agreement: Mutex::new(None),
         }
     }
 
@@ -291,6 +296,15 @@ impl HostLink {
     pub fn with_pause(mut self, pause: Duration) -> HostLink {
         self.pause = pause;
         self
+    }
+
+    /// What the host's listing said this machine may use of it. Every window,
+    /// pane and read on the host holds to it from now on. Set before the
+    /// first [`connect`](Self::connect), and again by each reconnect's check
+    /// ([`crate::remote_window::reconnect_check`]), since the host may have been
+    /// updated meanwhile.
+    pub fn agree(&self, agreement: WindowAgreement) {
+        *self.agreement.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(agreement));
     }
 
     /// Whether the current channel is up.
@@ -396,7 +410,13 @@ impl RelayLink for HostLink {
         self.channel()?.open_query()
     }
     fn open_service(&self, service: RelayService) -> Result<RelayStream, ClientError> {
+        if let Some(feature) = crate::window_features::of_service(&service) {
+            self.allows(feature).map_err(ClientError::NotAgreed)?;
+        }
         self.channel()?.open_service(service)
+    }
+    fn agreement(&self) -> Option<Arc<WindowAgreement>> {
+        self.agreement.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
     fn list_sessions(&self) -> Result<Vec<RelaySession>, ClientError> {
         self.channel()?.list_sessions()

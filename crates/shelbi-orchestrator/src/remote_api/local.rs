@@ -573,7 +573,8 @@ fn job_state(state: &RowState) -> (JobState, Option<String>, Option<i32>) {
 pub fn shape_jobs(read: JobsRead) -> Result<Vec<JobInfo>, RemoteError> {
     let rows: Vec<JobRow> = match read {
         JobsRead::Jobs { running, finished, tails } => shelbi_app::jobs::job_rows(&running, &finished, &tails),
-        JobsRead::Unavailable => Vec::new(),
+        // Only a window on another machine reads these.
+        JobsRead::Unavailable | JobsRead::NotHere(_) => Vec::new(),
         JobsRead::Failed(message) => return Err(RemoteError::failed(message)),
     };
     Ok(rows

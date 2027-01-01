@@ -33,21 +33,21 @@ if [[ "$version" != "$tag_version" ]]; then
   exit 1
 fi
 
-# The remote API's recorded answers (`crates/shelbi-remote-api/recorded/`):
-# each release keeps what its hub answered, so later clients are tested against
-# it (`scripts/release/record-remote-api.sh`). A tree from before the remote API
-# has no `current/` and nothing to check.
-recorded="crates/shelbi-remote-api/recorded"
-if [[ -d "$recorded/current" ]]; then
+# The recorded answers: each release keeps what its hub answered a phone and a
+# remote window, so later clients are tested against it
+# (`scripts/release/record-remote-api.sh`). A tree from before a recording has no
+# `current/` there and nothing to check.
+for recorded in crates/shelbi-remote-api/recorded crates/shelbi-app/recorded/window; do
+  [[ -d "$recorded/current" ]] || continue
   if [[ ! -d "$recorded/$version" ]]; then
-    echo "no recorded remote API answers for $version: run scripts/release/record-remote-api.sh and commit $recorded/$version" >&2
+    echo "no recorded answers for $version in $recorded: run scripts/release/record-remote-api.sh and commit $recorded/$version" >&2
     exit 1
   fi
   if ! diff -rq "$recorded/current" "$recorded/$version" >/dev/null; then
     echo "$recorded/$version differs from $recorded/current: run scripts/release/record-remote-api.sh on the version bump" >&2
     exit 1
   fi
-fi
+done
 
 # The desktop app is its own Cargo workspace (`desktop/`), so it can't inherit
 # the workspace version; its literal `version` must track it. Resolved from the

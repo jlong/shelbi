@@ -1,0 +1,57 @@
+{
+  "answer": {
+    "Ok": {
+      "answer": "config_skeleton",
+      "value": {
+        "active_jobs": 0,
+        "board_banner": null,
+        "board_loading": false,
+        "collapsed_machines": [],
+        "config_error": null,
+        "daemon_version_line": null,
+        "daemon_version_mismatch": false,
+        "nav": [
+          {
+            "label": "Orchestrator",
+            "view": {
+              "session": "orch"
+            }
+          },
+          {
+            "label": "Issues",
+            "view": "issues"
+          },
+          {
+            "label": "Documentation",
+            "view": "docs"
+          },
+          {
+            "label": "Changelog",
+            "view": "changelog"
+          }
+        ],
+        "orchestrator_status": null,
+        "project_label": "My project",
+        "reviews": [],
+        "session_lost": null,
+        "status_line": "",
+        "unread_errors": 0,
+        "workspaces": [
+          {
+            "agent": null,
+            "badge": "loading",
+            "current_task": null,
+            "is_remote": false,
+            "machine": "hub",
+            "name": "alpha"
+          }
+        ],
+        "zen_mode": "off"
+      }
+    }
+  },
+  "query": {
+    "project": "far-project",
+    "query": "config_skeleton"
+  }
+}

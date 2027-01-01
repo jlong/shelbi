@@ -114,6 +114,7 @@ fn fixture() -> CommandModel {
         launch_screen: true,
         remote_connect: true,
         remote_host: None,
+        remote_agreement: None,
         // Another project is open: Close All Other Projects is listed.
         open_others: vec![ProjectItem {
             slug: "beta".into(),
@@ -781,7 +782,7 @@ fn switch_orchestrator_reaches_the_host_with_a_project() {
     assert_eq!(s.client.overlay(), None);
     // A remote window switches its far project's orchestrator.
     assert_eq!(
-        shelbi_app::remote_window::command_unavailable(&CommandKind::SwitchOrchestrator, "devbox"),
+        shelbi_app::remote_window::command_unavailable(&CommandKind::SwitchOrchestrator, "devbox", None),
         None
     );
 
@@ -814,7 +815,8 @@ fn switch_session_names_the_shown_worker_session() {
     assert_eq!(
         shelbi_app::remote_window::command_unavailable(
             &CommandKind::SwitchSession { workspace: "alpha-1".into() },
-            "devbox"
+            "devbox",
+            None
         ),
         None
     );

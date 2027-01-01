@@ -20,6 +20,9 @@ shelbi-palette = { workspace = true }
 # (serde/std only), so the `no_ui_deps` guard still holds.
 shelbi-proto = { workspace = true }
 shelbi-client = { workspace = true }
+# The feature list two machines agree on before a remote window opens in full
+# (`window`). Types and rules only.
+shelbi-remote-api = { workspace = true }
 # A split pane's Runner and Agent launches (`panes::launch`) build their
 # command lines with the runner adapters dispatch uses. serde_json only.
 shelbi-agent = { workspace = true }

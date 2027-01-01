@@ -808,7 +808,7 @@ mod tests {
     fn only_an_older_managed_copy_is_offered_an_update() {
         let managed = "/home/me/.shelbi/bin/shelbi";
         assert_eq!(update_for(managed, "0.16.4", "0.17.0"), Some(SetupKind::Update { from: "0.16.4".into() }));
-        assert!(update_for(managed, "0.17.0", "0.17.1").is_some(), "the full window needs the exact version");
+        assert!(update_for(managed, "0.17.0", "0.17.1").is_some(), "a patch release apart");
         assert!(update_for(managed, "an unknown version", "0.17.0").is_some());
         assert_eq!(update_for(managed, "0.17.0", "0.17.0"), None);
         assert_eq!(update_for(managed, "0.18.0", "0.17.0"), None, "never a downgrade");

@@ -1,0 +1,50 @@
+{
+  "answer": {
+    "Ok": {
+      "answer": "search_corpus",
+      "value": {
+        "changelog": [
+          {
+            "author": "orchestrator",
+            "date": "2027-01-01T00:00:00Z",
+            "description": "Shipped.",
+            "extra_links": [
+              {
+                "id": "t-1",
+                "kind": "issue"
+              }
+            ],
+            "id": "2027-01-01-193345-remote-windows-read-over-the-relay",
+            "links": [
+              {
+                "id": "t-1",
+                "kind": "issue"
+              }
+            ],
+            "title": "Remote windows read over the relay"
+          }
+        ],
+        "issues": [
+          {
+            "body": "What it asks for.\n",
+            "category": "handoff",
+            "id": "t-1",
+            "status": "Review",
+            "title": "Far issue t-1"
+          },
+          {
+            "body": "What it asks for.\n",
+            "category": "done",
+            "id": "t-2",
+            "status": "Done",
+            "title": "Far issue t-2"
+          }
+        ]
+      }
+    }
+  },
+  "query": {
+    "project": "far-project",
+    "query": "search_corpus"
+  }
+}

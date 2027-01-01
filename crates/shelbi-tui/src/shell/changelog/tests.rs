@@ -1304,7 +1304,7 @@ fn a_project_with_no_changelog_shows_the_set_up_screen_on_the_changelog_branch()
     assert_eq!(step, Step::StorageWork);
     let work = page.take_storage_work();
     assert!(
-        matches!(&work[..], [StorageWork::Apply { config, move_entries: false }] if config.branch_name() == "docs/changelog"),
+        matches!(&work[..], [StorageWork::Apply { config, move_entries: false, .. }] if config.branch_name() == "docs/changelog"),
         "{work:?}"
     );
     // Set up: the page says so, and its next read (set up) shows the

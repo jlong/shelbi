@@ -41,8 +41,8 @@ daemon is running, and every registered project with its `repo:` location
 
 A remote client runs `shelbi remote list --json` over SSH; you can run it by
 hand to check what a client will see. The desktop app opens its full window for
-a project here only when this version matches its own exactly (see
-[Remote sessions](/docs/concepts/remote-sessions)).
+a project here when both have the features it needs, whatever
+their versions (see [Remote sessions](/docs/concepts/remote-sessions)).
 
 ```text
 $ shelbi remote list
@@ -58,7 +58,7 @@ With no registered projects it prints `No projects.`
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `-y, --yes` | bool | false | `connect`: start Shelbi on the other machine without asking when it isn't running. |
-| `--json` | bool | false | `list`: print the listing as JSON: `protocol`, `version`, `user`, `daemon_running`, `projects` (each with `name`, optional `label`, and `path`), and `native`, the protocol numbers the desktop app's full window needs (absent from a Shelbi that predates it). |
+| `--json` | bool | false | `list`: print the listing as JSON: `protocol`, `version`, `user`, `daemon_running`, `projects` (each with `name`, optional `label`, and `path`), and `features`, what this Shelbi offers the desktop app's full window (absent from a Shelbi that predates the list). |
 | `--root <PATH>` | string | install-time default / `$SHELBI_ROOT` / `~/.shelbi` | Override the Shelbi root directory. |
 
 ## See also

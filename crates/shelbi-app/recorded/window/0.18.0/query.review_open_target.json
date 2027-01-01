@@ -1,0 +1,17 @@
+{
+  "answer": {
+    "Ok": {
+      "answer": "review_open_target",
+      "value": {
+        "queued": {
+          "title": "Far issue t-1"
+        }
+      }
+    }
+  },
+  "query": {
+    "project": "far-project",
+    "query": "review_open_target",
+    "task": "t-1"
+  }
+}

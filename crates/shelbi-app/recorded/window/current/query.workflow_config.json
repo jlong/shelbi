@@ -1,0 +1,41 @@
+{
+  "answer": {
+    "Ok": {
+      "answer": "workflow_config",
+      "value": {
+        "agents": [
+          "adversarial",
+          "developer",
+          "orchestrator",
+          "qa",
+          "review",
+          "security"
+        ],
+        "default_workflow": "task",
+        "dir": "/home/recorded/.shelbi/projects/far-project/workflows",
+        "local": null,
+        "project": "far-project",
+        "project_path": "/home/recorded/.shelbi/projects/far-project.yaml",
+        "project_text": "name: My project\nrepo: ''\ndefault_branch: main\ndefault_workflow: task\norchestrator:\n  runner: claude\nagent_runners:\n  claude:\n    command: claude\n    flags: []\nmachines:\n  - name: hub\n    kind: local\n    work_dir: /tmp\nworkspaces:\n  - name: alpha\n    machine: hub\n",
+        "statuses_path": "/home/recorded/.shelbi/projects/far-project/workflows/statuses.yaml",
+        "statuses_text": "statuses:\n- id: backlog\n  name: Backlog\n  category: backlog\n- id: todo\n  name: To Do\n  category: ready\n- id: in-progress\n  name: In Progress\n  category: active\n- id: review\n  name: Review\n  category: handoff\n- id: done\n  name: Done\n  category: done\n",
+        "workflows": [
+          {
+            "path": "/home/recorded/.shelbi/projects/far-project/workflows/subtask.yaml",
+            "stem": "subtask",
+            "text": "name: subtask\ndescription: Focused work that merges back into a parent task.\nstatuses:\n- id: todo\n  owner: user\n- id: in-progress\n  owner: agent\n  agent: developer\n- id: done\n  owner: user\ntransitions:\n- from: todo\n  to: in-progress\n- from: in-progress\n  to: done\n"
+          },
+          {
+            "path": "/home/recorded/.shelbi/projects/far-project/workflows/task.yaml",
+            "stem": "task",
+            "text": "name: task\ndescription: Branch work with a review gate.\nstatuses:\n- id: backlog\n  owner: user\n  agent: orchestrator\n- id: todo\n  owner: agent\n  agent: orchestrator\n- id: in-progress\n  owner: agent\n  agent: developer\n- id: review\n  owner: user\n  agent: review\n  tags: [review]\n- id: done\n  owner: user\ntransitions:\n- from: in-progress\n  to: review\n- from: review\n  to: done\n"
+          }
+        ]
+      }
+    }
+  },
+  "query": {
+    "project": "far-project",
+    "query": "workflow_config"
+  }
+}

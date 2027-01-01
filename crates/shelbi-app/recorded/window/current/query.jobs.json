@@ -1,0 +1,42 @@
+{
+  "answer": {
+    "Ok": {
+      "answer": "jobs",
+      "value": {
+        "jobs": {
+          "finished": [
+            {
+              "estimate": "1m",
+              "finished_at": "2027-01-01T00:00:00Z",
+              "id": "j2",
+              "kind": "command",
+              "label": "build",
+              "started_at": "2027-01-01T00:00:00Z",
+              "started_in": "orchestrator",
+              "status": "failed",
+              "target": "make"
+            }
+          ],
+          "running": [
+            {
+              "estimate": "1m",
+              "id": "j1",
+              "kind": "command",
+              "label": "build",
+              "started_at": "2027-01-01T00:00:00Z",
+              "started_in": "orchestrator",
+              "target": "make"
+            }
+          ],
+          "tails": {
+            "j1": "j1 printed this"
+          }
+        }
+      }
+    }
+  },
+  "query": {
+    "project": "far-project",
+    "query": "jobs"
+  }
+}

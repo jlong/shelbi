@@ -72,7 +72,7 @@ pub fn open_failure(machine: &str, e: &ClientError) -> String {
         ClientError::Relay(why) if why == shelbi_proto::UNKNOWN_SERVICE => too_old(machine),
         // It says why in a sentence, naming the machine it's about, which may be
         // one further on.
-        ClientError::Relay(why) => why.clone(),
+        ClientError::Relay(why) | ClientError::NotAgreed(why) => why.clone(),
         _ => format!("Couldn't send files to {machine}: it can't be reached."),
     }
 }

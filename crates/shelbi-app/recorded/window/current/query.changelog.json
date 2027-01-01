@@ -1,0 +1,45 @@
+{
+  "answer": {
+    "Ok": {
+      "answer": "changelog",
+      "value": {
+        "entries": [
+          {
+            "author": "orchestrator",
+            "date": "2027-01-01T00:00:00Z",
+            "description": "Shipped.",
+            "extra_links": [
+              {
+                "id": "t-1",
+                "kind": "issue"
+              }
+            ],
+            "id": "2026-11-02-100000-remote-windows-read-over-the-relay",
+            "links": [
+              {
+                "id": "t-1",
+                "kind": "issue"
+              }
+            ],
+            "title": "Remote windows read over the relay"
+          }
+        ],
+        "error": null,
+        "project": "far-project",
+        "skipped": 0,
+        "stamp": {
+          "entries": 1,
+          "modified": {
+            "nanos_since_epoch": 0,
+            "secs_since_epoch": 1798761600
+          }
+        }
+      }
+    }
+  },
+  "query": {
+    "project": "far-project",
+    "query": "changelog",
+    "unless": null
+  }
+}

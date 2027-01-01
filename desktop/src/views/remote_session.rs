@@ -179,7 +179,7 @@ pub fn decide_with(
 }
 
 /// Reach `session`'s host (blocking: `ssh`): its listing decides
-/// ([`remote_window::choose`]'s rule: this exact version, these protocols),
+/// ([`remote_window::choose`]'s rule: both have what a window needs),
 /// then its link from `link_for` opens, checking the host first
 /// ([`RemoteConnector::connect`], which never starts its daemon). What
 /// failed, and how, is kept for the machine registry's state.
@@ -245,14 +245,14 @@ pub fn reach_listed(
     remote: Arc<dyn RemoteConnector>,
     link_for: &dyn Fn(&str) -> Arc<HostLink>,
 ) -> Reached {
-    let decision = listing.window_decision();
-    if !decision.is_native() {
-        return Reached::NotNative {
-            notice: decision.notice(&session.host),
-            listing,
-        };
-    }
+    let decision = listing.window_decision(&session.host);
+    let notice = decision.notice(remote_window::bare_host(&session.host));
+    let Some(agreement) = decision.agreement() else {
+        return Reached::NotNative { notice, listing };
+    };
     let link = link_for(&session.host);
+    // Everything over the link holds to what both have.
+    link.agree(agreement);
     // The user is opening this host, and its listing just came back: an
     // earlier No to a sign-in no longer stands.
     link.allow_sign_in();
@@ -271,10 +271,10 @@ pub fn reach_listed(
 /// How reaching a host went ([`reach_with`]).
 #[derive(Clone)]
 pub enum Reached {
-    /// The same Shelbi, its link up.
+    /// It shares what a window needs, and its link is up.
     Native { listing: RemoteListing, link: Arc<HostLink> },
-    /// Its listing read, but it can't have the full window here (another
-    /// version, other protocols): the line saying so, and the listing (its
+    /// Its listing read, but it can't have the full window here (it lacks a
+    /// feature one needs, or is too old to say): the line saying so, and the listing (its
     /// machine screen offers each project in the terminal view).
     NotNative { notice: Option<String>, listing: RemoteListing },
     /// No listing (`notice` is `None`: the terminal view says what's wrong
@@ -840,8 +840,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_host_another_patch_release_apart_opens_the_terminal_view() {
-        // The same protocols, a patch release apart: exact versions only.
+    fn a_host_another_patch_release_apart_opens_the_full_window() {
+        // Another version with the same features.
         let mut parts: Vec<u64> = env!("CARGO_PKG_VERSION")
             .split(['.', '-'])
             .take(3)
@@ -852,30 +852,36 @@ pub(crate) mod tests {
         let remote = Arc::new(
             FakeRemote::new()
                 .with_host("devbox", "jlong", &[("shelbi", "~/shelbi")])
-                .with_far_version("devbox", &other, Some(shelbi_app::launch::NativeCapability::current())),
+                .with_far_version("devbox", &other, Some(shelbi_app::launch::window::current())),
         );
-        let Decided::Terminal { notice: Some(notice) } = decide_with(&session(), remote, &no_link) else {
-            panic!("a patch release apart opens the terminal view");
+        let far = crate::remote_fixture::FarHost::new("patch");
+        let link = far.link.clone();
+        let Decided::Native { link, listing } = decide_with(&session(), remote, &move |_| link.clone()) else {
+            panic!("a patch release apart opens in full");
         };
-        assert!(notice.contains(&other), "{notice}");
+        assert_eq!(listing.version, other);
+        use shelbi_app::source::remote::RelayLink;
+        assert_eq!(link.agreement().expect("agreed before the link opened").notice(), None);
     }
 
     #[test]
-    fn another_far_version_opens_the_terminal_view_with_the_notice() {
+    fn a_host_that_lacks_what_a_window_needs_opens_the_terminal_view_with_the_notice() {
+        use shelbi_app::launch::window;
+        let without_sessions = window::current().into_iter().filter(|f| f.name() != window::SESSIONS).collect();
         let remote = Arc::new(
             FakeRemote::new()
                 .with_host("devbox", "jlong", &[("shelbi", "~/shelbi")])
-                .with_far_version("devbox", "0.0.1", Some(shelbi_app::launch::NativeCapability::current())),
+                .with_far_version("devbox", "0.0.1", Some(without_sessions)),
         );
         let Decided::Terminal { notice: Some(notice) } = decide_with(&session(), remote, &no_link) else {
-            panic!("another version opens the terminal view, saying why");
+            panic!("it opens the terminal view, saying why");
         };
         let here = if cfg!(target_os = "macos") { "this Mac" } else { "this computer" };
         assert_eq!(
             notice,
             format!(
-                "Shelbi on devbox is 0.0.1 and {here} has {}, so it opens in its terminal view. \
-                 Update both to get the full window.",
+                "Shelbi on devbox is 0.0.1 and {here} has {}, and they don't agree on showing its terminals, so it \
+                 opens in its terminal view. Update Shelbi on devbox to get the full window.",
                 env!("CARGO_PKG_VERSION")
             )
         );

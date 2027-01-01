@@ -1,0 +1,222 @@
+{
+  "answer": {
+    "Ok": {
+      "answer": "open_board",
+      "value": {
+        "board": {
+          "warm": {
+            "banner": null,
+            "base_tasks": [
+              {
+                "body": "What it asks for.\n",
+                "task": {
+                  "assigned_to": "alpha",
+                  "column": "review",
+                  "created_at": "2027-01-01T00:00:00Z",
+                  "id": "t-1",
+                  "priority": 0,
+                  "title": "Far issue t-1",
+                  "updated_at": "2027-01-01T00:00:00Z"
+                }
+              },
+              {
+                "body": "What it asks for.\n",
+                "task": {
+                  "assigned_to": "alpha",
+                  "column": "done",
+                  "created_at": "2027-01-01T00:00:00Z",
+                  "id": "t-2",
+                  "priority": 0,
+                  "title": "Far issue t-2",
+                  "updated_at": "2027-01-01T00:00:00Z"
+                }
+              }
+            ]
+          }
+        },
+        "estimates": [],
+        "project": {
+          "default_workflow_name": "task",
+          "display_name": "My project",
+          "ownership": "unrestricted",
+          "remote_search": false,
+          "tracker": "file_system",
+          "workspaces": [
+            "alpha"
+          ]
+        },
+        "project_statuses": {
+          "Ok": {
+            "statuses": [
+              {
+                "category": "backlog",
+                "id": "backlog",
+                "name": "Backlog"
+              },
+              {
+                "category": "ready",
+                "id": "todo",
+                "name": "To Do"
+              },
+              {
+                "category": "active",
+                "id": "in-progress",
+                "name": "In Progress"
+              },
+              {
+                "category": "handoff",
+                "id": "review",
+                "name": "Review"
+              },
+              {
+                "category": "done",
+                "id": "done",
+                "name": "Done"
+              }
+            ]
+          }
+        },
+        "sessions": [],
+        "state_snapshot": {
+          "deployed_agent_defaults": {
+            "adversarial": "37871f2dd37b4d57",
+            "developer": "5086204dc7f59e92",
+            "orchestrator": "343dd090193136c3",
+            "qa": "03176ed9cac6b23d",
+            "review": "f02c95ebb84c549d",
+            "security": "2f6459d6ae322b61"
+          },
+          "zen_mode": "off"
+        },
+        "workflows": {
+          "Ok": [
+            {
+              "statuses": [
+                {
+                  "category": "ready",
+                  "id": "todo",
+                  "name": "To Do"
+                },
+                {
+                  "category": "active",
+                  "id": "in-progress",
+                  "name": "In Progress"
+                },
+                {
+                  "category": "done",
+                  "id": "done",
+                  "name": "Done"
+                }
+              ],
+              "workflow": {
+                "description": "Focused work that merges back into a parent task.",
+                "name": "subtask",
+                "statuses": [
+                  {
+                    "id": "todo",
+                    "owner": "user"
+                  },
+                  {
+                    "agent": "developer",
+                    "id": "in-progress",
+                    "owner": "agent"
+                  },
+                  {
+                    "id": "done",
+                    "owner": "user"
+                  }
+                ],
+                "transitions": [
+                  {
+                    "from": "todo",
+                    "to": "in-progress"
+                  },
+                  {
+                    "from": "in-progress",
+                    "to": "done"
+                  }
+                ]
+              }
+            },
+            {
+              "statuses": [
+                {
+                  "category": "backlog",
+                  "id": "backlog",
+                  "name": "Backlog"
+                },
+                {
+                  "category": "ready",
+                  "id": "todo",
+                  "name": "To Do"
+                },
+                {
+                  "category": "active",
+                  "id": "in-progress",
+                  "name": "In Progress"
+                },
+                {
+                  "category": "handoff",
+                  "id": "review",
+                  "name": "Review"
+                },
+                {
+                  "category": "done",
+                  "id": "done",
+                  "name": "Done"
+                }
+              ],
+              "workflow": {
+                "description": "Branch work with a review gate.",
+                "name": "task",
+                "statuses": [
+                  {
+                    "agent": "orchestrator",
+                    "id": "backlog",
+                    "owner": "user"
+                  },
+                  {
+                    "agent": "orchestrator",
+                    "id": "todo",
+                    "owner": "agent"
+                  },
+                  {
+                    "agent": "developer",
+                    "id": "in-progress",
+                    "owner": "agent"
+                  },
+                  {
+                    "agent": "review",
+                    "id": "review",
+                    "owner": "user",
+                    "tags": [
+                      "review"
+                    ]
+                  },
+                  {
+                    "id": "done",
+                    "owner": "user"
+                  }
+                ],
+                "transitions": [
+                  {
+                    "from": "in-progress",
+                    "to": "review"
+                  },
+                  {
+                    "from": "review",
+                    "to": "done"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "query": {
+    "project": "far-project",
+    "query": "open_board"
+  }
+}

@@ -511,7 +511,7 @@ impl TrackerForm {
     /// The request Connect / Save sends for `choice`: with the rules when
     /// they apply.
     fn request(&self, choice: TrackerChoice, force: bool) -> ConnectTracker {
-        let req = ConnectTracker::new(choice, force);
+        let req = ConnectTracker::new(choice, force).editing(self.current.as_ref());
         if self.shows_rules() {
             req.with_rules(self.rules)
         } else {

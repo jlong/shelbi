@@ -42,6 +42,10 @@ pub enum StorageRequest {
         config: ChangelogConfig,
         #[serde(default)]
         move_entries: bool,
+        /// The block this edits, as the asking side read it. The hub keeps what
+        /// it has beyond that ([`crate::far::edit_over`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shown: Option<serde_json::Value>,
     },
     /// Make sure the hub syncs a git-mode changelog now that an entry was
     /// written to it (`shelbi changelog add`, `attach`).
@@ -209,7 +213,12 @@ pub enum StorageWork {
     /// Ask the hub where the changelog is.
     Load,
     /// Store it as `config` says.
-    Apply { config: ChangelogConfig, move_entries: bool },
+    Apply {
+        config: ChangelogConfig,
+        move_entries: bool,
+        /// The block it replaces, as read.
+        was: Option<ChangelogConfig>,
+    },
 }
 
 /// Its outcome.
@@ -224,8 +233,9 @@ impl StorageWork {
     pub fn run(self, ask: &Ask) -> StorageDone {
         match self {
             StorageWork::Load => StorageDone::Loaded(ask(StorageRequest::Status)),
-            StorageWork::Apply { config, move_entries } => {
-                StorageDone::Applied(ask(StorageRequest::Configure { config, move_entries }))
+            StorageWork::Apply { config, move_entries, was } => {
+                let shown = was.and_then(|block| serde_json::to_value(block).ok());
+                StorageDone::Applied(ask(StorageRequest::Configure { config, move_entries, shown }))
             }
         }
     }
@@ -442,6 +452,7 @@ impl StorageForm {
         self.work.push(StorageWork::Apply {
             config,
             move_entries: move_entries && self.entries_to_move() > 0,
+            was: self.status.as_ref().and_then(|s| s.block.clone()),
         });
     }
 
@@ -493,7 +504,8 @@ mod tests {
                     branch: Some("docs/changelog".into()),
                     ..ChangelogConfig::default()
                 },
-                move_entries: false
+                move_entries: false,
+                was: None,
             }]
         );
         let mut done = status(Some(ChangelogConfig::default()), 0);
@@ -528,7 +540,8 @@ mod tests {
                     path: Some("notes".into()),
                     branch: None
                 },
-                move_entries: true
+                move_entries: true,
+                was: Some(ChangelogConfig::state()),
             }]
         );
         form.done(StorageDone::Applied(StorageReply::Failed("no origin".into())));
@@ -541,6 +554,7 @@ mod tests {
         let req = Request::Changelog(StorageRequest::Configure {
             config: ChangelogConfig::state(),
             move_entries: true,
+            shown: None,
         });
         let json = serde_json::to_string(&req).unwrap();
         assert_eq!(json, r#"{"changelog":{"configure":{"config":{"source":"state"},"move_entries":true}}}"#);

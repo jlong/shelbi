@@ -19,19 +19,21 @@
 //! The config models ([`WorkflowConfig`](shelbi_state::workflow_config::WorkflowConfig),
 //! [`AgentsConfig`](shelbi_state::agents_config::AgentsConfig)) travel as the
 //! files they are built from, and the key bindings as the project's
-//! `keys.yaml` section, so the near side builds them with its own loader
-//! (the same release, since a native window needs the exact version).
+//! `keys.yaml` section, so the near side builds them with its own loader. The
+//! files may be from a newer Shelbi than the loader: what it doesn't know stays
+//! in the text and is saved back as it was (`shelbi_state::yaml_edit`), and a
+//! file it can't read at all can't be edited here.
 //!
 //! The far side answers each request with [`respond`] (or a [`handler`] that
 //! wraps it for `shelbi_client::RelayServices`); the near side asks with a
 //! [`Querier`]. The answer types are the read models made serializable in
-//! [`crate::wire`]; their decoding tolerates missing fields, so an additive
-//! field needs no protocol bump. Removing or retyping a query or an answer
-//! bumps [`QUERY_PROTOCOL_VERSION`], which a host advertises in its
-//! `RemoteListing` (`crate::launch::ssh::NativeCapability`). So does adding a
-//! query the near side can't do without. One whose absence it tolerates needs
-//! no bump: an older far side answers it [`QueryError::Unsupported`], and the
-//! near side reads that as nothing there (`tailnet_peers`).
+//! [`crate::wire`]; their decoding tolerates missing fields and passes over
+//! kinds it doesn't know ([`super::lenient`]), so an additive change needs
+//! nothing else. The two sides may be different releases, either the older one:
+//! they agree on features ([`crate::launch::window`], [`crate::window_features`])
+//! and a query an older side wouldn't know belongs to a feature of its own.
+//! Asked anyway, it answers [`QueryError::Unsupported`]. Removing or retyping a
+//! query or an answer takes a new one beside it.
 
 use std::sync::Arc;
 
@@ -58,8 +60,9 @@ use crate::settings::workflow_editor::ProjectGit;
 use crate::settings::workspaces::PoolIndex;
 use crate::view::{MachinesModel, SidebarModel};
 
-/// Version of the query messages this build speaks. Advertised in the
-/// remote listing; a remote window opens natively only when both sides match.
+/// Version of the query messages, advertised in the remote listing for clients
+/// up to 0.18, which open natively only when both sides match. Features decide
+/// since, so this never changes.
 pub const QUERY_PROTOCOL_VERSION: u32 = 1;
 
 /// One read a remote window asks of the far machine, by project: one per
@@ -147,6 +150,16 @@ pub enum Query {
 }
 
 impl Query {
+    /// Whether the window saves what this answers back to the far machine, so
+    /// an answer it can't read whole is an error rather than read in part
+    /// ([`super::lenient`]).
+    fn saved_back(&self) -> bool {
+        matches!(
+            self,
+            Query::WorkflowConfig { .. } | Query::AgentsConfig { .. } | Query::ProjectKeymap { .. }
+        )
+    }
+
     /// The query's wire name.
     pub fn name(&self) -> &'static str {
         match self {
@@ -407,6 +420,31 @@ where
     Arc::new(move |payload: &[u8], reply: &mut dyn FnMut(Vec<u8>)| respond(payload, &answer, reply))
 }
 
+/// Decode one [`Response`]. Parts of an answer this build doesn't know are left
+/// out, unless the window saves it back (`strict`).
+fn read_response(reply: &[u8], strict: bool) -> Result<Response, AskError> {
+    // `result`, `Ok` and `value` are the message; what's in them is the answer.
+    const ENVELOPE: usize = 3;
+    let read = if strict {
+        serde_json::from_slice(reply)
+    } else {
+        super::lenient::from_slice(reply, ENVELOPE)
+    };
+    read.or_else(|e| {
+        // A failure of a kind this build doesn't know still says why.
+        let value: serde_json::Value = serde_json::from_slice(reply).unwrap_or_default();
+        let failed = value.pointer("/result/Err/message").and_then(|m| m.as_str());
+        match (value["id"].as_u64(), failed) {
+            (Some(id), Some(message)) => Ok(Response {
+                id,
+                early: false,
+                result: Err(QueryError::Failed { message: message.to_string() }),
+            }),
+            _ => Err(AskError::Protocol(format!("decoding the answer: {e}"))),
+        }
+    })
+}
+
 /// Why [`Querier::ask`] got no answer.
 #[derive(Debug, thiserror::Error)]
 pub enum AskError {
@@ -447,13 +485,13 @@ impl Querier {
         let id = self.next_id;
         self.next_id += 1;
         let name = query.name();
+        let saved_back = query.saved_back();
         let request = serde_json::to_vec(&Request { id, query })
             .map_err(|e| AskError::Protocol(format!("encoding the query: {e}")))?;
         self.stream.send(&request)?;
         loop {
             let reply = self.stream.recv()?;
-            let response: Response = serde_json::from_slice(&reply)
-                .map_err(|e| AskError::Protocol(format!("decoding the answer: {e}")))?;
+            let response = read_response(&reply, saved_back)?;
             if response.id != id {
                 return Err(AskError::Protocol(format!(
                     "answer for request {} arrived for request {id}",

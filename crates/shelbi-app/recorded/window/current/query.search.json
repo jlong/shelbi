@@ -1,0 +1,16 @@
+{
+  "answer": {
+    "Ok": {
+      "answer": "search",
+      "value": {
+        "Err": "unsupported"
+      }
+    }
+  },
+  "query": {
+    "page": 1,
+    "project": "far-project",
+    "query": "search",
+    "text": "issue"
+  }
+}

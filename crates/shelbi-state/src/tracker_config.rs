@@ -6,9 +6,10 @@
 //! global `projects/<name>.yaml`, or an in-repo project's committed
 //! `<repo>/.shelbi/project.yaml` (the tracker is a team decision, so it is
 //! shared). The edit is comment-preserving ([`crate::yaml_edit::patch`]) and
-//! replaces the whole block, so the file is left with exactly the
-//! connection written: one external tracker block at most, or none for the
-//! file system.
+//! leaves the connection written: one external tracker block at most, or none
+//! for the file system. Keys this build doesn't know stay (a newer Shelbi's,
+//! on a teammate's machine or a remote window's), but for the ones of a
+//! connection that is replaced by another.
 
 use std::path::PathBuf;
 
@@ -23,9 +24,9 @@ pub fn issue_tracker_file(project: &str) -> Result<PathBuf> {
     crate::workflow_config::project_config_file(project).map_err(|e| Error::Other(e.to_string()))
 }
 
-/// Replace `project`'s `issue_tracker:` block with `tracker` (removing the
-/// key when `tracker` is the file-system default), keeping every comment and
-/// key the edit doesn't touch. `tracker` must validate. The project must
+/// Make `tracker` of `project`'s `issue_tracker:` block (removing the key when
+/// `tracker` is the file-system default), keeping every comment and key the
+/// edit doesn't touch, and refusing a block this build can't read. `tracker` must validate. The project must
 /// still load afterwards; when it doesn't, the old text is put back and the
 /// load error is returned. Returns the file written.
 pub fn write_issue_tracker(project: &str, tracker: &IssueTrackerConfig) -> Result<PathBuf> {
@@ -39,10 +40,19 @@ pub fn write_issue_tracker(project: &str, tracker: &IssueTrackerConfig) -> Resul
         return Err(Error::Other(format!("{} is not a YAML mapping", path.display())));
     };
     let key = yaml_serde::Value::String("issue_tracker".into());
-    if tracker.is_default() {
+    let block = match map.get(&key) {
+        Some(raw @ yaml_serde::Value::Mapping(_)) => edited(raw, tracker)
+            .map_err(|e| Error::Other(format!("{}: issue_tracker: {e}", path.display())))?,
+        _ => yaml_serde::to_value(tracker)?,
+    };
+    // The file system is the default: no block, unless it holds more.
+    let bare = |block: &yaml_serde::Value| {
+        block.as_mapping().is_none_or(|m| m.keys().all(|k| k.as_str() == Some("backend")))
+    };
+    if tracker.is_default() && bare(&block) {
         map.shift_remove(&key);
     } else {
-        map.insert(key, yaml_serde::to_value(tracker)?);
+        map.insert(key, block);
     }
     let patched = yaml_edit::patch(&old, &tree)
         .map_err(|e| Error::Other(format!("{}: {e}", path.display())))?;
@@ -57,6 +67,31 @@ pub fn write_issue_tracker(project: &str, tracker: &IssueTrackerConfig) -> Resul
         )));
     }
     Ok(path)
+}
+
+/// `raw` (the block as written) changed to mean `tracker`.
+fn edited(raw: &yaml_serde::Value, tracker: &IssueTrackerConfig) -> Result<yaml_serde::Value> {
+    let was: IssueTrackerConfig = yaml_serde::from_value(raw.clone())?;
+    let now = yaml_serde::to_value(tracker)?;
+    let mut block = yaml_edit::merge(raw, &yaml_serde::to_value(&was)?, &now, &[]);
+    // Another repository or team is another connection: nothing in the old
+    // one's block is about it.
+    let same = |a: Option<&str>, b: Option<&str>| match (a, b) {
+        (Some(a), Some(b)) => a.trim().eq_ignore_ascii_case(b.trim()),
+        _ => true,
+    };
+    let repo = |c: &IssueTrackerConfig| c.github.as_ref().map(|g| g.repo.clone());
+    let team = |c: &IssueTrackerConfig| c.linear.as_ref().map(|l| l.team.clone());
+    let replaced = [
+        ("github", !same(repo(&was).as_deref(), repo(tracker).as_deref())),
+        ("linear", !same(team(&was).as_deref(), team(tracker).as_deref())),
+    ];
+    for (key, _) in replaced.into_iter().filter(|(_, replaced)| *replaced) {
+        if let (Some(block), Some(now)) = (block.as_mapping_mut(), now.get(key)) {
+            block.insert(key.into(), now.clone());
+        }
+    }
+    Ok(block)
 }
 
 /// The connection block a project's board rules are written to: the live
@@ -281,6 +316,34 @@ issue_tracker:
         assert!(!text.contains("issue_tracker"), "{text}");
         assert!(text.contains("runner: claude # the house runner"), "{text}");
         assert!(crate::load_project("app").unwrap().issue_tracker.is_default());
+    }
+
+    /// A newer Shelbi's keys stay when this one saves the block, until the
+    /// connection they are about is replaced.
+    #[test]
+    fn a_save_keeps_what_a_newer_shelbi_wrote_in_the_block() {
+        let home = home();
+        let file = home.path.join("projects/app.yaml");
+        let newer = PROJECT
+            .replace("    repo: acme/app\n", "    repo: acme/app\n    mirror: true\n")
+            .replace("  refresh_secs: 60\n", "  refresh_secs: 60\n  webhooks: push\n");
+        std::fs::write(&file, &newer).unwrap();
+        let read = || crate::load_project("app").unwrap().issue_tracker;
+        let text = || std::fs::read_to_string(&file).unwrap();
+
+        write_issue_tracker("app", &IssueTrackerConfig { refresh_secs: Some(90), ..read() }).unwrap();
+        assert_eq!(text(), newer.replace("refresh_secs: 60", "refresh_secs: 90"));
+
+        // Another repository is another connection; the block's own key stays.
+        let other = IssueTrackerConfig { github: Some(GithubConnection::for_repo("acme/web")), ..read() };
+        write_issue_tracker("app", &other).unwrap();
+        assert!(!text().contains("mirror") && text().contains("webhooks: push"), "{}", text());
+
+        // A block this build can't read isn't written over.
+        let odd = newer.replace("backend: github", "backend: hologram");
+        std::fs::write(&file, &odd).unwrap();
+        write_issue_tracker("app", &linear()).unwrap_err();
+        assert_eq!(text(), odd);
     }
 
     #[test]

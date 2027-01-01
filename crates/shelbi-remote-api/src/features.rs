@@ -181,7 +181,7 @@ impl std::fmt::Display for MissingFeature {
 /// [`crate::HubMessage::Features`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Agreement {
-    /// The protocol number chosen.
+    /// The protocol number chosen; 0 when none was (a remote window's).
     pub protocol: u16,
     /// The hub's machine.
     pub machine: String,
@@ -198,16 +198,27 @@ pub struct Agreement {
 impl Agreement {
     /// Agree `ours` (the client's features) with the hub's `welcome`.
     pub fn new<S: AsRef<str>>(ours: &[S], welcome: &crate::Welcome) -> Agreement {
-        let mut agreement = Agreement {
+        Agreement {
             protocol: welcome.protocol,
-            machine: welcome.machine.clone(),
-            shelbi_version: welcome.shelbi_version.clone(),
             notice: welcome.notice.clone(),
+            ..Agreement::between(ours, &welcome.machine, &welcome.shelbi_version, &welcome.features)
+        }
+    }
+
+    /// Agree `ours` with the list `machine` gave some other way than in a
+    /// welcome (a remote window's comes with the machine's listing, see
+    /// [`crate::window`]).
+    pub fn between<S: AsRef<str>>(ours: &[S], machine: &str, shelbi_version: &str, theirs: &[HubFeature]) -> Agreement {
+        let mut agreement = Agreement {
+            protocol: 0,
+            machine: machine.to_string(),
+            shelbi_version: shelbi_version.to_string(),
+            notice: None,
             ours: ours.iter().map(|f| f.as_ref().to_string()).collect(),
             available: BTreeSet::new(),
             missing: BTreeMap::new(),
         };
-        agreement.update(&welcome.features);
+        agreement.update(theirs);
         agreement
     }
 

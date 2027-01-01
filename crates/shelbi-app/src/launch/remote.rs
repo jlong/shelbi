@@ -115,8 +115,11 @@ pub enum RemoteError {
     /// The host answered, but has no Shelbi to connect to.
     #[error("Shelbi isn't installed on {host}.")]
     NoShelbi { host: String },
-    /// The host's Shelbi can't talk to this one.
-    #[error("Shelbi on {host} is {remote}, and this machine has {local}. Update them to the same version.")]
+    /// The host's Shelbi can't talk to this one: from before it could list its
+    /// projects, or so new that its listing is another shape. Any other
+    /// version connects, and its features say how its projects open.
+    #[error("Shelbi on {host} is {remote}, and this machine has {local}. Update Shelbi on {}.",
+        older_side(host, local, remote))]
     VersionMismatch {
         host: String,
         local: String,
@@ -129,8 +132,8 @@ pub enum RemoteError {
     /// client offers [`START_DAEMON_LABEL`] rather than starting it unasked.
     #[error("Shelbi isn't running on {host}.")]
     DaemonStopped { host: String },
-    /// A native window's host changed while the window was away (another
-    /// version, or other protocols): the window no longer talks to it, and
+    /// A native window's host changed while the window was away, and no longer
+    /// shares what a window needs: the window no longer talks to it, and
     /// offers [`REOPEN_LABEL`], which decides again
     /// ([`crate::remote_window::reconnect_check`]).
     #[error("{message}")]
@@ -138,6 +141,15 @@ pub enum RemoteError {
     /// Anything else, already worded for the dialog.
     #[error("{0}")]
     Failed(String),
+}
+
+/// The machine to update when `host`'s `remote` version and this one's `local`
+/// can't talk.
+fn older_side<'a>(host: &'a str, local: &str, remote: &str) -> &'a str {
+    match shelbi_remote_api::window::older(local, remote) {
+        true => "this machine",
+        false => host,
+    }
 }
 
 impl RemoteError {
@@ -220,6 +232,9 @@ pub trait RemoteConnector: Send + Sync {
     }
 }
 
+/// A host's Shelbi version and the window features it lists.
+type FarVersion = (String, Option<Vec<super::window::WindowFeature>>);
+
 /// A scripted [`RemoteConnector`] for tests: hosts answer what they were
 /// given, and every search and connection is recorded.
 #[cfg(any(test, feature = "test-support"))]
@@ -233,8 +248,8 @@ pub struct FakeRemote {
     listed: std::sync::Mutex<Vec<String>>,
     connected: std::sync::Mutex<Vec<RemoteSession>>,
     started: std::sync::Mutex<Vec<String>>,
-    /// Hosts whose listing names another version or no native capability.
-    versions: std::sync::Mutex<std::collections::HashMap<String, (String, Option<super::NativeCapability>)>>,
+    /// Hosts whose listing names another version or other features.
+    versions: std::sync::Mutex<std::collections::HashMap<String, FarVersion>>,
     /// `(host, project)` pairs whose listing marks the project open.
     open: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
     /// The hosts that say how their own app's tabs are ordered.
@@ -340,24 +355,24 @@ impl FakeRemote {
         self
     }
 
-    /// `host` runs Shelbi `version`, speaking `native` (`None`: a Shelbi
-    /// from before the native window). Unset, a host runs exactly this
+    /// `host` runs Shelbi `version`, listing `features` (`None`: a Shelbi
+    /// from before the lists). Unset, a host runs exactly this
     /// build.
-    pub fn with_far_version(self, host: &str, version: &str, native: Option<super::NativeCapability>) -> FakeRemote {
+    pub fn with_far_version(self, host: &str, version: &str, features: Option<Vec<super::window::WindowFeature>>) -> FakeRemote {
         self.versions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(host.to_string(), (version.to_string(), native));
+            .insert(host.to_string(), (version.to_string(), features));
         self
     }
 
     /// [`Self::with_far_version`] on a fake already in use: `host` was
     /// upgraded (or downgraded) while a window had it open.
-    pub fn set_far_version(&self, host: &str, version: &str, native: Option<super::NativeCapability>) {
+    pub fn set_far_version(&self, host: &str, version: &str, features: Option<Vec<super::window::WindowFeature>>) {
         self.versions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(host.to_string(), (version.to_string(), native));
+            .insert(host.to_string(), (version.to_string(), features));
     }
 
     /// `host` runs the `shelbi` that Shelbi manages there, so an older one can
@@ -503,13 +518,13 @@ impl RemoteConnector for FakeRemote {
                 reason: "Could not resolve hostname".into(),
             })
         })?;
-        let (version, native) = self
+        let (version, features) = self
             .versions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&host)
             .cloned()
-            .unwrap_or_else(|| (env!("CARGO_PKG_VERSION").to_string(), Some(super::NativeCapability::current())));
+            .unwrap_or_else(|| (env!("CARGO_PKG_VERSION").to_string(), Some(super::window::current())));
         let open = self.open.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let tabs = self.open_tabs.lock().unwrap_or_else(|p| p.into_inner()).get(&host).cloned();
         let (shells, open_tabs, open_selected) = match tabs {
@@ -535,7 +550,8 @@ impl RemoteConnector for FakeRemote {
             shells,
             open_tabs,
             open_selected,
-            native,
+            native: features.is_some().then(super::NativeCapability::current),
+            features,
             binary: self
                 .managed
                 .lock()
@@ -683,7 +699,7 @@ mod tests {
             ),
             (
                 RemoteError::VersionMismatch { host: "devbox".into(), local: "0.42.0".into(), remote: "0.39.1".into(), update: false },
-                "Shelbi on devbox is 0.39.1, and this machine has 0.42.0. Update them to the same version.",
+                "Shelbi on devbox is 0.39.1, and this machine has 0.42.0. Update Shelbi on devbox.",
             ),
             (RemoteError::DaemonStopped { host: "devbox".into() }, "Shelbi isn't running on devbox."),
         ];

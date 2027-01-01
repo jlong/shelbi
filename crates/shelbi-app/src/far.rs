@@ -147,6 +147,62 @@ pub enum Request {
     CancelJob { id: String },
 }
 
+impl Request {
+    /// Whether this writes the project's settings. A hub that can't read part
+    /// of one refuses it rather than save without that part.
+    pub fn saves_settings(&self) -> bool {
+        match self {
+            Request::AddWorkspace(_)
+            | Request::UpdateWorkspace(_)
+            | Request::RemoveWorkspace(_)
+            | Request::AddMachine(_)
+            | Request::UpdateMachine(_)
+            | Request::ConnectTracker(_)
+            | Request::MoveIssues(_)
+            | Request::BoardRules(_)
+            | Request::Changelog(_) => true,
+            Request::CheckMachine(_)
+            | Request::RecordMachine(_)
+            | Request::OpenEditor { .. }
+            | Request::Diff(_)
+            | Request::Linear(_)
+            | Request::Github(_)
+            | Request::SyncStatuses
+            | Request::ImportPreview(_)
+            | Request::LocalIssues
+            | Request::Docs(_)
+            | Request::Switch(_)
+            | Request::File(_)
+            | Request::Icon(_)
+            | Request::CancelJob { .. } => false,
+        }
+    }
+}
+
+/// The settings an edit makes of `current`, when the side that made it may be
+/// an older Shelbi: `shown` is what it read, `edited` what it wants. What
+/// `current` has that it didn't read stays, where taking `edited` as it is
+/// would drop it.
+pub fn edit_over<T: Serialize + serde::de::DeserializeOwned>(
+    current: &T,
+    shown: &serde_json::Value,
+    edited: T,
+) -> T {
+    use serde_json::Value::Object;
+    let (Ok(Object(mut out)), Object(shown), Ok(Object(new))) =
+        (serde_json::to_value(current), shown, serde_json::to_value(&edited))
+    else {
+        return edited;
+    };
+    out.retain(|key, _| new.contains_key(key) || !shown.contains_key(key));
+    for (key, value) in new {
+        if shown.get(&key) != Some(&value) {
+            out.insert(key, value);
+        }
+    }
+    serde_json::from_value(Object(out)).unwrap_or(edited)
+}
+
 /// The far daemon's answer to a [`Request`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -452,6 +508,32 @@ fn far_check_failed(why: String) -> CheckOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_edit_by_an_older_side_keeps_what_it_never_saw() {
+        #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+        struct Team {
+            team: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            label: Option<String>,
+            /// Only this, newer, build knows it.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            cycle: Option<String>,
+        }
+        let team = |label: Option<&str>, cycle: Option<&str>| Team {
+            team: "ENG".into(),
+            label: label.map(Into::into),
+            cycle: cycle.map(Into::into),
+        };
+        let current = team(Some("bug"), Some("7"));
+        let shown = serde_json::json!({ "team": "ENG", "label": "bug" });
+        // A change, and a removal: the cycle stays either way.
+        assert_eq!(edit_over(&current, &shown, team(Some("feature"), None)), team(Some("feature"), Some("7")));
+        assert_eq!(edit_over(&current, &shown, team(None, None)), team(None, Some("7")));
+        // A side that did see it may remove it.
+        let all = serde_json::to_value(&current).unwrap();
+        assert_eq!(edit_over(&current, &all, team(Some("bug"), None)), team(Some("bug"), None));
+    }
 
     #[test]
     fn requests_and_replies_cross_the_wire() {

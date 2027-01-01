@@ -213,6 +213,7 @@ pub fn failure(machine: &str, error: &ClientError) -> String {
     match error {
         ClientError::RelaySimulatorsUnsupported { .. } | ClientError::RelayServicesUnsupported { .. } => too_old(machine),
         ClientError::Relay(why) if why == shelbi_proto::UNKNOWN_SERVICE => too_old(machine),
+        ClientError::NotAgreed(why) => why.clone(),
         ClientError::Relay(why) => unreachable_said(error).unwrap_or_else(|| why.clone()),
         other => format!("Couldn't reach {machine}: {other}."),
     }

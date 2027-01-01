@@ -1624,7 +1624,9 @@ impl TrackerFlow {
                 return None;
             };
             self.apply = Apply::Running;
-            return Some(FlowRequest::Connect(ConnectTracker::new(choice, force).with_rules(self.rules)));
+            return Some(FlowRequest::Connect(
+                ConnectTracker::new(choice, force).with_rules(self.rules).editing(self.current.as_ref()),
+            ));
         }
         if let Some((choice, preview)) = self.previews.iter_mut().find(|(_, p)| *p == Preview::Wanted) {
             *preview = Preview::Loading;

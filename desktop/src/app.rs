@@ -941,7 +941,7 @@ fn edit_target_label(target: &EditTarget) -> String {
 }
 
 /// Open `remote`'s project on another machine natively (remote-window; a
-/// host on this exact version), over the host's relay link: a tab in the
+/// host that shares what a window needs), over the host's relay link: a tab in the
 /// frontmost window on its machine, or a window of its own when there is
 /// none ([`open_remote_in`]). A window with its tab already comes up on it.
 /// `None` when no window could open (logged).
@@ -1739,8 +1739,8 @@ impl RemoteWindow {
     /// still needs its reads and change stream back, so the window asks
     /// here too. The check runs first
     /// ([`shelbi_app::remote_window::reconnect_check`]), so a stopped far
-    /// daemon is reported, never started, and a host on another version now
-    /// is refused rather than talked to: `Err` carries either refusal,
+    /// daemon is reported, never started, and a host that no longer shares
+    /// what a window needs is refused rather than talked to: `Err` carries either refusal,
     /// `Ok(true)` that the link was down and is up again.
     #[cfg(test)]
     fn keep_up(link: &HostLink, remote: &dyn RemoteConnector, session: &RemoteSession) -> Result<bool, Option<RemoteError>> {
@@ -1754,7 +1754,7 @@ impl RemoteWindow {
         if link.is_up() {
             return Ok(false);
         }
-        link.connect(&|| shelbi_app::remote_window::reconnect_check(remote, session))
+        link.connect(&|| shelbi_app::remote_window::reconnect_check(remote, session, link))
             .map(|_| true)
     }
 
@@ -2189,6 +2189,8 @@ pub struct ShelbiWindow {
     mark_sent: Option<MarkSent>,
     /// The "Not implemented yet" (or failure) banner.
     banner: Option<SharedString>,
+    /// The [`Self::missing_line`] the user dismissed. Another one shows.
+    missing_dismissed: Option<SharedString>,
     /// A transient status note (the orchestrator coming up, a failure).
     status: Option<SharedString>,
     /// The floating toast over the main area (`Launching Zed…`), which the
@@ -2415,6 +2417,19 @@ impl ShelbiWindow {
     /// machine whose host is open.
     fn remote(&self) -> Option<&RemoteWindow> {
         self.shown_host_tabs()?.remote.as_ref()
+    }
+
+    /// What the shown remote project's machine and this one have in common.
+    fn agreement(&self) -> Option<Arc<shelbi_app::launch::window::WindowAgreement>> {
+        use shelbi_app::source::remote::RelayLink;
+        self.remote()?.link.agreement()
+    }
+
+    /// What the shown remote project's window opened without, and the machine
+    /// to update for it: a line along the foot until it's dismissed.
+    fn missing_line(&self) -> Option<SharedString> {
+        let line = self.agreement()?.notice()?;
+        (self.missing_dismissed.as_deref() != Some(&*line)).then(|| line.into())
     }
 
     /// `host`'s connection, when it is open here.
@@ -3893,6 +3908,7 @@ impl ShelbiWindow {
             #[cfg(test)]
             mark_sent: None,
             banner: None,
+            missing_dismissed: None,
             toast: Default::default(),
             status: None,
             focus_handle,
@@ -3990,6 +4006,7 @@ impl ShelbiWindow {
         model.remote_connect = true;
         // A remote project lists what it can't run yet, disabled with why.
         model.remote_host = self.remote().map(|r| r.session.host.clone());
+        model.remote_agreement = self.agreement();
         // It draws shell tabs: the palette's Open shell, in the selected
         // workspace's worktree when that is on this machine.
         model.shell_tabs = true;
@@ -5755,7 +5772,7 @@ impl ShelbiWindow {
     /// `shelbi_app::remote_window::command_unavailable`), or `None`.
     pub(crate) fn unavailable(&self, kind: &CommandKind) -> Option<String> {
         let host = self.remote()?.session.host.as_str();
-        shelbi_app::remote_window::command_unavailable(kind, host)
+        shelbi_app::remote_window::command_unavailable(kind, host, self.agreement().as_deref())
     }
 
     fn perform(&mut self, call: HostCall, window: &mut Window, cx: &mut Context<Self>) {
@@ -10579,7 +10596,8 @@ impl ShelbiWindow {
         let laid_out = self.panes_lay_out();
         let update = cx.try_global::<UpdateState>().and_then(|u| u.visible().cloned());
         let decisions = self.decisions.notices();
-        let count = [self.model.session_lost.is_some(), update.is_some(), self.status.is_some(), self.open_failure().is_some(), self.banner.is_some()]
+        let missing = self.missing_line();
+        let count = [self.model.session_lost.is_some(), update.is_some(), self.status.is_some(), self.open_failure().is_some(), missing.is_some(), self.banner.is_some()]
             .into_iter()
             .filter(|shown| *shown)
             .count()
@@ -10621,6 +10639,21 @@ impl ShelbiWindow {
                 notice(line.into(), Hue::Yellow, bands.len())
                     .debug_selector(|| "open-failed".into())
                     .child(div().flex_none().ml_4().child(style::band_button(retry, theme)))
+                    .into_any_element(),
+            );
+        }
+        // What a window on a machine with another Shelbi opened without.
+        if let Some(line) = missing {
+            let dismissed = line.clone();
+            bands.push(
+                notice(line, Hue::Neutral, bands.len())
+                    .debug_selector(|| "missing-features".into())
+                    .child(style::band_icon_button("dismiss-missing-features", icons::X_MARK, theme).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.missing_dismissed = Some(dismissed.clone());
+                            cx.notify();
+                        }),
+                    ))
                     .into_any_element(),
             );
         }

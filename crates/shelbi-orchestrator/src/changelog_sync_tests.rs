@@ -119,6 +119,7 @@ fn a_new_changelog_is_not_set_up_then_lives_on_its_orphan_branch() {
         StorageRequest::Configure {
             config: ChangelogConfig::default(),
             move_entries: true,
+            shown: None,
         },
     ));
     assert_eq!(s.config, Some(ChangelogConfig::default()));
@@ -175,6 +176,7 @@ fn an_existing_state_changelog_keeps_working_then_moves_to_a_branch_in_one_commi
         StorageRequest::Configure {
             config: notes.clone(),
             move_entries: false,
+            shown: None,
         },
     ));
     assert_eq!((s.entries, s.moved), (0, None));
@@ -186,6 +188,7 @@ fn an_existing_state_changelog_keeps_working_then_moves_to_a_branch_in_one_commi
         StorageRequest::Configure {
             config: ChangelogConfig::state(),
             move_entries: true,
+            shown: None,
         },
     ));
     let s = status_of(answer(
@@ -193,6 +196,7 @@ fn an_existing_state_changelog_keeps_working_then_moves_to_a_branch_in_one_commi
         StorageRequest::Configure {
             config: notes,
             move_entries: true,
+            shown: None,
         },
     ));
     assert_eq!((s.entries, s.moved), (2, Some(2)));
@@ -217,6 +221,7 @@ fn a_folder_changelog_commits_to_its_rolling_branch_and_a_move_empties_the_old_b
         StorageRequest::Configure {
             config: ChangelogConfig::default(),
             move_entries: false,
+            shown: None,
         },
     ));
     changelog::add_entry("demo", entry("On the branch", "2026-11-01T00:00:00Z")).unwrap();
@@ -232,6 +237,7 @@ fn a_folder_changelog_commits_to_its_rolling_branch_and_a_move_empties_the_old_b
         StorageRequest::Configure {
             config: folder,
             move_entries: true,
+            shown: None,
         },
     ));
     assert_eq!(s.moved, Some(1));
@@ -261,6 +267,7 @@ fn a_changelog_cannot_share_the_docs_branch() {
                 ..ChangelogConfig::default()
             },
             move_entries: false,
+            shown: None,
         },
     );
     assert!(matches!(&reply, StorageReply::Failed(e) if e.contains("docs are on that branch")), "{reply:?}");

@@ -561,7 +561,7 @@ fn hub_status(project: &str) -> Result<StorageStatus> {
 
 /// Have the hub store the changelog as `config` says.
 fn configure(project: &str, config: ChangelogConfig, move_entries: bool) -> Result<StorageStatus> {
-    match storage_req::ask_local(project, StorageRequest::Configure { config, move_entries }) {
+    match storage_req::ask_local(project, StorageRequest::Configure { config, move_entries, shown: None }) {
         StorageReply::Status(s) => Ok(s),
         StorageReply::Failed(e) => bail!("{e}"),
     }

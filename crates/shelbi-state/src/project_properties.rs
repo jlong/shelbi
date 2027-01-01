@@ -116,9 +116,23 @@ pub struct IssueTracker {
     /// The whole `issue_tracker:` block (Settings' tracker section seeds its
     /// choice from it: a Linear connection's filters too).
     pub config: IssueTrackerConfig,
+    /// Why the block can't be read, when it can't: a newer Shelbi's, say. The
+    /// fields above then say nothing about it.
+    pub unreadable: Option<String>,
 }
 
 impl IssueTracker {
+    /// The block to start an edit from, or why it can't be changed here. An
+    /// edit over one this build can't read would drop what it doesn't know.
+    pub fn editable(&self) -> Result<&IssueTrackerConfig, String> {
+        match &self.unreadable {
+            None => Ok(&self.config),
+            Some(why) => Err(format!(
+                "this Shelbi can't read its `issue_tracker:` ({why}). If a newer Shelbi wrote it, update this one to change it"
+            )),
+        }
+    }
+
     /// `GitHub · jlong/shelbi`, `Files on disk`.
     pub fn summary(&self) -> String {
         let kind = match self.backend {
@@ -184,10 +198,13 @@ pub(crate) fn unpin_git_host(text: &str) -> Result<Option<String>, crate::yaml_e
 
 /// The project's issue tracker, from the project YAML.
 pub fn issue_tracker(shared: &Value) -> IssueTracker {
-    let config: IssueTrackerConfig = shared
+    let read = shared
         .get("issue_tracker")
-        .and_then(|v| yaml_serde::from_value(v.clone()).ok())
-        .unwrap_or_default();
+        .map_or(Ok(IssueTrackerConfig::default()), |v| yaml_serde::from_value::<IssueTrackerConfig>(v.clone()));
+    let (config, unreadable) = match read {
+        Ok(config) => (config, None),
+        Err(e) => (IssueTrackerConfig::default(), Some(e.to_string())),
+    };
     let target = match config.backend {
         IssueTrackerBackend::FileSystem => None,
         IssueTrackerBackend::Github => config.github.as_ref().map(|g| g.repo.clone()),
@@ -199,6 +216,7 @@ pub fn issue_tracker(shared: &Value) -> IssueTracker {
         backend: config.backend,
         target,
         config,
+        unreadable,
     }
 }
 

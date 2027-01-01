@@ -15,7 +15,6 @@ use std::io::{BufReader, Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use serde::de::DeserializeOwned;
 use shelbi_proto::control::{
     self, AppRequest, AttachedClient, ChangeNote, ClientInfo, ClientMsg, DetachSelector, ExpectedState,
     MutationRequest, ReviewSessionRequest, SaveConfigRequest, ServerMsg, StateWriteRequest, Step, Stream as OutStream,
@@ -65,17 +64,37 @@ impl ControlClient {
     pub fn connect(path: &Path, client_version: &str) -> Result<Self, ClientError> {
         let stream = crate::transport::connect_local(path)?;
         let read_half = stream.try_clone()?;
-        Self::over(Box::new(read_half), Box::new(stream), client_version)
+        let (client, protocol) = Self::hello(Box::new(read_half), Box::new(stream), client_version)?;
+        if protocol != CONTROL_PROTOCOL_VERSION {
+            return Err(ClientError::ControlProtocolMismatch {
+                daemon: protocol,
+                client: CONTROL_PROTOCOL_VERSION,
+            });
+        }
+        Ok(client)
     }
 
-    /// [`connect`](Self::connect) over an already open byte stream to the
-    /// daemon's control protocol, given as its two halves: a relay `control`
-    /// stream to a far daemon, say. Sends the hello and reads the daemon's.
+    /// [`connect`](Self::connect) to another machine's daemon, over a relay's
+    /// `control` stream given as its two halves. Sends the hello and reads the
+    /// daemon's.
+    ///
+    /// Its protocol number isn't compared: the two machines may run different
+    /// releases, and they agreed on what each can be asked before the window
+    /// opened (`shelbi_remote_api::window`).
     pub fn over(
+        read: Box<dyn Read + Send>,
+        write: Box<dyn Write + Send>,
+        client_version: &str,
+    ) -> Result<Self, ClientError> {
+        Self::hello(read, write, client_version).map(|(client, _protocol)| client)
+    }
+
+    /// Exchange hellos; the daemon's protocol number with the client.
+    fn hello(
         read: Box<dyn Read + Send>,
         mut write: Box<dyn Write + Send>,
         client_version: &str,
-    ) -> Result<Self, ClientError> {
+    ) -> Result<(Self, u32), ClientError> {
         let mut read = FrameReader::new(BufReader::new(read));
 
         write.write_all(&control::encode(&ClientMsg::Hello {
@@ -84,28 +103,16 @@ impl ControlClient {
         })?)?;
         write.flush()?;
 
-        let hello: ServerMsg = read.read_frame()?.ok_or(ClientError::UnexpectedEof)?;
-        let daemon_version = match hello {
-            ServerMsg::Hello {
-                protocol,
-                daemon_version,
-            } => {
-                if protocol != CONTROL_PROTOCOL_VERSION {
-                    return Err(ClientError::ControlProtocolMismatch {
-                        daemon: protocol,
-                        client: CONTROL_PROTOCOL_VERSION,
-                    });
-                }
-                daemon_version
-            }
-            _ => return Err(ClientError::UnexpectedEof),
+        let hello: ServerMsg = read.next()?.ok_or(ClientError::UnexpectedEof)?;
+        let ServerMsg::Hello { protocol, daemon_version } = hello else {
+            return Err(ClientError::UnexpectedEof);
         };
-
-        Ok(Self {
+        let client = Self {
             write,
             read,
             daemon_version,
-        })
+        };
+        Ok((client, protocol))
     }
 
     /// Run one mutation. `on_line` is called for each streamed output line (the
@@ -135,7 +142,7 @@ impl ControlClient {
         self.write.flush()?;
 
         loop {
-            let msg: ServerMsg = self.read.read_frame()?.ok_or(ClientError::UnexpectedEof)?;
+            let msg: ServerMsg = self.read.next()?.ok_or(ClientError::UnexpectedEof)?;
             match msg {
                 ServerMsg::Line {
                     request_id,
@@ -219,7 +226,7 @@ impl ControlClient {
         self.write.write_all(&control::encode(&msg)?)?;
         self.write.flush()?;
         loop {
-            match self.read.read_frame::<ServerMsg>() {
+            match self.read.next() {
                 Ok(Some(ServerMsg::Done { request_id: id, .. })) if id == request_id => {
                     return Ok(())
                 }
@@ -255,7 +262,7 @@ impl ControlClient {
         self.write.flush()?;
 
         loop {
-            let msg: ServerMsg = self.read.read_frame()?.ok_or(ClientError::UnexpectedEof)?;
+            let msg: ServerMsg = self.read.next()?.ok_or(ClientError::UnexpectedEof)?;
             match msg {
                 ServerMsg::Line {
                     request_id,
@@ -286,7 +293,7 @@ impl ControlClient {
         self.write.flush()?;
 
         loop {
-            let msg: ServerMsg = self.read.read_frame()?.ok_or(ClientError::UnexpectedEof)?;
+            let msg: ServerMsg = self.read.next()?.ok_or(ClientError::UnexpectedEof)?;
             match msg {
                 ServerMsg::Line {
                     request_id,
@@ -325,7 +332,7 @@ impl ControlClient {
         self.write.flush()?;
 
         loop {
-            let msg: ServerMsg = self.read.read_frame()?.ok_or(ClientError::UnexpectedEof)?;
+            let msg: ServerMsg = self.read.next()?.ok_or(ClientError::UnexpectedEof)?;
             match msg {
                 ServerMsg::Line { request_id, text, .. } if request_id == req.request_id => progress(&text),
                 ServerMsg::Done { request_id, .. } if request_id == req.request_id => return Ok(()),
@@ -346,7 +353,7 @@ impl ControlClient {
             .write_all(&control::encode(&ClientMsg::SaveConfig(req.clone()))?)?;
         self.write.flush()?;
         loop {
-            let msg: ServerMsg = self.read.read_frame()?.ok_or(ClientError::UnexpectedEof)?;
+            let msg: ServerMsg = self.read.next()?.ok_or(ClientError::UnexpectedEof)?;
             match msg {
                 ServerMsg::Done { request_id, .. } if request_id == req.request_id => return Ok(()),
                 ServerMsg::Failed { request_id, error } if request_id == req.request_id => {
@@ -364,7 +371,7 @@ impl ControlClient {
             .write_all(&control::encode(&ClientMsg::AppRequest(req.clone()))?)?;
         self.write.flush()?;
         loop {
-            let msg: ServerMsg = self.read.read_frame()?.ok_or(ClientError::UnexpectedEof)?;
+            let msg: ServerMsg = self.read.next()?.ok_or(ClientError::UnexpectedEof)?;
             match msg {
                 ServerMsg::Reply { request_id, body } if request_id == req.request_id => return Ok(body),
                 ServerMsg::Failed { request_id, error } if request_id == req.request_id => {
@@ -408,7 +415,7 @@ impl ControlClient {
             .write_all(&control::encode(&ClientMsg::ListClients { request_id })?)?;
         self.write.flush()?;
         loop {
-            match self.read.read_frame::<ServerMsg>()? {
+            match self.read.next()? {
                 Some(ServerMsg::ClientList { request_id: id, clients }) if id == request_id => {
                     return Ok(clients)
                 }
@@ -434,7 +441,7 @@ impl ControlClient {
         })?)?;
         self.write.flush()?;
         loop {
-            match self.read.read_frame::<ServerMsg>()? {
+            match self.read.next()? {
                 Some(ServerMsg::Detached { request_id: id, count }) if id == request_id => {
                     return Ok(count)
                 }
@@ -465,7 +472,7 @@ impl Subscription {
     /// when the daemon closed the connection.
     pub fn recv(&mut self) -> Result<Option<Notice>, ClientError> {
         loop {
-            match self.read.read_frame::<ServerMsg>()? {
+            match self.read.next()? {
                 Some(ServerMsg::Changed(note)) => return Ok(Some(Notice::Changed(note))),
                 Some(ServerMsg::Reexec { reason }) => return Ok(Some(Notice::Reexec { reason })),
                 Some(ServerMsg::Detach { reason }) => return Ok(Some(Notice::Detach { reason })),
@@ -576,9 +583,12 @@ impl<R: Read> FrameReader<R> {
 
     /// Decode the next message, reading more bytes as needed. `Ok(None)` on a
     /// clean EOF at a frame boundary.
-    fn read_frame<T: DeserializeOwned>(&mut self) -> Result<Option<T>, ClientError> {
+    ///
+    /// A message of a kind this build doesn't know, from a newer daemon, is
+    /// passed over ([`control::decode_server`]).
+    fn next(&mut self) -> Result<Option<ServerMsg>, ClientError> {
         loop {
-            match control::decode::<T>(&self.buf[self.start..]) {
+            match control::decode_server(&self.buf[self.start..]) {
                 Ok((msg, consumed)) => {
                     self.start += consumed;
                     // Compact occasionally so `buf` doesn't grow unbounded.
@@ -586,7 +596,9 @@ impl<R: Read> FrameReader<R> {
                         self.buf.drain(..self.start);
                         self.start = 0;
                     }
-                    return Ok(Some(msg));
+                    if msg.is_some() {
+                        return Ok(msg);
+                    }
                 }
                 Err(shelbi_proto::ProtoError::Incomplete { .. }) => {
                     let mut chunk = [0u8; 4096];

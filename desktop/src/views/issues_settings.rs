@@ -91,12 +91,13 @@ impl IssuesSettingsPage {
     pub fn loaded(&mut self, config: Result<WorkflowConfig, String>, window: &mut Window, cx: &mut Context<Self>) {
         self.tracker.update(cx, |t, cx| {
             let mut page = t.page().clone();
-            match config {
-                Ok(config) => {
+            if let Ok(config) = &config {
+                page.file = Some(config.project_path().to_path_buf());
+            }
+            match config.and_then(|c| c.issue_tracker().editable().cloned()) {
+                Ok(cfg) => {
                     page.unreadable = None;
-                    page.file = Some(config.project_path().to_path_buf());
                     t.set_page(page, cx);
-                    let cfg = config.issue_tracker().config.clone();
                     t.load(&cfg, window, cx);
                 }
                 Err(e) => {

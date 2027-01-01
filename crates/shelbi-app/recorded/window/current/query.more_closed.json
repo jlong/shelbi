@@ -1,0 +1,29 @@
+{
+  "answer": {
+    "Ok": {
+      "answer": "more_closed",
+      "value": {
+        "issues": [
+          {
+            "body": "What it asks for.\n",
+            "task": {
+              "assigned_to": "alpha",
+              "column": "done",
+              "created_at": "2027-01-01T00:00:00Z",
+              "id": "t-2",
+              "priority": 0,
+              "title": "Far issue t-2",
+              "updated_at": "2027-01-01T00:00:00Z"
+            }
+          }
+        ],
+        "next_cursor": null
+      }
+    }
+  },
+  "query": {
+    "cursor": "cursor-1",
+    "project": "far-project",
+    "query": "more_closed"
+  }
+}

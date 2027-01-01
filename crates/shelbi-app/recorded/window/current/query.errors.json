@@ -1,0 +1,21 @@
+{
+  "answer": {
+    "Ok": {
+      "answer": "errors",
+      "value": [
+        [
+          {
+            "message": "the board didn't refresh",
+            "source": "poller",
+            "ts": "2027-01-01T00:00:00Z"
+          },
+          true
+        ]
+      ]
+    }
+  },
+  "query": {
+    "project": "far-project",
+    "query": "errors"
+  }
+}

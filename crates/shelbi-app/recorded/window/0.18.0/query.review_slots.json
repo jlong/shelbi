@@ -1,0 +1,12 @@
+{
+  "answer": {
+    "Ok": {
+      "answer": "review_slots",
+      "value": []
+    }
+  },
+  "query": {
+    "project": "far-project",
+    "query": "review_slots"
+  }
+}

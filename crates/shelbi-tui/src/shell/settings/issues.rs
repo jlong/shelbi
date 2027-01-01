@@ -300,11 +300,11 @@ impl IssuesPage {
         if !self.load.complete(ticket, Ok(())) {
             return false;
         }
-        match read {
-            Ok(config) => {
+        match read.and_then(|config| config.issue_tracker().editable().cloned()) {
+            Ok(tracker) => {
                 self.unreadable = None;
-                self.tracker.load(&config.issue_tracker().config);
-                self.board.load(&config.issue_tracker().config);
+                self.tracker.load(&tracker);
+                self.board.load(&tracker);
                 self.queue_reads();
                 self.clamp_cursor();
             }

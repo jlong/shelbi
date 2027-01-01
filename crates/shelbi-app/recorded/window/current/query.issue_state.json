@@ -1,0 +1,16 @@
+{
+  "answer": {
+    "Ok": {
+      "answer": "issue_state",
+      "value": {
+        "status": "review",
+        "updated_at": "2027-01-01T00:00:00Z"
+      }
+    }
+  },
+  "query": {
+    "id": "t-1",
+    "project": "far-project",
+    "query": "issue_state"
+  }
+}

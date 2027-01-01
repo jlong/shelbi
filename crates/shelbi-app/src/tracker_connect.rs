@@ -651,6 +651,10 @@ impl TrackerChoice {
     }
 }
 
+fn same_team(a: &LinearConnection, b: &LinearConnection) -> bool {
+    a.team.trim().eq_ignore_ascii_case(b.team.trim())
+}
+
 /// Connect (or switch, or disconnect) a project's tracker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectTracker {
@@ -663,12 +667,17 @@ pub struct ConnectTracker {
     /// step, Settings' toggles). `None` keeps the project's current rules.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<AgentRules>,
+    /// The Linear connection this edits, as the asking side read it. The hub
+    /// keeps what it has beyond that ([`crate::far::edit_over`]): the asker may
+    /// be an older Shelbi, which never saw it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown: Option<serde_json::Value>,
 }
 
 impl ConnectTracker {
     /// Connect to `choice`, keeping the project's agent rules.
     pub fn new(choice: TrackerChoice, force: bool) -> Self {
-        ConnectTracker { choice, force, rules: None }
+        ConnectTracker { choice, force, rules: None, shown: None }
     }
 
     /// Also write `rules`.
@@ -677,10 +686,25 @@ impl ConnectTracker {
         self
     }
 
+    /// Made from `current`, as this side read it ([`Self::shown`]).
+    pub fn editing(mut self, current: Option<&IssueTrackerConfig>) -> Self {
+        let linear = current.and_then(|c| c.linear.as_ref());
+        self.shown = match (&self.choice, linear) {
+            (TrackerChoice::Linear(conn), Some(was)) if same_team(was, conn) => serde_json::to_value(was).ok(),
+            _ => None,
+        };
+        self
+    }
+
     /// The `issue_tracker:` block this request writes over `current`: the
     /// choice's ([`TrackerChoice::config`]) with the requested rules, if any.
     pub fn config(&self, current: &IssueTrackerConfig) -> IssueTrackerConfig {
         let mut cfg = self.choice.config(current);
+        if let (Some(shown), Some(was), Some(conn)) = (&self.shown, &current.linear, cfg.linear.as_mut()) {
+            if same_team(was, conn) {
+                *conn = crate::far::edit_over(was, shown, conn.clone());
+            }
+        }
         if let Some(rules) = self.rules {
             cfg.agent_rules = rules;
         }

@@ -231,25 +231,30 @@ impl ControlLink {
     fn accept(&mut self, stream: u32, bytes: &[u8], out: &SharedOut) -> io::Result<()> {
         self.buf.extend_from_slice(bytes);
         loop {
-            let (msg, consumed) = match control::decode::<ClientMsg>(&self.buf) {
+            let (from, consumed) = match control::decode_client(&self.buf) {
                 Ok(decoded) => decoded,
                 Err(ProtoError::Incomplete { .. }) => return Ok(()),
-                // A frame the far binary can't read can't be checked, so it is
-                // never forwarded: the stream closes instead.
                 Err(e) => return Err(io::Error::other(format!("control frame: {e}"))),
             };
             let frame: Vec<u8> = self.buf.drain(..consumed).collect();
-            match control_refusal(&msg, &self.project) {
-                None => self.sock.write_all(&frame)?,
-                Some((request_id, message)) => {
-                    let reply = control::encode(&ServerMsg::Failed {
+            let refusal = match from {
+                control::FromClient::Message(msg) => match control_refusal(&msg, &self.project) {
+                    None => {
+                        self.sock.write_all(&frame)?;
+                        continue;
+                    }
+                    Some((request_id, message)) => ServerMsg::Failed {
                         request_id,
                         error: MutationError::Backend { message },
-                    })
-                    .map_err(io::Error::other)?;
-                    send_out(out, &RelayFrame::Data { stream, bytes: reply })?;
-                }
-            }
+                    },
+                },
+                // A request this binary can't read can't be checked, so it is
+                // never forwarded. The stream stays open for the ones it can.
+                control::FromClient::Unknown { request_id: Some(id) } => control::unknown_request(id),
+                control::FromClient::Unknown { request_id: None } => continue,
+            };
+            let bytes = control::encode(&refusal).map_err(io::Error::other)?;
+            send_out(out, &RelayFrame::Data { stream, bytes })?;
         }
     }
 }

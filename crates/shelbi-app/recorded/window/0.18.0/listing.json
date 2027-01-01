@@ -1,0 +1,20 @@
+{
+  "binary": "/home/recorded/.shelbi/bin/shelbi",
+  "daemon_running": false,
+  "native": {
+    "control": 16,
+    "query": 1,
+    "relay": 3
+  },
+  "projects": [
+    {
+      "label": "My project",
+      "name": "far-project",
+      "open": false,
+      "path": ""
+    }
+  ],
+  "protocol": 1,
+  "user": "recorded",
+  "version": "0.18.0"
+}

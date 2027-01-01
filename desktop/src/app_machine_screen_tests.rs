@@ -13,7 +13,7 @@
 use gpui::TestAppContext;
 use shelbi_app::launch::machines::{Dot, MachineError, MachineId, MachineStatus, RECONNECT_GRACE};
 use shelbi_app::launch::setup::{DaemonRefresh, FakeInstaller, SetupPress};
-use shelbi_app::launch::NativeCapability;
+use shelbi_app::launch::window;
 
 use super::machine_tests::{far_key, machines, open_far_in, reg, restored_on, status_of, tick, watch_with_clock, FAR};
 use super::remote_tests::reach;
@@ -323,7 +323,7 @@ fn an_older_managed_shelbi_updates_on_the_click_and_waits_to_restart(cx: &mut Te
     let f = tearoff_fixture(cx, &["alpha"]);
     let far = FarHost::new("msc-update");
     reach(cx, &far);
-    far.remote.set_far_version(HOST, "0.0.1", Some(NativeCapability::current()));
+    far.remote.set_far_version(HOST, "0.0.1", None);
     far.remote.set_managed(HOST);
     let a = restored_on(cx, &f, &far_key(), 0);
     cx.run_until_parked();
@@ -339,7 +339,7 @@ fn an_older_managed_shelbi_updates_on_the_click_and_waits_to_restart(cx: &mut Te
         cx,
         FakeInstaller::default().installs(busy).daemon(Ok(idle)).daemon(Ok(DaemonRefresh::Restarted)).on_call(move |call| {
             if call.starts_with("restart") {
-                remote.set_far_version(HOST, env!("CARGO_PKG_VERSION"), Some(NativeCapability::current()));
+                remote.set_far_version(HOST, env!("CARGO_PKG_VERSION"), Some(window::current()));
             }
         }),
     );
@@ -379,7 +379,7 @@ fn a_machine_on_another_version_offers_terminal_view_per_project(cx: &mut TestAp
     let f = tearoff_fixture(cx, &["alpha"]);
     let far = FarHost::new("msc-not-native");
     reach(cx, &far);
-    far.remote.set_far_version(HOST, "0.0.1", Some(NativeCapability::current()));
+    far.remote.set_far_version(HOST, "0.0.1", None);
     let a = restored_on(cx, &f, &far_key(), 0);
     cx.run_until_parked();
     draw(cx, a);

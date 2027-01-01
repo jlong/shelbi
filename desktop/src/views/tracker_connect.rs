@@ -252,7 +252,10 @@ impl TrackerConnectView {
         let read = cx.background_executor().spawn(async move { source.workflow_config() });
         cx.spawn_in(window, async move |this, cx| {
             let config = read.await;
-            this.update_in(cx, |this, window, cx| this.loaded(config.map(|c| c.issue_tracker().config.clone()), window, cx))
+            this.update_in(cx, |this, window, cx| {
+                let connection = config.and_then(|c| c.issue_tracker().editable().cloned());
+                this.loaded(connection, window, cx)
+            })
                 .ok();
         })
         .detach();

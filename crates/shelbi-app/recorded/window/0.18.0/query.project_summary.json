@@ -1,0 +1,73 @@
+{
+  "answer": {
+    "Ok": {
+      "answer": "project_summary",
+      "value": {
+        "agents": {
+          "Ok": 6
+        },
+        "edit_targets": [
+          {
+            "target": "project",
+            "title": "Edit Project Settings"
+          },
+          {
+            "target": {
+              "agent": "adversarial"
+            },
+            "title": "Edit adversarial Settings"
+          },
+          {
+            "target": {
+              "agent": "developer"
+            },
+            "title": "Edit developer Settings"
+          },
+          {
+            "target": {
+              "agent": "orchestrator"
+            },
+            "title": "Edit orchestrator Settings"
+          },
+          {
+            "target": {
+              "agent": "qa"
+            },
+            "title": "Edit qa Settings"
+          },
+          {
+            "target": {
+              "agent": "review"
+            },
+            "title": "Edit review Settings"
+          },
+          {
+            "target": {
+              "agent": "security"
+            },
+            "title": "Edit security Settings"
+          },
+          {
+            "target": "workflows",
+            "title": "Edit Workflows"
+          }
+        ],
+        "in_repo": false,
+        "label": "My project",
+        "machines": 1,
+        "project": "far-project",
+        "settings_dir": "/home/recorded/.shelbi/projects/far-project",
+        "workflows": {
+          "Ok": [
+            2,
+            5
+          ]
+        }
+      }
+    }
+  },
+  "query": {
+    "project": "far-project",
+    "query": "project_summary"
+  }
+}

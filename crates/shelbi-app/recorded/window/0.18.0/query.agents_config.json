@@ -1,0 +1,423 @@
+{
+  "answer": {
+    "Ok": {
+      "answer": "agents_config",
+      "value": {
+        "agents": [
+          {
+            "files": {
+              "agent.yaml": [
+                35,
+                35,
+                32,
+                83,
+                104,
+                101,
+                108,
+                98,
+                105,
+                32,
+                97,
+                103,
+                101,
+                110,
+                116,
+                32
+              ],
+              "instructions.md": [
+                35,
+                32,
+                65,
+                100,
+                118,
+                101,
+                114,
+                115,
+                97,
+                114,
+                105,
+                97,
+                108,
+                32,
+                82,
+                101
+              ],
+              "settings.json": [
+                123,
+                10,
+                32,
+                32,
+                34,
+                104,
+                111,
+                111,
+                107,
+                115,
+                34,
+                58,
+                32,
+                123,
+                10,
+                32
+              ]
+            },
+            "name": "adversarial",
+            "path": "/home/recorded/.shelbi/projects/far-project/agents/adversarial"
+          },
+          {
+            "files": {
+              "agent.yaml": [
+                35,
+                35,
+                32,
+                83,
+                104,
+                101,
+                108,
+                98,
+                105,
+                32,
+                97,
+                103,
+                101,
+                110,
+                116,
+                32
+              ],
+              "instructions.md": [
+                35,
+                32,
+                68,
+                101,
+                118,
+                101,
+                108,
+                111,
+                112,
+                101,
+                114,
+                10,
+                10,
+                89,
+                111,
+                117
+              ],
+              "settings.json": [
+                123,
+                10,
+                32,
+                32,
+                34,
+                104,
+                111,
+                111,
+                107,
+                115,
+                34,
+                58,
+                32,
+                123,
+                10,
+                32
+              ]
+            },
+            "name": "developer",
+            "path": "/home/recorded/.shelbi/projects/far-project/agents/developer"
+          },
+          {
+            "files": {
+              "agent.yaml": [
+                35,
+                35,
+                32,
+                83,
+                104,
+                101,
+                108,
+                98,
+                105,
+                32,
+                97,
+                103,
+                101,
+                110,
+                116,
+                32
+              ],
+              "instructions.md": [
+                60,
+                33,
+                45,
+                45,
+                10,
+                32,
+                32,
+                84,
+                104,
+                105,
+                115,
+                32,
+                102,
+                105,
+                108,
+                101
+              ],
+              "settings.json": [
+                123,
+                10,
+                32,
+                32,
+                34,
+                104,
+                111,
+                111,
+                107,
+                115,
+                34,
+                58,
+                32,
+                123,
+                10,
+                32
+              ]
+            },
+            "name": "orchestrator",
+            "path": "/home/recorded/.shelbi/projects/far-project/agents/orchestrator"
+          },
+          {
+            "files": {
+              "agent.yaml": [
+                35,
+                35,
+                32,
+                83,
+                104,
+                101,
+                108,
+                98,
+                105,
+                32,
+                97,
+                103,
+                101,
+                110,
+                116,
+                32
+              ],
+              "instructions.md": [
+                35,
+                32,
+                81,
+                65,
+                10,
+                10,
+                89,
+                111,
+                117,
+                32,
+                97,
+                114,
+                101,
+                32,
+                116,
+                104
+              ],
+              "settings.json": [
+                123,
+                10,
+                32,
+                32,
+                34,
+                104,
+                111,
+                111,
+                107,
+                115,
+                34,
+                58,
+                32,
+                123,
+                10,
+                32
+              ]
+            },
+            "name": "qa",
+            "path": "/home/recorded/.shelbi/projects/far-project/agents/qa"
+          },
+          {
+            "files": {
+              "agent.yaml": [
+                35,
+                35,
+                32,
+                83,
+                104,
+                101,
+                108,
+                98,
+                105,
+                32,
+                97,
+                103,
+                101,
+                110,
+                116,
+                32
+              ],
+              "instructions.md": [
+                35,
+                32,
+                82,
+                101,
+                118,
+                105,
+                101,
+                119,
+                10,
+                10,
+                89,
+                111,
+                117,
+                32,
+                97,
+                114
+              ],
+              "settings.json": [
+                123,
+                10,
+                32,
+                32,
+                34,
+                112,
+                101,
+                114,
+                109,
+                105,
+                115,
+                115,
+                105,
+                111,
+                110,
+                115
+              ],
+              "skills/load-run-detection/SKILL.md": [
+                45,
+                45,
+                45,
+                10,
+                110,
+                97,
+                109,
+                101,
+                58,
+                32,
+                108,
+                111,
+                97,
+                100,
+                45,
+                114
+              ]
+            },
+            "name": "review",
+            "path": "/home/recorded/.shelbi/projects/far-project/agents/review"
+          },
+          {
+            "files": {
+              "agent.yaml": [
+                35,
+                35,
+                32,
+                83,
+                104,
+                101,
+                108,
+                98,
+                105,
+                32,
+                97,
+                103,
+                101,
+                110,
+                116,
+                32
+              ],
+              "instructions.md": [
+                35,
+                32,
+                83,
+                101,
+                99,
+                117,
+                114,
+                105,
+                116,
+                121,
+                10,
+                10,
+                89,
+                111,
+                117,
+                32
+              ],
+              "settings.json": [
+                123,
+                10,
+                32,
+                32,
+                34,
+                104,
+                111,
+                111,
+                107,
+                115,
+                34,
+                58,
+                32,
+                123,
+                10,
+                32
+              ]
+            },
+            "name": "security",
+            "path": "/home/recorded/.shelbi/projects/far-project/agents/security"
+          }
+        ],
+        "deployed": {
+          "adversarial": "37871f2dd37b4d57",
+          "developer": "5086204dc7f59e92",
+          "orchestrator": "997986b2cfaeea00",
+          "qa": "03176ed9cac6b23d",
+          "review": "f02c95ebb84c549d",
+          "security": "2f6459d6ae322b61"
+        },
+        "dir": "/home/recorded/.shelbi/projects/far-project/agents",
+        "preamble": "You are working on Shelbi, an agent orchestrator built with Rust.\n\nKeep changes focused on the assigned task. Follow the project’s conventions and run the relevant checks before handing work back.\n\nWork on a task branch in your assigned workspace. Preserve unrelated changes and never commit directly to main.\n",
+        "preamble_path": "/home/recorded/.shelbi/projects/far-project/agents/_shared/preamble.md",
+        "project": "far-project",
+        "project_text": "name: My project\nrepo: ''\ndefault_branch: main\ndefault_workflow: task\norchestrator:\n  runner: claude\nagent_runners:\n  claude:\n    command: claude\n    flags: []\nmachines:\n  - name: hub\n    kind: local\n    work_dir: /tmp\nworkspaces:\n  - name: alpha\n    machine: hub\n",
+        "sessions": {
+          "orchestrator": null,
+          "workspaces": {}
+        },
+        "statuses_text": "statuses:\n- id: backlog\n  name: Backlog\n  category: backlog\n- id: todo\n  name: To Do\n  category: ready\n- id: in-progress\n  name: In Progress\n  category: active\n- id: review\n  name: Review\n  category: handoff\n- id: done\n  name: Done\n  category: done\n",
+        "workflows": [
+          {
+            "path": "/home/recorded/.shelbi/projects/far-project/workflows/subtask.yaml",
+            "stem": "subtask",
+            "text": "name: subtask\ndescription: Focused work that merges back into a parent task.\nstatuses:\n- id: todo\n  owner: user\n- id: in-progress\n  owner: agent\n  agent: developer\n- id: done\n  owner: user\ntransitions:\n- from: todo\n  to: in-progress\n- from: in-progress\n  to: done\n"
+          },
+          {
+            "path": "/home/recorded/.shelbi/projects/far-project/workflows/task.yaml",
+            "stem": "task",
+            "text": "name: task\ndescription: Branch work with a review gate.\nstatuses:\n- id: backlog\n  owner: user\n  agent: orchestrator\n- id: todo\n  owner: agent\n  agent: orchestrator\n- id: in-progress\n  owner: agent\n  agent: developer\n- id: review\n  owner: user\n  agent: review\n  tags: [review]\n- id: done\n  owner: user\ntransitions:\n- from: in-progress\n  to: review\n- from: review\n  to: done\n"
+          }
+        ]
+      }
+    }
+  },
+  "query": {
+    "project": "far-project",
+    "query": "agents_config"
+  }
+}

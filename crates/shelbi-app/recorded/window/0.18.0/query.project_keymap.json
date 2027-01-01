@@ -1,0 +1,12 @@
+{
+  "answer": {
+    "Ok": {
+      "answer": "project_keymap",
+      "value": "kanban:\n  nav_up:\n  - alt-y\n"
+    }
+  },
+  "query": {
+    "project": "far-project",
+    "query": "project_keymap"
+  }
+}

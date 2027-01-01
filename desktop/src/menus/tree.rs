@@ -1204,6 +1204,7 @@ mod tests {
             launch_screen: true,
             remote_connect: true,
             remote_host: None,
+            remote_agreement: None,
             // Another tab is open: File ▸ Close All Other Projects… is live.
             open_others: vec![ProjectItem {
                 slug: "api".into(),
