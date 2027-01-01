@@ -110,16 +110,20 @@ pub enum DocAction {
     OpenInEditor,
     CopyPath,
     ShowHistory,
+    /// The document as it shows, unsaved edits too, in the print dialog.
+    Print,
 }
 
 impl DocAction {
-    pub const ALL: [DocAction; 3] = [DocAction::OpenInEditor, DocAction::CopyPath, DocAction::ShowHistory];
+    pub const ALL: [DocAction; 4] =
+        [DocAction::OpenInEditor, DocAction::CopyPath, DocAction::ShowHistory, DocAction::Print];
 
     pub fn label(self) -> &'static str {
         match self {
             DocAction::OpenInEditor => "Open in Editor",
             DocAction::CopyPath => "Copy Path",
             DocAction::ShowHistory => "Show History",
+            DocAction::Print => "Print\u{2026}",
         }
     }
 
@@ -128,6 +132,7 @@ impl DocAction {
             DocAction::OpenInEditor => "open-in-editor",
             DocAction::CopyPath => "copy-path",
             DocAction::ShowHistory => "show-history",
+            DocAction::Print => "print",
         }
     }
 }
@@ -224,6 +229,32 @@ impl DocsView {
         });
         self.read_updated(window, cx);
         cx.notify();
+    }
+
+    /// The open document's name, for Print's title (its first H1, else its
+    /// file's name without `.md`): `None` with no document open. Cheap
+    /// enough for every frame.
+    pub fn print_name(&self, cx: &gpui::App) -> Option<String> {
+        let pane = self.pane.as_ref()?;
+        let name = std::path::Path::new(&pane.path).file_stem()?.to_string_lossy().into_owned();
+        // Its title when it opens with one: only the head is read, so a long
+        // document with no H1 costs nothing.
+        let text = pane.editor.read(cx).text();
+        let mut end = text.len().min(4096);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        Some(title_of(&text[..end]).map_or(name, str::to_string))
+    }
+
+    /// The open document as a page to print: its text as the editor holds
+    /// it (unsaved edits too), and where its images are read from.
+    pub fn print_doc(&self, cx: &gpui::App) -> Option<(shelbi_app::print::PrintDoc, ImageBase)> {
+        let pane = self.pane.as_ref()?;
+        let text = pane.editor.read(cx).text().to_string();
+        let stem = std::path::Path::new(&pane.path).file_stem()?.to_string_lossy().into_owned();
+        let title = title_of(&text).map_or(stem, str::to_string);
+        Some((shelbi_app::print::PrintDoc::markdown(title, text), self.image_base(&pane.path)))
     }
 
     /// Where document `path`'s images are read from: its folder in the docs
@@ -461,6 +492,9 @@ impl DocsView {
             DocAction::CopyPath => {
                 cx.write_to_clipboard(ClipboardItem::new_string(path));
             }
+            // The window prints it (`print-documents`): the same path as
+            // File ▸ Print… with this document focused.
+            DocAction::Print => cx.emit(crate::views::docs::DocsEvent::Print),
             DocAction::ShowHistory => {
                 self.history = Some(None);
                 let req = DocsRequest::Log {

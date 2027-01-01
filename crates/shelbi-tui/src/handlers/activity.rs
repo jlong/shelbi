@@ -50,6 +50,8 @@ fn dispatch_global(app: &mut ActivityApp, action: GlobalAction) {
         GlobalAction::SwitchProvider => {}
         // The tab steps are the desktop app's: the TUI has no tabs.
         GlobalAction::NextTab | GlobalAction::PreviousTab => {}
+        // Print is the desktop app's: a terminal prints nothing.
+        GlobalAction::Print => {}
     }
 }
 

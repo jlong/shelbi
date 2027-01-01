@@ -1191,6 +1191,8 @@ pub(super) fn action_hint(view: &IssuesView, action: PaneAction) -> String {
         PaneAction::EditDescription => "e".into(),
         PaneAction::OpenInEditor => "⇧E".into(),
         PaneAction::CopyBranch | PaneAction::MoveHome => String::new(),
+        // ⌘P where the pane is what prints (`keys.yaml`'s `global.print`).
+        PaneAction::Print => view.hint(km.global.first_chord_for(shelbi_state::keymap::GlobalAction::Print)),
         PaneAction::Delete => crate::keys::app_label("super-backspace"),
     }
 }

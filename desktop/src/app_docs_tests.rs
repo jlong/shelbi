@@ -31,6 +31,10 @@ mod focus_keys;
 #[path = "app_docs_find_tests.rs"]
 mod find_keys;
 
+/// Print (`print-documents`), over the Documentation's fixture.
+#[path = "app_print_tests.rs"]
+mod print;
+
 struct W {
     h: Harness,
     now: Rc<Cell<Instant>>,

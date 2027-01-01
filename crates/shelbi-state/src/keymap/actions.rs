@@ -64,6 +64,10 @@ pub enum GlobalAction {
     /// Select the previous tab in the window, wrapping from the first to
     /// the last. The desktop app's, like [`GlobalAction::NextTab`].
     PreviousTab,
+    /// Print the document, issue or page the focused pane shows, through
+    /// the system print dialog. The desktop app's: a terminal prints
+    /// nothing.
+    Print,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -250,6 +254,7 @@ impl Action {
                 GlobalAction::SwitchProvider => "Switch the shown session's provider (harness and model)",
                 GlobalAction::NextTab => "Select the next tab in the window (desktop app)",
                 GlobalAction::PreviousTab => "Select the previous tab in the window (desktop app)",
+                GlobalAction::Print => "Print the document or issue shown (desktop app)",
             },
             Action::Sidebar(a) => match a {
                 SidebarAction::Quit => "Quit sidebar",
@@ -413,6 +418,7 @@ impl Action {
                 GlobalAction::SwitchProvider => "Switch provider",
                 GlobalAction::NextTab => "Next tab",
                 GlobalAction::PreviousTab => "Previous tab",
+                GlobalAction::Print => "Print",
             },
             Action::Sidebar(a) => match a {
                 SidebarAction::Quit => "Quit",
@@ -603,6 +609,17 @@ impl Action {
                         &["ctrl-page-up", "ctrl-shift-tab"]
                     }
                 }
+                // ⌘P on macOS, as every Mac app prints. Elsewhere Ctrl+P is
+                // the palette's and a terminal's (a shell's history), so it's
+                // Ctrl+Shift+P, ⌘P by the desktop's ⌘ to Ctrl+Shift rule. It
+                // yields to a binding of the user's ([`Action::default_yields`]).
+                GlobalAction::Print => {
+                    if macos {
+                        &["super-p"]
+                    } else {
+                        &["ctrl-shift-p"]
+                    }
+                }
             },
             Action::Sidebar(a) => match a {
                 SidebarAction::Quit => &["q", "ctrl-c"],
@@ -766,8 +783,8 @@ impl Action {
     /// chord that `keys.yaml` binds to another action is dropped from this
     /// one (instead of the two colliding), unless `keys.yaml` sets this
     /// action itself. For defaults added after people already had a
-    /// `keys.yaml`: Ctrl+J and Ctrl+K, the tab steps' chords, and the diff
-    /// view's `O`, which some bound to their own use.
+    /// `keys.yaml`: Ctrl+J and Ctrl+K, the tab steps' and Print's chords,
+    /// and the diff view's `O`, which some bound to their own use.
     pub const fn default_yields(&self) -> bool {
         matches!(
             self,
@@ -776,6 +793,7 @@ impl Action {
                     | GlobalAction::FocusAbove
                     | GlobalAction::NextTab
                     | GlobalAction::PreviousTab
+                    | GlobalAction::Print
             ) | Action::Diff(DiffAction::ToggleImageMode)
         )
     }
@@ -817,6 +835,7 @@ impl Action {
                 GlobalAction::SwitchProvider => "switch_provider",
                 GlobalAction::NextTab => "next_tab",
                 GlobalAction::PreviousTab => "previous_tab",
+                GlobalAction::Print => "print",
             },
             Action::Sidebar(a) => match a {
                 SidebarAction::Quit => "quit",
@@ -974,6 +993,7 @@ impl Action {
             GlobalAction::SwitchProvider,
             GlobalAction::NextTab,
             GlobalAction::PreviousTab,
+            GlobalAction::Print,
         ];
         const SIDEBAR: &[SidebarAction] = &[
             SidebarAction::Quit,

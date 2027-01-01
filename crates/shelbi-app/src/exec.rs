@@ -92,6 +92,10 @@ pub enum Effect {
     /// (a client that draws them) or stop one. Nothing reaches a daemon: the
     /// store is read, and a stop marks it there.
     ListSimulators,
+    /// Print what the focused pane shows, through the system print dialog
+    /// (a client that prints only, [`crate::CommandModel::print`]; the TUI's
+    /// model never lists it). Nothing reaches a daemon.
+    Print,
     /// Open `project`, a project on another machine shown in a native
     /// window, in its terminal view: that machine's own Shelbi over `ssh -t`
     /// (the registry lists it only in a remote window,

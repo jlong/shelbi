@@ -318,7 +318,10 @@ fn the_header_names_the_last_change_and_its_menu_copies_the_path_and_lists_the_h
 
     let rows = t.update(|v, _, cx| v.doc_items(cx));
     let ids: Vec<&str> = rows.iter().map(|r| r.id()).collect();
-    assert_eq!(ids, ["docs-doc-menu-open-in-editor", "docs-doc-menu-copy-path", "docs-doc-menu-show-history"]);
+    assert_eq!(
+        ids,
+        ["docs-doc-menu-open-in-editor", "docs-doc-menu-copy-path", "docs-doc-menu-show-history", "docs-doc-menu-print"]
+    );
     t.cx.update(|window, cx| rows[1].choose(window, cx));
     assert_eq!(t.cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some(DOC));
     assert_eq!(t.read(|v| v.history().cloned()), None);
@@ -346,7 +349,7 @@ fn docs_outside_git_show_no_history_and_no_sync(cx: &mut TestAppContext) {
     t.cx.run_until_parked();
     let rows = t.update(|v, _, cx| v.doc_items(cx));
     let ids: Vec<&str> = rows.iter().map(|r| r.id()).collect();
-    assert_eq!(ids, ["docs-doc-menu-open-in-editor", "docs-doc-menu-copy-path"]);
+    assert_eq!(ids, ["docs-doc-menu-open-in-editor", "docs-doc-menu-copy-path", "docs-doc-menu-print"]);
     assert!(!t.drawn("docs-footer") && !t.drawn("docs-sync-status"));
     assert!(!t.asked().iter().any(|r| matches!(r, DocsRequest::Log { .. })), "{:?}", t.asked());
 }
@@ -358,7 +361,7 @@ fn a_remote_docs_has_no_open_in_editor(cx: &mut TestAppContext) {
     assert!(t.read(|v| v.doc_action_refusal(DocAction::OpenInEditor)).is_some());
     assert!(t.read(|v| v.doc_action_refusal(DocAction::CopyPath)).is_none());
     let refused: Vec<bool> = t.update(|v, _, cx| v.doc_items(cx)).iter().map(|r| r.is_refused()).collect();
-    assert_eq!(refused, [true, false, false]);
+    assert_eq!(refused, [true, false, false, false]);
 }
 
 #[gpui::test]

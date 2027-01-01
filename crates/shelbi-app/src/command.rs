@@ -43,6 +43,10 @@ pub const SWITCH_MACHINE: &str = "action:switch-machine";
 /// The id of Simulators…, which lists this machine's simulators.
 pub const SIMULATORS: &str = "action:simulators";
 
+/// The id of Print… (`Print Document…`, `Print Issue…`, ...), which prints
+/// what the focused pane shows.
+pub const PRINT: &str = "action:print";
+
 /// What a command does, with its typed arguments inline. The project a
 /// command acts on is contextual (the client's current project) and is
 /// supplied to [`Command::effect`] rather than stored per command, except
@@ -98,6 +102,11 @@ pub enum CommandKind {
     /// List the simulators Shelbi runs on this machine, with their state, to
     /// open one in a pane (the desktop) or stop it (both).
     ListSimulators,
+    /// Print what the focused pane shows (a document, an issue, a result, a
+    /// Changelog entry) through the system print dialog. Offered only while
+    /// something printable is focused ([`CommandModel::print`]), which only
+    /// a client that prints sets: the TUI never lists it.
+    Print,
     /// Open this remote window's project in its terminal view: the far
     /// machine's TUI over `ssh -t`, the window a host on another version
     /// opens. Offered only in a native remote window
@@ -301,6 +310,7 @@ impl CommandKind {
             CommandKind::NewWindow => Effect::NewWindow { project: p() },
             CommandKind::SwitchMachine => Effect::SwitchMachine,
             CommandKind::ListSimulators => Effect::ListSimulators,
+            CommandKind::Print => Effect::Print,
             CommandKind::OpenTerminalView => Effect::OpenTerminalView { project: p() },
             CommandKind::OpenShell { place } => Effect::OpenShell {
                 project: p(),
@@ -547,6 +557,13 @@ pub struct CommandModel {
     /// machine switcher shows (a remote is held, or a window is on one).
     /// Gates "Switch Machine…"; the TUI never sets it.
     pub switch_machine: bool,
+    /// What Print would print: the document, issue, result or Changelog
+    /// entry the focused pane shows (`crate::print::target`). `None` hides
+    /// Print (nothing printable focused, or a client that doesn't print: the
+    /// TUI never sets it).
+    pub print: Option<crate::print::PrintTarget>,
+    /// Print's shortcut as the client shows it (`⌘P`), when bound.
+    pub print_shortcut: Option<String>,
 }
 
 /// The worker session a Switch Provider command is for.
@@ -1004,6 +1021,21 @@ impl CommandRegistry {
             hidden_until_query: true,
         });
 
+        // Print (hidden until query), while the focused pane shows something
+        // printable, named for what it is (`Print Document…`).
+        if let Some(target) = &model.print {
+            out.push(Command {
+                id: PRINT.to_string(),
+                title: target.kind.command_title().to_string(),
+                kind: CommandKind::Print,
+                entry_kind: EntryKind::Action,
+                decoration: None,
+                subtitle: Some(target.subtitle()),
+                shortcut: model.print_shortcut.clone(),
+                hidden_until_query: true,
+            });
+        }
+
         // The split-pane commands, while the client shows a tab that can
         // split: each listed by its own rule (a split while another pane
         // fits, Close Pane over a session pane, the rest with two panes).
@@ -1297,6 +1329,7 @@ impl CommandKind {
             "action:new-window" => Some(CommandKind::NewWindow),
             SWITCH_MACHINE => Some(CommandKind::SwitchMachine),
             SIMULATORS => Some(CommandKind::ListSimulators),
+            PRINT => Some(CommandKind::Print),
             "action:open-terminal-view" => Some(CommandKind::OpenTerminalView),
             "action:open-shell" => Some(CommandKind::OpenShell {
                 place: ShellPlace::Home,
@@ -1419,7 +1452,40 @@ mod tests {
                 zoomed: false,
             }),
             switch_machine: false,
+            print: None,
+            print_shortcut: None,
         }
+    }
+
+    #[test]
+    fn print_is_offered_only_while_something_printable_is_focused() {
+        use crate::print::{PrintKind, PrintTarget};
+        let reg = CommandRegistry::new();
+        let mut m = model();
+        assert!(reg.resolve(PRINT, &m).is_none(), "nothing printable, or the TUI");
+        m.print = Some(PrintTarget { kind: PrintKind::Document, name: "Plan".into() });
+        m.print_shortcut = Some("⌘P".into());
+        let cmd = reg.resolve(PRINT, &m).expect("listed");
+        assert_eq!(cmd.title(), "Print Document\u{2026}");
+        assert_eq!(cmd.kind(), &CommandKind::Print);
+        assert_eq!(cmd.effect("alpha"), Effect::Print);
+        assert_eq!(CommandKind::from_id(PRINT), Some(CommandKind::Print));
+        let entry = cmd.to_entry();
+        assert_eq!(entry.shortcut.as_deref(), Some("⌘P"));
+        assert!(entry.subtitle.as_deref().is_some_and(|s| s.contains("Plan")));
+        assert!(cmd.hidden_until_query(), "found by typing");
+        m.print = Some(PrintTarget { kind: PrintKind::Issue, name: "Fix it".into() });
+        assert_eq!(reg.resolve(PRINT, &m).unwrap().title(), "Print Issue\u{2026}");
+        // A client's own model starts without it.
+        let tui = crate::command_model::command_model_from(
+            "alpha",
+            &crate::view::SidebarModel::skeleton("alpha"),
+            false,
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(tui.print.is_none());
+        assert!(reg.resolve(PRINT, &tui).is_none());
     }
 
     #[test]

@@ -1213,6 +1213,132 @@ fn the_job_sheet_and_the_task_pane_share_the_windows_width(cx: &mut TestAppConte
     jobs.update(&mut c.h.cx, |v, cx| v.stop_workers(cx));
 }
 
+/// Hand the board `t-1`, as its read would: the fixture's pane opens before
+/// any, and an issue the board doesn't have can't print.
+fn read_the_board(c: &mut Column) {
+    use crate::views::board_state::tests::{issue, read};
+    let issues = c.read(|w, _| w.issues.clone().expect("the board"));
+    c.h.cx.update(|_, cx| {
+        issues.update(cx, |v, cx| {
+            v.stop_workers();
+            v.fold_read_for_test(read(vec![issue("t-1", "todo")]), cx);
+        })
+    });
+    c.h.cx.run_until_parked();
+    c.h.draw();
+}
+
+/// With a task's detail up over a workspace, Print follows the keys: the
+/// issue while the pane has them, nothing once the terminal under it does.
+#[gpui::test]
+fn print_follows_the_keys_between_the_detail_and_the_terminal_under_it(cx: &mut TestAppContext) {
+    let mut c = Column::open(cx);
+    c.live();
+    c.h.click_selector("sidebar-ws-alpha-1");
+    c.settle();
+    c.h.cx.update(|_, cx| cx.set_reduce_motion(true));
+    c.h.click_selector("ws-more");
+    read_the_board(&mut c);
+    assert!(detail_over(&c));
+    let print = |c: &mut Column| {
+        c.h.draw();
+        c.read(|w, _| w.command_model().print.map(|t| t.kind))
+    };
+    assert_eq!(print(&mut c), Some(shelbi_app::print::PrintKind::Issue), "the pane has the keys");
+    // So ⌘P prints it, and gives the keys back to it.
+    crate::print::tests::take_printed();
+    let print_key = if crate::keys::MAC { "cmd-p" } else { "ctrl-shift-p" };
+    c.h.key(print_key);
+    assert_eq!(crate::print::tests::take_printed().len(), 1, "the key prints the issue");
+    assert_eq!(print(&mut c), Some(shelbi_app::print::PrintKind::Issue), "and the pane keeps the keys");
+    // The terminal takes the keys; the pane stays up over it.
+    let ws = c.workspace();
+    let took = c.h.cx.update(|window, cx| ws.update(cx, |w, cx| w.focus_content(window, cx)));
+    assert!(took && c.workspace_content_has_keys() && detail_over(&c));
+    assert_eq!(print(&mut c), None, "a terminal prints nothing");
+    crate::print::tests::take_printed();
+    c.h.key(print_key);
+    c.settle();
+    assert!(crate::print::tests::take_printed().is_empty(), "the key prints nothing there");
+    // Nor does the palette, opened from the terminal, list it. Off macOS
+    // Ctrl+Space is the program's there, so this is the app's own chord.
+    c.h.key(if crate::keys::MAC { "cmd-k" } else { "ctrl-shift-k" });
+    c.h.draw();
+    assert!(!palette_lists_print(&c), "a terminal has nothing to print");
+}
+
+/// Whether the open palette lists Print, both as opened and as its entries
+/// are read again under it.
+fn palette_lists_print(c: &Column) -> bool {
+    let print = shelbi_app::command::PRINT;
+    let (shown, read_again) = c.read(|w, cx| {
+        let Some(crate::views::overlay::ActiveOverlay::Palette { palette, .. }) = &w.overlay else {
+            panic!("the palette is open");
+        };
+        let shown = palette.rows().iter().filter_map(|r| r.item()).any(|i| i.entry().is_some_and(|e| e.id == print));
+        (shown, w.palette_entries(cx).iter().any(|e| e.id == print))
+    });
+    assert_eq!(shown, read_again, "a re-read of the entries keeps what it listed");
+    shown
+}
+
+/// The palette takes the keys from an issue floating over a workspace, and
+/// gives them to the workspace when it closes: its Print Issue… still prints
+/// that issue, and so does File ▸ Print… (⌘P, which an overlay leaves to the
+/// menu bar) while it's up.
+#[gpui::test]
+fn the_palette_prints_the_issue_floating_over_a_workspace(cx: &mut TestAppContext) {
+    let mut c = Column::open(cx);
+    c.live();
+    c.h.click_selector("sidebar-ws-alpha-1");
+    c.settle();
+    c.h.cx.update(|_, cx| cx.set_reduce_motion(true));
+    c.h.click_selector("ws-more");
+    read_the_board(&mut c);
+    assert!(detail_over(&c));
+    crate::print::tests::take_printed();
+    for by_menu in [false, true] {
+        let issues = c.read(|w, _| w.issues.clone().expect("the board"));
+        if by_menu {
+            // The last print left the keys in the workspace.
+            c.h.cx.update(|_, cx| {
+                issues.update(cx, |v, cx| {
+                    v.request_focus();
+                    cx.notify();
+                })
+            });
+            c.h.draw();
+        }
+        assert!(c.h.cx.update(|window, cx| issues.read(cx).has_focus(window, cx)), "the pane has the keys");
+        c.h.key("ctrl-space");
+        c.h.draw();
+        c.h.draw();
+        let pane_has_keys = c.h.cx.update(|window, cx| issues.read(cx).has_focus(window, cx));
+        assert!(!pane_has_keys, "the palette took the keys");
+        c.h.cx.simulate_input("print");
+        c.h.draw();
+        assert!(palette_lists_print(&c), "the palette offers the issue");
+        if by_menu {
+            c.h.cx.dispatch_action(menus::MenuInvoke {
+                target: menus::tree::MenuAction::Command(shelbi_app::command::PRINT.into()),
+                generation: 0,
+            });
+        } else {
+            let (selected, at) = c.h.palette_position(shelbi_app::command::PRINT);
+            for _ in selected..at {
+                c.h.key("down");
+            }
+            c.h.key("enter");
+        }
+        c.settle();
+        let printed = crate::print::tests::take_printed();
+        assert_eq!(printed.len(), 1, "one page (by the menu: {by_menu})");
+        assert!(printed[0].html.contains("<p class=\"details\">t-1"), "the floating issue's page");
+        assert!(!c.h.overlay_open() && detail_over(&c), "the palette closed, the issue stays up");
+        assert_eq!(c.read(|w, cx| w.toast_showing(cx)), None);
+    }
+}
+
 #[gpui::test]
 fn the_detail_over_a_screen_goes_when_the_main_area_moves_on(cx: &mut TestAppContext) {
     let mut c = Column::open(cx);

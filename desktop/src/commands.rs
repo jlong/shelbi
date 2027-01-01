@@ -38,6 +38,9 @@ pub trait CommandHost {
     /// List this machine's simulators in the palette, to open one in a
     /// pane or stop it.
     fn list_simulators(&mut self);
+    /// File ▸ Print… (⌘P): the focused page (a document, an issue, a
+    /// result, a Changelog entry) in the system's print dialog.
+    fn print(&mut self);
     /// Run a split-pane command in the shown tab, as its chord does (the
     /// tab's `PaneSet`: a split and its load menu, Close Pane, the shared
     /// arrange).
@@ -181,6 +184,10 @@ pub fn dispatch_command(kind: &CommandKind, host: &mut impl CommandHost) {
         CommandKind::SwitchMachine => host.switch_machine(),
         // View ▸ Simulators…: the palette, on this Mac's simulators.
         CommandKind::ListSimulators => host.list_simulators(),
+        // File ▸ Print… (⌘P), the palette's Print Document…, the doc and
+        // issue menus' Print…: the system's print dialog on the focused
+        // page.
+        CommandKind::Print => host.print(),
         // Window ▸ Panes and the palette's pane rows (Split Right, Close
         // Pane, Focus Pane Left ...): the shown tab's pane host, as the
         // pane chords reach it.
@@ -269,6 +276,8 @@ pub fn sends_to_daemon(kind: &CommandKind) -> bool {
         CommandKind::SwitchMachine => false,
         // Reads the simulators' store; Stop marks it there, not the daemon.
         CommandKind::ListSimulators => false,
+        // Prints what the window already shows, on this computer.
+        CommandKind::Print => false,
         // The window's own panes: a new pane's session is spawned by this
         // client (or on a remote tab's machine by its relay), never by the
         // daemon.
@@ -369,6 +378,9 @@ mod tests {
         }
         fn list_simulators(&mut self) {
             self.0.push("list-simulators".into());
+        }
+        fn print(&mut self) {
+            self.0.push("print".into());
         }
         fn pane(&mut self, command: PaneCommand) {
             self.0.push(command.id());
@@ -529,6 +541,7 @@ mod tests {
             (CommandKind::NewWindow, "new-window"),
             (CommandKind::SwitchMachine, "switch-machine"),
             (CommandKind::ListSimulators, "list-simulators"),
+            (CommandKind::Print, "print"),
             (CommandKind::Pane(PaneCommand::SplitRight), "pane:split-right"),
             (CommandKind::Pane(PaneCommand::Close), "pane:close"),
             (
@@ -677,6 +690,7 @@ mod tests {
                 "new-window",
                 "switch-machine",
                 "list-simulators",
+                "print",
                 "pane:split-right",
                 "pane:close",
                 "pane:swap-up",

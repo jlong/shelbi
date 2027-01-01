@@ -245,6 +245,8 @@ pub fn command_unavailable(kind: &CommandKind, host: &str) -> Option<String> {
         | CommandKind::Pane(_)
         // Its machine's simulators, through the relay's simulator service.
         | CommandKind::ListSimulators
+        // The far document this window shows, on this computer's printers.
+        | CommandKind::Print
         | CommandKind::Detach
         | CommandKind::QuitProject
         | CommandKind::CloseOtherProjects
@@ -414,6 +416,8 @@ mod tests {
             CommandKind::SwitchMachine,
             // Panes on devbox, spawned there by its relay.
             CommandKind::Pane(crate::panes::PaneCommand::SplitRight),
+            // What the window shows, printed here.
+            CommandKind::Print,
         ] {
             assert_eq!(command_unavailable(&kind, "devbox"), None, "{kind:?}");
         }

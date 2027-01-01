@@ -74,6 +74,8 @@ pub fn handle_kanban_key(app: &mut KanbanApp, key: KeyEvent, km: &Keymaps) -> Ou
             GlobalAction::SwitchProvider => Outcome::Continue,
             // The tab steps are the desktop app's: the TUI has no tabs.
             GlobalAction::NextTab | GlobalAction::PreviousTab => Outcome::Continue,
+            // Print is the desktop app's: a terminal prints nothing.
+            GlobalAction::Print => Outcome::Continue,
         };
     }
 

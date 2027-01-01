@@ -6230,6 +6230,12 @@ impl ShellState {
                         .to_string(),
                 )
             }
+            // The registry lists Print only for a client that prints
+            // (`CommandModel::print`, the desktop app's): a terminal has no
+            // print dialog, so say where one is.
+            Effect::Print => {
+                self.status = Some("Print is a desktop command: open the document in the Shelbi app".to_string())
+            }
             // The machine's simulators, in the palette, to stop one. The
             // desktop app draws them; this one lists them.
             Effect::ListSimulators => match shelbi_orchestrator::simulators::list() {

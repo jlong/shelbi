@@ -154,6 +154,8 @@ pub enum DocsEvent {
     /// Return in Search gave the content pane the keyboard: the main pane
     /// has the window's focus now, whichever pane had it.
     ToContent,
+    /// The document menu's Print…: print the open document.
+    Print,
 }
 
 /// What the context menu is about, and which list it shows.

@@ -53,6 +53,7 @@ mod notify;
 mod panes;
 mod places;
 mod platform;
+mod print;
 mod project_tabs;
 mod project_icons;
 mod projects;

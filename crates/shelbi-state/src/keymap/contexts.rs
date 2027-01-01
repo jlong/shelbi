@@ -41,6 +41,7 @@ pub const CONTEXTS: &[KeymapContext] = &[
             Action::Global(GlobalAction::SwitchProvider),
             Action::Global(GlobalAction::NextTab),
             Action::Global(GlobalAction::PreviousTab),
+            Action::Global(GlobalAction::Print),
             Action::Global(GlobalAction::Quit),
         ],
     },

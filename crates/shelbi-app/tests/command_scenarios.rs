@@ -136,6 +136,12 @@ fn fixture() -> CommandModel {
         }),
         // The desktop's machine switcher shows (a remote is held).
         switch_machine: true,
+        // The focused pane shows a document: Print Document… is listed.
+        print: Some(shelbi_app::print::PrintTarget {
+            kind: shelbi_app::print::PrintKind::Document,
+            name: "Plan".into(),
+        }),
+        print_shortcut: Some("⌘P".into()),
     }
 }
 
@@ -328,6 +334,8 @@ impl Executor for Scenario {
             | Effect::SwitchMachine
             // The palette, on the machine's simulators.
             | Effect::ListSimulators
+            // The system print dialog, over the window.
+            | Effect::Print
             // The terminal window over `ssh -t`, beside this one.
             | Effect::OpenTerminalView { .. }
             // A shell tab beside this project's.
@@ -371,6 +379,7 @@ fn scenario_for(kind: &CommandKind) -> &'static str {
         CommandKind::NewWindow => "new_window_reaches_the_host_on_a_multi_window_client",
         CommandKind::SwitchMachine => "switch_machine_opens_the_switcher_only_on_the_desktop",
         CommandKind::ListSimulators => "simulators_reach_the_host_with_or_without_a_project_here_or_remote",
+        CommandKind::Print => "print_reaches_the_host_only_while_something_printable_is_focused",
         CommandKind::OpenTerminalView => "open_in_terminal_view_reaches_the_host_only_in_a_remote_window",
         CommandKind::OpenShell { .. } => "open_shell_reaches_the_host_with_its_place",
         CommandKind::Pane(PaneCommand::SplitRight) => "split_right_reaches_both_clients_pane_hosts",
@@ -445,6 +454,7 @@ fn every_command_kind_has_a_scenario() {
             "action:new-window",
             "action:switch-machine",
             "action:simulators",
+            "action:print",
             "pane:split-right",
             "pane:split-down",
             "pane:close",
@@ -1099,6 +1109,39 @@ fn simulators_reach_the_host_with_or_without_a_project_here_or_remote() {
     let command = reg.resolve("action:simulators", &m).unwrap();
     assert_eq!(m.unavailable(command.kind()), None);
     assert_eq!(command.to_entry().subtitle.as_deref(), Some("This project's simulators on devbox: open or stop one"));
+}
+
+#[test]
+fn print_reaches_the_host_only_while_something_printable_is_focused() {
+    // Print… opens the system print dialog over the window: the host's own.
+    // Nothing reaches a daemon, and the project, view and overlays stay.
+    let mut s = Scenario::new();
+    s.client.set_view(View::Docs);
+    assert_eq!(s.invoke("action:print"), Effect::Print);
+    assert_eq!(s.last(), &Performed::Host(Effect::Print));
+    assert_eq!(s.client.project(), Some(PROJECT));
+    assert_eq!(s.client.view(), &View::Docs);
+    assert_eq!(s.client.overlay(), None);
+    let reg = CommandRegistry::new();
+    let command = reg.resolve("action:print", &s.model).unwrap();
+    assert_eq!(command.title(), "Print Document\u{2026}");
+    assert_eq!(command.to_entry().shortcut.as_deref(), Some("⌘P"));
+    // A remote window prints what it shows, on this computer's printers.
+    let mut m = fixture();
+    m.remote_host = Some("jlong@devbox".into());
+    assert_eq!(m.unavailable(command.kind()), None);
+    // Nothing printable focused (a terminal, the board): not listed. The
+    // TUI never sets it, so never lists it.
+    m.print = None;
+    assert!(reg.resolve("action:print", &m).is_none());
+    let tui = shelbi_app::command_model::command_model_from(
+        PROJECT,
+        &shelbi_app::view::SidebarModel::skeleton(PROJECT),
+        false,
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(tui.print.is_none());
 }
 
 #[test]
