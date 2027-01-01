@@ -226,7 +226,7 @@ Small enough to land in one sequence of tasks:
 
 6. **Migrate Zen.** Drop `checks:` from `zen.yaml`. Zen's `probe` reads the resolved workflow's `run:` for the target transition. Update `shelbi zen status` output. Update docs. Add a one-shot migration warning that fires when a legacy `checks:` block is detected in `zen.yaml`.
 
-7. **Docs + example.** Update `Plans/workflows.md` §12 with the extended schema. Worked example in the docs site.
+7. **Docs + example.** Update [`Plans/workflows.md`](workflows.md) §12 with the extended schema. Worked example in the docs site.
 
 Each of these is a filable task.
 

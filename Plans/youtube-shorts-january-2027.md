@@ -2,7 +2,7 @@
 
 A month of daily YouTube Shorts about Shelbi, January 1 to 31, 2027. About a third make the case for Shelbi (**P**, persuasive) and two thirds show it working (**D**, demo). The order builds a story week by week: the problem, the orchestrator, the quality bar, your own machines, then trust and Zen.
 
-Grounded in `docs:Product/positioning.md` and `docs:Product/vision.md`. Every claim below is a shipped feature; see "Claims to keep honest" before scripting.
+Grounded in [`Product/positioning.md`](../Product/positioning.md) and [`Product/vision.md`](../Product/vision.md). Every claim below is a shipped feature; see "Claims to keep honest" before scripting.
 
 ## Format
 

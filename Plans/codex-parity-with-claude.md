@@ -449,6 +449,6 @@ This effort is complete when the user can leave a Codex orchestrator idle, chang
 
 - [OpenAI Codex hooks reference](https://developers.openai.com/codex/hooks)
 - [OpenAI Codex app-server documentation](https://developers.openai.com/codex/app-server)
-- Existing ContextStore plan: `Plans/orchestrator-auto-dispatch.md`
-- Existing ContextStore plan: `Plans/worker-orchestrator-communication.md`
-- Existing ContextStore architecture: `Engineering/architecture.md`
+- Existing ContextStore plan: [`Plans/orchestrator-auto-dispatch.md`](orchestrator-auto-dispatch.md)
+- Existing ContextStore plan: [`Plans/worker-orchestrator-communication.md`](worker-orchestrator-communication.md)
+- Existing ContextStore architecture: [`Engineering/architecture.md`](../Engineering/architecture.md)

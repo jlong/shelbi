@@ -879,10 +879,10 @@ stateDiagram-v2
 **Verified concerns:** 3 low
 
 **Key files:**
-- `/Users/jlong/Workspaces/shelbi/.shelbi/wt-sm-audit/desktop/src/platform/install.rs:231-255 (install entry, guards, staging)`
-- `/Users/jlong/Workspaces/shelbi/.shelbi/wt-sm-audit/desktop/src/platform/install.rs:394-465 (publish: swap + rollback)`
-- `/Users/jlong/Workspaces/shelbi/.shelbi/wt-sm-audit/desktop/src/platform/install.rs:467-522 (sweep_leftovers, Staging RAII)`
-- `/Users/jlong/Workspaces/shelbi/.shelbi/wt-sm-audit/desktop/src/platform/bootstrap.rs:176-210 (install runs only when no CLI is found)`
+- `desktop/src/platform/install.rs:231-255 (install entry, guards, staging)`
+- `desktop/src/platform/install.rs:394-465 (publish: swap + rollback)`
+- `desktop/src/platform/install.rs:467-522 (sweep_leftovers, Staging RAII)`
+- `desktop/src/platform/bootstrap.rs:176-210 (install runs only when no CLI is found)`
 
 **Entity:** the desktop app's first-run install of the `shelbi` CLI (`~/bin/shelbi`) and its system plugin (`~/share/shelbi/plugins/update-shelbi-configuration`). Bootstrap triggers it only when discovery finds no usable CLI (`desktop/src/platform/bootstrap.rs:176-210`).
 

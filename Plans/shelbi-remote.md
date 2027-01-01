@@ -1,6 +1,6 @@
 # Shelbi Remote
 
-Status: approved by John (2026-12-29). Work starts after the simulator pills (`Plans/simulator-panes.md`), with `rm-spike-core` and `rm-design` first.
+Status: approved by John (2026-12-29). Work starts after the simulator pills ([`Plans/simulator-panes.md`](simulator-panes.md)), with `rm-spike-core` and `rm-design` first.
 
 ## Summary
 
@@ -23,7 +23,7 @@ The recommendation in short:
 | "Needs you" list across projects | Changelog and Activity | Settings, workflow and agent editing |
 | Orchestrator, workspace and shell sessions | Full diff review with comments | Setting up a new machine from the phone |
 | Issues board, issue detail, new issue | Widgets, Live Activities, Siri and Shortcuts | Split panes on a phone |
-| Accept, send back, move, start | Watching a simulator (see `Plans/simulator-panes.md`) | Editing code |
+| Accept, send back, move, start | Watching a simulator (see [`Plans/simulator-panes.md`](simulator-panes.md)) | Editing code |
 | Running jobs and Zen Mode | iPad split layout with keyboard shortcuts | |
 | Push notifications | | |
 
@@ -274,7 +274,7 @@ John approved the plan with its recommendations, and asked for simulator panes t
 - [russh client](https://docs.rs/russh/latest/russh/client/struct.Handle.html), [UniFFI Swift](https://mozilla.github.io/uniffi-rs/latest/swift/overview.html) and its [changelog](https://raw.githubusercontent.com/mozilla/uniffi-rs/main/CHANGELOG.md), [gpui-mobile](https://docs.rs/crate/gpui-mobile/0.1.0)
 - [App Review Guidelines](https://developer.apple.com/app-store/review/guidelines/) (4.2.7 was read in summary, not word for word), [Termius on iOS background limits](https://docs.termius.com/help-center/faq/how-can-i-keep-termius-sessions-alive-in-the-background-on-ios-ipados)
 - [sshd `authorized_keys` options](https://man.openbsd.org/sshd.8), [Tailscale SSH](https://tailscale.com/kb/1193/tailscale-ssh)
-- Related plans: `Plans/remote-session-window.md`, `Plans/tailnet-machines.md`, `Plans/read-past-sessions.md`, `Plans/simulator-panes.md`
+- Related plans: [`Plans/remote-session-window.md`](remote-session-window.md), [`Plans/tailnet-machines.md`](tailnet-machines.md), [`Plans/read-past-sessions.md`](read-past-sessions.md), [`Plans/simulator-panes.md`](simulator-panes.md)
 
 ## Results of the core spike (2026-12-30)
 

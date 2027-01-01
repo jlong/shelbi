@@ -1,6 +1,6 @@
 # Simulator panes
 
-Status: approved by John (2026-12-29). The spike is done and iOS is a **go** (`Research/simulator-panes-spike.md`). Now building the parent issue, `simulator-panes`.
+Status: approved by John (2026-12-29). The spike is done and iOS is a **go** ([`Research/simulator-panes-spike.md`](../Research/simulator-panes-spike.md)). Now building the parent issue, `simulator-panes`.
 
 ## Summary
 
@@ -22,7 +22,7 @@ A simulator an agent started shows as a **pill beside the job pills**, at the bo
 ╰───────────────────────────────────────────╯╰──────────────────────────────────╯
 ```
 
-This also prepares the ground for `Plans/shelbi-remote.md`: workers building that app could run it, look at it and use it.
+This also prepares the ground for [`Plans/shelbi-remote.md`](shelbi-remote.md): workers building that app could run it, look at it and use it.
 
 ## How it behaves
 
@@ -200,7 +200,7 @@ Its own issue, not part of `simulator-panes`. It starts after the iOS work is on
 
 ## What the spike changed (2026-12-29)
 
-`idb_companion` 1.8.0 works on Xcode 27.2 and 26.2 with no window open. A tap reached a frame ready to draw in about 30 ms, and it uses no CPU when nobody watches. The details are in `Research/simulator-panes-spike.md`.
+`idb_companion` 1.8.0 works on Xcode 27.2 and 26.2 with no window open. A tap reached a frame ready to draw in about 30 ms, and it uses no CPU when nobody watches. The details are in [`Research/simulator-panes-spike.md`](../Research/simulator-panes-spike.md).
 
 - `shelbi-sim` is the companion's only client and always stops its streams.
 - Paste types the text instead, because iOS asks for a permission that never shows. Emoji are open.
@@ -227,4 +227,4 @@ Its own issue, not part of `simulator-panes`. It starts after the iOS work is on
 - [idb](https://github.com/facebook/idb) and its [releases](https://github.com/facebook/idb/releases), [a comparison of simulator tools](https://github.com/v-murygin/mooring/issues/26), [a project drawing the simulator directly on Xcode 27.2](https://github.com/Krishnapthm/canopy/pull/18)
 - [Android emulator command line](https://developer.android.com/studio/run/emulator-commandline), [acceleration](https://developer.android.com/studio/run/emulator-acceleration), [gRPC interface](https://android.googlesource.com/platform/tools/base/+/studio-master-dev/emulator/proto/emulator_controller.proto)
 - The scrcpy details are from general knowledge and are checked in phase 0.
-- Related plans: `Plans/split-panes.md`, `Plans/shelbi-remote.md`
+- Related plans: [`Plans/split-panes.md`](split-panes.md), [`Plans/shelbi-remote.md`](shelbi-remote.md)

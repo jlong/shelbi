@@ -486,11 +486,11 @@ Give the store one transition API for ownership:
 **Verified concerns:** 2 medium, 3 low
 
 **Key files:**
-- `/Users/jlong/Workspaces/shelbi/.shelbi/wt-sm-audit/crates/shelbi-orchestrator/src/poller.rs:2801-3275 (maybe_apply_ready_handoff)`
-- `/Users/jlong/Workspaces/shelbi/.shelbi/wt-sm-audit/crates/shelbi-orchestrator/src/poller.rs:3647-3760 (verify_handoff_or_refuse)`
-- `/Users/jlong/Workspaces/shelbi/.shelbi/wt-sm-audit/crates/shelbi-orchestrator/src/poller.rs:3800-4440 (rebase, PushRetryLedger, decide_push_failure, push, detach)`
-- `/Users/jlong/Workspaces/shelbi/.shelbi/wt-sm-audit/crates/shelbi-orchestrator/src/workspace.rs:178-400 (marker paths + sidecar docs), 1203-1300 (HEAD-relative rebase), 1883-1925 (readiness), 2604-2625 (dispatch clears)`
-- `/Users/jlong/Workspaces/shelbi/.shelbi/wt-sm-audit/crates/shelbi-orchestrator/src/transition.rs:310-369 (run_transition_actions: git actions then run:/ready:)`
+- `crates/shelbi-orchestrator/src/poller.rs:2801-3275 (maybe_apply_ready_handoff)`
+- `crates/shelbi-orchestrator/src/poller.rs:3647-3760 (verify_handoff_or_refuse)`
+- `crates/shelbi-orchestrator/src/poller.rs:3800-4440 (rebase, PushRetryLedger, decide_push_failure, push, detach)`
+- `crates/shelbi-orchestrator/src/workspace.rs:178-400 (marker paths + sidecar docs), 1203-1300 (HEAD-relative rebase), 1883-1925 (readiness), 2604-2625 (dispatch clears)`
+- `crates/shelbi-orchestrator/src/transition.rs:310-369 (run_transition_actions: git actions then run:/ready:)`
 
 ### What it is
 A dev worker finishes by atomically writing its task id to `<worktree>/.shelbi/shelbi-ready`. Every tick, the hub poller's `maybe_apply_ready_handoff` (poller.rs:2801-3275) walks a saga:

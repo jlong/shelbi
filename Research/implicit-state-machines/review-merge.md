@@ -829,11 +829,11 @@ Worth tidying, not urgent:
 **Verified concerns:** 1 medium, 4 low
 
 **Key files:**
-- `/Users/jlong/Workspaces/shelbi/.shelbi/wt-sm-audit/crates/shelbi-orchestrator/src/zen.rs:1008-1184 (ScopedCiState, scoped_ci_poll_at, ci_should_emit)`
-- `/Users/jlong/Workspaces/shelbi/.shelbi/wt-sm-audit/crates/shelbi-orchestrator/src/zen.rs:960-1005 (ci_watch loop and its own settle clock)`
-- `/Users/jlong/Workspaces/shelbi/.shelbi/wt-sm-audit/crates/shelbi-orchestrator/src/zen.rs:1846-1988 (parse_snapshot_check, classify_ci_snapshot)`
-- `/Users/jlong/Workspaces/shelbi/.shelbi/wt-sm-audit/crates/shelbi-orchestrator/src/zen.rs:70-311 (CI_SETTLE_GRACE, CiVerdict, legacy test-only WatchMode/MergeReadiness/PollOutcome/classify_poll)`
-- `/Users/jlong/Workspaces/shelbi/.shelbi/wt-sm-audit/crates/shelbi-orchestrator/src/poller.rs:254,680-716 (owner of ScopedCiState, cadence and online gating)`
+- `crates/shelbi-orchestrator/src/zen.rs:1008-1184 (ScopedCiState, scoped_ci_poll_at, ci_should_emit)`
+- `crates/shelbi-orchestrator/src/zen.rs:960-1005 (ci_watch loop and its own settle clock)`
+- `crates/shelbi-orchestrator/src/zen.rs:1846-1988 (parse_snapshot_check, classify_ci_snapshot)`
+- `crates/shelbi-orchestrator/src/zen.rs:70-311 (CI_SETTLE_GRACE, CiVerdict, legacy test-only WatchMode/MergeReadiness/PollOutcome/classify_poll)`
+- `crates/shelbi-orchestrator/src/poller.rs:254,680-716 (owner of ScopedCiState, cadence and online gating)`
 
 ### What it is
 The hub decides when an in-review PR's CI has reached a terminal verdict and emits a `ci` line into `events.log`. The orchestrator merges on success and bounces on failure. A blocking CLI `shelbi zen ci-watch` uses the same classifier on its own loop.

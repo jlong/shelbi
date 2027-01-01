@@ -18,7 +18,7 @@ other tool-specific coupling to Shelbi (Shelbi stays plain-file, runner-agnostic
 
 ## Decision Summary
 
-> **Superseded in part, 2026-12-22.** Decision 1 is now three default workflows: the user approved shipping `research` (`produces: result`, a written result with no branch) beside `task` and `subtask`, for new projects only. Existing projects are not changed. Deployment stays a documented recipe, because its commands differ in every project. See `docs:Plans/standalone-project-workflows.md`, decision 7 and issue A7.
+> **Superseded in part, 2026-12-22.** Decision 1 is now three default workflows: the user approved shipping `research` (`produces: result`, a written result with no branch) beside `task` and `subtask`, for new projects only. Existing projects are not changed. Deployment stays a documented recipe, because its commands differ in every project. See [`Plans/standalone-project-workflows.md`](standalone-project-workflows.md), decision 7 and issue A7.
 
 1. Ship two default workflows: **`task`** (the default) and **`subtask`**.
 2. `task` is normal branch work with a review gate: backlog to done through a
@@ -154,11 +154,11 @@ the one-liner in the getting-started docs.
 ## Positioning / docs impact (must-do follow-up)
 
 Shipping QA, Security, and Adversarial Review as presets CHANGES the current
-honesty caveat in `Product/positioning.md` (and the live site), which says those
+honesty caveat in [`Product/positioning.md`](../Product/positioning.md) (and the live site), which says those
 agents are "built with shipped primitives, not shipped presets." Once this
 lands, that is no longer true: they come in the box. Update:
 
-- `Product/positioning.md` fact-check note and the value-prop framing.
+- [`Product/positioning.md`](../Product/positioning.md) fact-check note and the value-prop framing.
 - Site `ValueProps` triad item 2 ("Agents provide specialization") to say the
   reviewers ship, not just that you can add them.
 - Getting-started / install docs: show the default `task`/`subtask` split and

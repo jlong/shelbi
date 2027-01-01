@@ -1,6 +1,6 @@
 # Projects without Git, and issues without commits
 
-Status: approved 2026-12-22, all eight decisions as recommended. In progress. Issue `standalone-project-workflows` (GitHub #2865). Builds on `docs:Plans/workflows.md`, `docs:Plans/tracker-per-workflow.md`, `docs:Plans/workflow-transition-hooks.md` and `docs:Plans/default-install-experience-workflows-and-agents.md`. Code references were read at commit `62b409d1`; `orch/` is `crates/shelbi-orchestrator/src/`, `core/`, `state/`, `app/` and `cli/` are the matching crates' `src/`.
+Status: approved 2026-12-22, all eight decisions as recommended. In progress. Issue `standalone-project-workflows` (GitHub #2865). Builds on [`Plans/workflows.md`](workflows.md), [`Plans/tracker-per-workflow.md`](tracker-per-workflow.md), [`Plans/workflow-transition-hooks.md`](workflow-transition-hooks.md) and [`Plans/default-install-experience-workflows-and-agents.md`](default-install-experience-workflows-and-agents.md). Code references were read at commit `62b409d1`; `orch/` is `crates/shelbi-orchestrator/src/`, `core/`, `state/`, `app/` and `cli/` are the matching crates' `src/`.
 
 ## Summary
 
@@ -16,7 +16,7 @@ Four things found on the way that you may not expect:
 - **A plain folder is treated as a GitHub project today**, then fails at its first dispatch.
 - **"Initialize a Git repository here" leads to the same failure.** It runs `git init` with no commit, so there is no `main` to cut a branch from.
 - **Moving a card by hand runs an edge's actions only if the edge has `merge`.** A `delete_branch` or a `run: [deploy]` on any other edge silently does nothing. Accepted research issues in this project still have their branches because of it.
-- **`Plans/workflows.md` is wrong about workflows with no `transitions:`.** It says they have no side effects. They still refuse a handoff with no commits, and they still push the branch.
+- **[`Plans/workflows.md`](workflows.md) is wrong about workflows with no `transitions:`.** It says they have no side effects. They still refuse a handoff with no commits, and they still push the branch.
 
 ## What happens today
 
@@ -29,7 +29,7 @@ Four things found on the way that you may not expect:
 | No review status and no `merge` edge | The ready marker is thrown away (`no-forward-target`) and the issue stays in progress | `orch/poller.rs:3351` |
 | Edge without `merge`, moved by hand or accepted | Status changes, `actions:` and `run:` don't run. A test pins this | `declares_merge` `orch/transition_move.rs:342`; `approve_review_task` `orch/review_ui.rs:371`; test `orch/transition_move_tests.rs:491` |
 
-`Plans/workflows.md` sections 2 and 12 describe the second row as "pure bookkeeping". The public docs are right (`site/content/docs/configuration/workflow.mdx`, "Work with no branch"). The doc comment on `produces_no_branch` is half right: that flow still pushes, but no longer opens a PR.
+[`Plans/workflows.md`](workflows.md) sections 2 and 12 describe the second row as "pure bookkeeping". The public docs are right (`site/content/docs/configuration/workflow.mdx`, "Work with no branch"). The doc comment on `produces_no_branch` is half right: that flow still pushes, but no longer opens a PR.
 
 What is missing even where it works:
 
@@ -334,7 +334,7 @@ Upgrade findings (`cli/commands/config_upgrade.rs`). All are `NeedsJudgment`: th
 | `ORCH_RESULT_ISSUES_MISSING` | Orchestrator copy without the result rules | Add them, and fix the missed-marker rules |
 | `ZEN_RESULT_ISSUES_MISSING` | `zenmode.md` without the result path | Add the shipped paragraph |
 
-The developer instructions need no finding, because the dispatch prompt carries the result steps. `Plans/workflows.md` sections 2 and 12 are corrected with the first issue.
+The developer instructions need no finding, because the dispatch prompt carries the result steps. [`Plans/workflows.md`](workflows.md) sections 2 and 12 are corrected with the first issue.
 
 ## Work breakdown
 
@@ -346,7 +346,7 @@ Each issue merges on its own. Work on shared crates runs the root and the deskto
   - `produces:` parses, validates and round-trips; a conflicting edge is an error naming it.
   - Files without the key behave exactly as before (tests for all three existing shapes).
   - The workflow editor shows it in both clients. `WORKFLOW_PRODUCES_UNDECLARED` and `WORKFLOW_TRANSITIONS_MISSING` ship.
-  - Site docs and `Plans/workflows.md` corrected.
+  - Site docs and [`Plans/workflows.md`](workflows.md) corrected.
 - [x] **A2. `result-handoff`** (after A1)
   - The prompt asks for a result; the hub reads, saves and comments, locally and over SSH.
   - A declared workflow refuses `no-result` and `unexpected-changes` once per reason, deleting nothing.
@@ -418,5 +418,5 @@ Settled by the user on 2026-12-22: every recommendation below was accepted ("yes
 4. **Post results as comments on GitHub and Linear issues?** Decided: yes by default, with untracked workflows staying local. The alternative is to ask per project.
 5. **Is a result required?** Decided: yes for `produces: result`, only requested for older inferred workflows.
 6. **Is `produces: changes | result` the right name?** Decided: yes. `changes` also fits a plain folder, where `commits` or `branch` wouldn't.
-7. **Ship a third default workflow, `research`?** Decided: yes, for new projects only. `Plans/default-install-experience-workflows-and-agents.md` settled on two, so this reopens that. Deployment stays a documented recipe, because it differs in every project.
+7. **Ship a third default workflow, `research`?** Decided: yes, for new projects only. [`Plans/default-install-experience-workflows-and-agents.md`](default-install-experience-workflows-and-agents.md) settled on two, so this reopens that. Deployment stays a documented recipe, because it differs in every project.
 8. **Should Git stay the default for a folder without it?** Decided: yes, with "Use it without Git" one click away.

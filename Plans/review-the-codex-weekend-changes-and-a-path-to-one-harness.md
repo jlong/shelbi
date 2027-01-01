@@ -3,7 +3,7 @@
 Status: review and proposal
 Date: 2026-07-15
 Author: Claude (orchestrator), reviewing main at `b670346`
-Companion doc: `Plans/codex-parity-with-claude.md` (the plan Codex wrote for itself on 2026-07-13)
+Companion doc: [`Plans/codex-parity-with-claude.md`](codex-parity-with-claude.md) (the plan Codex wrote for itself on 2026-07-13)
 
 ## What actually landed
 
@@ -14,7 +14,7 @@ Over the weekend and the two days after, Codex shipped a substantial body of wor
 - **#378**: stable tmux pane-id targets (runner-neutral, genuinely good).
 - **#379**: draft-collision guards on the injection path (don't type over a half-composed user message).
 - **#380**: the big pivot. This squash-merged the `fix-codex-wake-draft-collision-and-quiescent-heartbeats` branch, which **replaced** the tmux injection wake with a native event bridge: a project-scoped `codex app-server` subprocess on a private Unix socket, a JSON-RPC client (`codex_rpc.rs`, 710 lines), a persisted thread id (`codex-thread.json`), a durable acked event queue (`codex-event-queue.json`), and ~900 lines of rejection/batch tests. `wake.rs` is now 4,010 lines.
-- A 454-line plan (`Plans/codex-parity-with-claude.md`) that is honest, careful about not regressing Claude, and mostly good. Phases 2 and 3 of it are effectively implemented; Phase 1 (adapter extraction) was skipped.
+- A 454-line plan ([`Plans/codex-parity-with-claude.md`](codex-parity-with-claude.md)) that is honest, careful about not regressing Claude, and mostly good. Phases 2 and 3 of it are effectively implemented; Phase 1 (adapter extraction) was skipped.
 
 Loose ends: one unmerged test commit (`55062e3`, "normalize empty tmux globals") is all that remains on the branch; everything else was squashed into #380. A dangling commit `f767b54` ("greet new projects contextually") is on no branch.
 

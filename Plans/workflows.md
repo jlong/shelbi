@@ -429,7 +429,7 @@ Without the key, Shelbi works it out from the transitions:
 - **Any edge that does one of those** makes it a workflow that produces changes.
 - **No `transitions:` block at all** is not pure bookkeeping, as this plan first said. The handoff is refused without commits (`no-commits-ahead`). With commits the branch is pushed, but no PR is opened and nothing merges at done.
 
-`shelbi config upgrade` reports the first shape (`WORKFLOW_PRODUCES_UNDECLARED`) and the last (`WORKFLOW_TRANSITIONS_MISSING`) for the orchestrator to settle with the user. The design is in `docs:Plans/standalone-project-workflows.md`.
+`shelbi config upgrade` reports the first shape (`WORKFLOW_PRODUCES_UNDECLARED`) and the last (`WORKFLOW_TRANSITIONS_MISSING`) for the orchestrator to settle with the user. The design is in [`Plans/standalone-project-workflows.md`](standalone-project-workflows.md).
 
 **Dependent tasks (stacked PRs).** Tasks may declare a `depends_on: <task-id>` field in their frontmatter to express a parent/child relationship. This is how Graphite-style stacked PRs are modeled — task B builds on top of task A's branch, which builds on `main`.
 

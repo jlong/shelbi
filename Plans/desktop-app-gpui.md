@@ -314,9 +314,9 @@ channel is chosen, and CI builds the crate without slowing the main job.
 
 - Walk every command in both clients; the per-front-end smoke tests become
   required checks.
-- Rewrite the product docs: `Product/vision.md` says "Shelbi is not becoming
+- Rewrite the product docs: [`Product/vision.md`](../Product/vision.md) says "Shelbi is not becoming
   a desktop app" and lists desktop apps among the things Shelbi deliberately
-  is not. Update it, `Product/principles.md`, and `Product/positioning.md`
+  is not. Update it, [`Product/principles.md`](../Product/principles.md), and [`Product/positioning.md`](../Product/positioning.md)
   to describe one backend with two clients.
 
 ## Later: Linux desktop

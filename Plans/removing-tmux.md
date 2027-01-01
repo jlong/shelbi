@@ -819,8 +819,8 @@ One release.
 
 - **Packaging.** Drop the tmux dependency from the deb and the formula.
 
-- **Docs.** `Engineering/architecture.md`, `Product/vision.md`,
-  `Product/principles.md`, `Product/positioning.md`, and in the code
+- **Docs.** [`Engineering/architecture.md`](../Engineering/architecture.md), [`Product/vision.md`](../Product/vision.md),
+  [`Product/principles.md`](../Product/principles.md), [`Product/positioning.md`](../Product/positioning.md), and in the code
   repository `README.md`, `AGENTS.md`, `docs/release/homebrew-tap.md`, and
   about 100 mentions under `site/` (install, comparison pages, the feature
   grid and hero, CLI reference pages, `public/install.sh`).

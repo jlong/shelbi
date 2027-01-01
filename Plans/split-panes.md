@@ -441,7 +441,7 @@ The same foreground lookup also names the program in front of a shell (`shell-ap
 
 ## 7. Interaction with existing features
 
-### 7.1 The machine switcher (`docs:Plans/desktop-machine-switcher.md`, in flight on `jlong/machine-switcher`)
+### 7.1 The machine switcher ([`Plans/desktop-machine-switcher.md`](desktop-machine-switcher.md), in flight on `jlong/machine-switcher`)
 
 - **Panes in a remote tab live on that machine.** The desktop spawns them through the relay's new `pane` service (`sp-relay-panes`), which runs on the far machine. It resolves the launch there, with the far config: the far `editor:`, the far project's agents and runners, the far `PATH`. Then it spawns `<p>/pane/<id>` locally on the far side. Attach is `SessionTarget::Pane` through the existing `session` service. Live cwd rides the session stream. The load menu's rows (agents, runners and what's installed) come from the same service's `Menu` request.
 - **Shell tabs are on their window's machine too** (`remote-shells`, 2026-12-23). A shell tab opened in a window on a remote runs there, and so do its splits. A split from the main pane while it shows a workspace starts in that workspace's worktree there (it used to start in the project's checkout). After Disconnect and a new connection, panes attach over the new link.

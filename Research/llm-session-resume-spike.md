@@ -1,6 +1,6 @@
 # LLM session resume spike
 
-Spike for `Plans/llm-session-resume.md`, task `resume-spike`, run 2026-12-23 on the hub (macOS).
+Spike for [`Plans/llm-session-resume.md`](../Plans/llm-session-resume.md), task `resume-spike`, run 2026-12-23 on the hub (macOS).
 
 ## What changes for the plan
 

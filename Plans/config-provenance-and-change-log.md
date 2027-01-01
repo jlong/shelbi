@@ -71,6 +71,6 @@ Per-project, under `~/.shelbi/projects/<name>/` (not the repo, not `.claude/`):
 
 ## Related
 
-- `Plans/in-repo-vs-global-project-config.md` — the config vs. state split this builds on.
-- `Plans/zen-mode.md` — the orchestrator's self-heal / judgment role.
+- [`Plans/in-repo-vs-global-project-config.md`](in-repo-vs-global-project-config.md) — the config vs. state split this builds on.
+- [`Plans/zen-mode.md`](zen-mode.md) — the orchestrator's self-heal / judgment role.
 - Shipped guardrail: `AGENTS.md` "Changing shipped defaults (existing installs don't get them for free)".

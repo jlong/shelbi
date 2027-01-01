@@ -1,6 +1,6 @@
 # Tracker per workflow (keep some issues local)
 
-Status: draft for review, 2026-12-02. Task `tracker-per-workflow-plan`. Builds on `docs:Plans/linear-integration.md`, `docs:Plans/pluggable-task-stores.md` and `docs:Plans/workflows.md`.
+Status: draft for review, 2026-12-02. Task `tracker-per-workflow-plan`. Builds on [`Plans/linear-integration.md`](linear-integration.md), [`Plans/pluggable-task-stores.md`](pluggable-task-stores.md) and [`Plans/workflows.md`](workflows.md).
 
 Decisions this plan makes are marked **[D#]**. Decisions that belong to the user are collected under **For the user** with a recommendation each; the plan is written to the recommendation, so a different answer changes only the named phase.
 
@@ -196,7 +196,7 @@ The rule: **a decision about one issue follows its home; a decision about the pr
 | List / show owner column | `issue.rs:672/812` | Project gate | Per issue; plus a `BOARD` column (`linear` / `local`) and JSON `home`, shown only when a tracker is connected. |
 | Activity open ids | `activity.rs:581` | Index for remote projects | Index for tracker ids, disk for local. |
 | Board model | `shelbi-app/board.rs:825-831, 1099-1162` | `BoardProject` holds one gate, `remote_search`, backend | Per card: `IssueCard.home` and `tracker_owner` (already `None` for a filesystem card, so `startable()` is right for local cards once the gate is per issue). |
-| PR creation / linking | `pr_record.rs`, `actions.rs` | Store-agnostic | No change to recording. Any tracker reference written into a PR body (`docs:Plans/pr-issue-linking.md`) is added only for tracker-home issues; a local issue's PR names no tracker issue. |
+| PR creation / linking | `pr_record.rs`, `actions.rs` | Store-agnostic | No change to recording. Any tracker reference written into a PR body ([`Plans/pr-issue-linking.md`](pr-issue-linking.md)) is added only for tracker-home issues; a local issue's PR names no tracker issue. |
 | GitHub merge reconcile | `zen.rs:1367` | Git hosting pass over `open_board` | No change; it reads the union and moves through the store. |
 | Overdue / estimates | `awareness.json`, keyed by id | Store-agnostic | No change (ids are unique, D8). |
 | Done history | `done-history.json` | Tracker closed issues | Tracker half only; local done issues come from disk. |

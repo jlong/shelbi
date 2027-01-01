@@ -2,7 +2,7 @@
 
 Every status change Shelbi makes goes through one function, in the daemon, with a durable record of what has already run. Any-to-any moves stay. This plan is for review; nothing here is implemented.
 
-Line numbers are against origin/main at d7c08787 (2026-11-05), which includes #2191. The source audit is [[implicit-state-machines]] and its area doc `Research/implicit-state-machines/task-lifecycle.md`. The design it extends is [[workflows]].
+Line numbers are against origin/main at d7c08787 (2026-11-05), which includes #2191. The source audit is [[implicit-state-machines]] and its area doc [`Research/implicit-state-machines/task-lifecycle.md`](../Research/implicit-state-machines/task-lifecycle.md). The design it extends is [[workflows]].
 
 ## Needs your call
 
@@ -508,7 +508,7 @@ These are CLI verbs with no new `CommandKind`, so there is no parity row. Check 
 
 Size S. Depends on 8, 9, 10, 12.
 
-Add a scan test in the style of `shelbi-tui/tests/no_color_literals.rs` that fails on `.move_status(`, `.move_status_and_unassign(`, `.reject_review(`, or `.cancel(` on a store, or `append_task_event` for a move, outside `transition_move.rs` and `shelbi-state`. A second scan holds the `display_category` allowlist. Delete `release_task_to_todo`, `IssueStore::cancel` if still unused, `execute_transition_reporting`, and stale comments (`transition.rs:113, 276` and `zen.rs:1500` claim a second merge fails). Make `execute_merge_action` private to `run_gated_merge`. Update the `transition_move.rs` module docs, `Engineering/architecture.md`, and the workflows doc in `site/` to describe the path and the retry behavior.
+Add a scan test in the style of `shelbi-tui/tests/no_color_literals.rs` that fails on `.move_status(`, `.move_status_and_unassign(`, `.reject_review(`, or `.cancel(` on a store, or `append_task_event` for a move, outside `transition_move.rs` and `shelbi-state`. A second scan holds the `display_category` allowlist. Delete `release_task_to_todo`, `IssueStore::cancel` if still unused, `execute_transition_reporting`, and stale comments (`transition.rs:113, 276` and `zen.rs:1500` claim a second merge fails). Make `execute_merge_action` private to `run_gated_merge`. Update the `transition_move.rs` module docs, [`Engineering/architecture.md`](../Engineering/architecture.md), and the workflows doc in `site/` to describe the path and the retry behavior.
 
 - [ ] The scan fails on a planted direct `move_status` and on a planted `display_category` outside the allowlist
 - [ ] Each `shelbi-state` test-only entry point left behind has a reason

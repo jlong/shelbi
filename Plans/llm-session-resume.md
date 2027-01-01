@@ -8,7 +8,7 @@ A restart should not cost an agent its conversation. After a Shelbi quit and reo
 
 The mechanism is the one the user named: give or capture each session's ID when it starts, store it hub-side, and pass it back with the harness's resume-by-ID flag on relaunch.
 
-Related docs: `Plans/resumable-task-sessions.md` (2026-10-14 draft, the rework-and-bounce side of the same idea; see "Relation to resumable-task-sessions" below) and `Plans/codex-parity-with-claude.md` (the Codex cold-start gap).
+Related docs: [`Plans/resumable-task-sessions.md`](resumable-task-sessions.md) (2026-10-14 draft, the rework-and-bounce side of the same idea; see "Relation to resumable-task-sessions" below) and [`Plans/codex-parity-with-claude.md`](codex-parity-with-claude.md) (the Codex cold-start gap).
 
 ## Summary
 
@@ -22,7 +22,7 @@ Related docs: `Plans/resumable-task-sessions.md` (2026-10-14 draft, the rework-a
 
 ## Per-harness research
 
-Versions checked locally: Claude Code 2.1.352 and codex-cli 0.174.0 (both on the hub). Gemini, Amp, aider and cursor-agent are not installed on the hub, so their rows rely on the docs alone. **Updated 2026-12-23** from the spike (`Research/llm-session-resume-spike.md`), which ran Claude Code 2.1.358, codex-cli 0.180.0, Grok 2.0.25 and OpenCode 2.6.6 interactively. Docs were read 2026-12-18. Note that `developers.openai.com/codex/*` now redirects to `learn.chatgpt.com/docs/*`.
+Versions checked locally: Claude Code 2.1.352 and codex-cli 0.174.0 (both on the hub). Gemini, Amp, aider and cursor-agent are not installed on the hub, so their rows rely on the docs alone. **Updated 2026-12-23** from the spike ([`Research/llm-session-resume-spike.md`](../Research/llm-session-resume-spike.md)), which ran Claude Code 2.1.358, codex-cli 0.180.0, Grok 2.0.25 and OpenCode 2.6.6 interactively. Docs were read 2026-12-18. Note that `developers.openai.com/codex/*` now redirects to `learn.chatgpt.com/docs/*`.
 
 ### Main table
 
@@ -84,7 +84,7 @@ Lesson for the spike: run harness probes from a home with no global `AGENTS.md` 
 |---|---|---|---|
 | Claude, Grok, Antigravity, Pi | `Transcript` | `--continue` appended by `with_continue` (`lib.rs:1184`, wrapper `:1249`), called from `workspace_launch_command_with_layer` (`crates/shelbi-orchestrator/src/workspace.rs:6447`) | Picks the newest conversation in the worktree. That's the wrong one if the slot has run another task, a review, or the user's own `claude` since. It's also why a provider switch has to turn resume off (`resume_workspace_on_task_with(…, false)`, `workspace.rs:3148`, called from `switch.rs:584`) |
 | OpenCode | `NamedSession` | `--session ses_shelbi<hash(project, ws, task, generation)>` (`shelbi-core/src/opencode.rs:141`). The generation lives in `~/.shelbi/projects/<p>/workspaces/<ws>/opencode-sessions.yaml` (`shelbi-state/src/opencode_sessions.rs`). `begin_opencode_session` (`:112`) reuses it on a resume and bumps it otherwise (`workspace.rs:4264`) | The crash relaunch isn't a "resume", so it bumps the generation and starts a new conversation |
-| Codex | `NativeThread` | For a worker, nothing: `resume_workspace_on_task_with` only resumes `Transcript`/`NamedSession` (`workspace.rs:3244`), so a Codex worker cold-starts with the "Resumed" banner | The cold-start gap called out in `Plans/codex-parity-with-claude.md` ("Shelbi persists no Codex session/thread id") |
+| Codex | `NativeThread` | For a worker, nothing: `resume_workspace_on_task_with` only resumes `Transcript`/`NamedSession` (`workspace.rs:3244`), so a Codex worker cold-starts with the "Resumed" banner | The cold-start gap called out in [`Plans/codex-parity-with-claude.md`](codex-parity-with-claude.md) ("Shelbi persists no Codex session/thread id") |
 | Generic | `ColdBanner` | Task prompt again | Expected |
 
 ### Restart paths
@@ -177,7 +177,7 @@ It is decided in one place (`plan_session`) from `fresh_dispatch`, the ledger en
 
   The script is plain `sh` + `head` + `sed`, because remote hosts have no `shelbi`. It handles `.jsonl.zst` with `zstd -dc` when present. Retry for up to 60 s, since the rollout appears within about 1 s of the first prompt. If nothing matches, the entry stays `id_source: none` and the next relaunch cold-starts as today.
   - `CODEX_THREAD_ID` (exported to every command Codex runs) is a second signal worth taking for free: any `shelbi` CLI call from inside a Codex pane that finds it set can report it to the hub alongside `TASK_ID`.
-  - The durable answer is running Codex workers on the app-server bridge the orchestrator already uses (`thread/start` returns the ID), which `Plans/codex-parity-with-claude.md` proposes. Discovery is the bridge until that lands.
+  - The durable answer is running Codex workers on the app-server bridge the orchestrator already uses (`thread/start` returns the ID), which [`Plans/codex-parity-with-claude.md`](codex-parity-with-claude.md) proposes. Discovery is the bridge until that lands.
 - **OpenCode**: derived, as today.
 - **Orchestrator (Claude)**: minted the same way into `orchestrator-session.json`.
 
@@ -233,7 +233,7 @@ Every workspace is bound to one machine, and the transcript is on that machine, 
 
 Two gaps stay out of scope:
 - **Remote stranded slots are never auto-resumed after a reopen** (`poller.rs:6519`). That's a supervision decision, not a resume one (open question 2).
-- **Moving a transcript between machines or hubs.** `Plans/resumable-task-sessions.md` covers it (export/import, the handoff summary).
+- **Moving a transcript between machines or hubs.** [`Plans/resumable-task-sessions.md`](resumable-task-sessions.md) covers it (export/import, the handoff summary).
 
 ### 7. Relation to `resumable-task-sessions`
 
@@ -245,7 +245,7 @@ They fit together. The ledger here becomes the source of truth that `issue rewor
 
 - `restore-session` (in progress on `hotel`) restores windows, project tabs and shell tabs after a quit or reboot, and adds a General setting "Restore previous session on launch". Reopening a project tab starts the project, and the hub's stranded-slot and orchestrator paths run from there. So that work decides *whether* a project reopens, and this plan decides *how* its agents come back. No shared code, no ordering dependency.
 - The desktop toggle governs the client's windows and tabs. It should not turn hub-side agent resume off: workers resume when their project opens, whichever client opened it (open question 5).
-- **Split-pane Runner › and Agent › panes** (`Plans/split-panes.md` §2.5) are LLM sessions too. Their Ended card's **Relaunch** re-resolves the launch cold. A follow-up can save a session ID per pane in `panes.json` (Claude: mint with `--session-id` at pane launch) and offer **Resume** beside **Relaunch**. It isn't filed now because nothing relaunches a pane by itself, so it isn't a restart path.
+- **Split-pane Runner › and Agent › panes** ([`Plans/split-panes.md`](split-panes.md) §2.5) are LLM sessions too. Their Ended card's **Relaunch** re-resolves the launch cold. A follow-up can save a session ID per pane in `panes.json` (Claude: mint with `--session-id` at pane launch) and offer **Resume** beside **Relaunch**. It isn't filed now because nothing relaunches a pane by itself, so it isn't a restart path.
 
 ## Implementation issues
 
@@ -259,9 +259,9 @@ In an isolated folder with a home that has no global `AGENTS.md` or `CLAUDE.md`:
 - **Grok**: `-s/--session-id` and `-r/--resume` (if it can be installed).
 - **OpenCode**: check `opencode --session <unknown id>`, and which OpenCode major version Shelbi supports today.
 
-Write the findings to `Research/llm-session-resume-spike.md`, and update this plan's tables where they differ.
+Write the findings to [`Research/llm-session-resume-spike.md`](../Research/llm-session-resume-spike.md), and update this plan's tables where they differ.
 
-- [ ] The findings doc exists and answers each question with a command and its output. (Exists: `Research/llm-session-resume-spike.md`. One answer is missing: whether the resume dialogs show for `--resume`.)
+- [ ] The findings doc exists and answers each question with a command and its output. (Exists: [`Research/llm-session-resume-spike.md`](../Research/llm-session-resume-spike.md). One answer is missing: whether the resume dialogs show for `--resume`.)
 - [x] The tables in this plan are updated wherever the spike disagreed.
 
 ### 1. Runner-neutral session ledger (`shelbi-state`)
@@ -311,7 +311,7 @@ Write the findings to `Research/llm-session-resume-spike.md`, and update this pl
 - `CODEX_THREAD_ID` reported by `shelbi` calls from inside the pane, when present.
 - A resume launches `codex resume <id> -C <worktree> <flags> "<note>"`.
 - With no ID, the cold banner as today.
-- Update `Plans/codex-parity-with-claude.md`'s resume row.
+- Update [`Plans/codex-parity-with-claude.md`](codex-parity-with-claude.md)'s resume row.
 
 - [ ] A Codex worker's ledger entry gets its real thread ID within a minute of its first turn, locally and on devbox.
 - [ ] Kill the session process: the crash relaunch runs `codex resume <that id> -C <worktree>`, no cwd prompt appears, and the agent remembers earlier turns.
@@ -364,11 +364,11 @@ John asked to start this work. The open questions take the recommended answers:
 
 1. `shelbi reload` resumes; Settings ▸ Restart orchestrator starts a new conversation.
 2. Only local slots resume by themselves after a reopen, as today.
-3. The hub-side ledger is the source of truth; `Plans/resumable-task-sessions.md` will read from it.
+3. The hub-side ledger is the source of truth; [`Plans/resumable-task-sessions.md`](resumable-task-sessions.md) will read from it.
 4. Codex workers use rollout discovery now.
 5. The desktop's "Restore previous session on launch" setting doesn't change how agents come back.
 
-Carrying a conversation to a different harness is separate: `Plans/read-past-sessions.md`.
+Carrying a conversation to a different harness is separate: [`Plans/read-past-sessions.md`](read-past-sessions.md).
 
 - [x] `resume-spike`
 - [ ] `resume-session-ids`

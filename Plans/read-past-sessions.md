@@ -8,7 +8,7 @@ Switching a session to another provider should not depend on the old one. Shelbi
 
 ## How it fits
 
-- `Plans/llm-session-resume.md` (draft, not built) brings a session back in **its own** harness after a restart. This plan carries a conversation to a **different** harness, which can't resume it. That plan's session ledger would later name the exact session; until then this plan finds it as described below.
+- [`Plans/llm-session-resume.md`](llm-session-resume.md) (draft, not built) brings a session back in **its own** harness after a restart. This plan carries a conversation to a **different** harness, which can't resume it. That plan's session ledger would later name the exact session; until then this plan finds it as described below.
 - Issue `switch-without-handoff` is the fallback: it gets the user off a stuck or limited provider even when no conversation can be read.
 
 ## Design

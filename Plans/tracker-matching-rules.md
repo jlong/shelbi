@@ -1,6 +1,6 @@
 # Tracker matching rules (which GitHub and Linear issues are on the board)
 
-Status: draft for review, 2026-12-18. Task `tracker-matching-rules-plan`. Builds on `docs:Plans/linear-integration.md`, `docs:Plans/tracker-per-workflow.md`, `docs:Plans/github-issue-caching-and-rate-limits.md`, `docs:Plans/github-issues-robustness-and-performance.md` (its 2026-09-14 decisions stand) and `docs:Plans/pr-issue-linking.md`.
+Status: draft for review, 2026-12-18. Task `tracker-matching-rules-plan`. Builds on [`Plans/linear-integration.md`](linear-integration.md), [`Plans/tracker-per-workflow.md`](tracker-per-workflow.md), [`Plans/github-issue-caching-and-rate-limits.md`](github-issue-caching-and-rate-limits.md), [`Plans/github-issues-robustness-and-performance.md`](github-issues-robustness-and-performance.md) (its 2026-09-14 decisions stand) and [`Plans/pr-issue-linking.md`](pr-issue-linking.md).
 
 Decisions this plan makes are marked **[D#]**. Decisions that belong to the user are collected under **For the user** at the end, each with a recommendation; the plan is written to the recommendation, so a different answer changes only the named phase.
 

@@ -701,7 +701,7 @@ ping "100.98.82.122" timed out                                      ohmacky, off
 - **It never delays the error.** The error shows at once and this line is added when it arrives.
 - **Where:** the machine screen, Test connection, `shelbi machine check`, and the reason in `shelbi workspace list` when a recent result exists. It is kept in `tailnet.json` as `hosts.<host>.ping`, with its time.
 
-**`shelbi doctor`.** `Plans/shelbi-doctor.md` has a Remote section, but it's a draft and today's command only reports API budgets. So this adds a small Remotes section to today's command, shaped like that plan's `Finding`, which moves into it later:
+**`shelbi doctor`.** [`Plans/shelbi-doctor.md`](shelbi-doctor.md) has a Remote section, but it's a draft and today's command only reports API budgets. So this adds a small Remotes section to today's command, shaped like that plan's `Finding`, which moves into it later:
 
 ```
 Remotes
@@ -959,7 +959,7 @@ Off by default. Hidden without Tailscale, like everything else. The table lists 
 
 When a host goes from offline to online, the daemon, within one poll: drops the dead relay and opens a new one, rechecks the forward, polls its workspaces, and logs the event. Each step happens once per return. If SSH isn't up yet, the normal retry takes over.
 
-### The desktop switcher (`Plans/desktop-machine-switcher.md`)
+### The desktop switcher ([`Plans/desktop-machine-switcher.md`](desktop-machine-switcher.md))
 
 The app keeps its own links, apart from the hub's. `MachineLife` stays the one state machine:
 
@@ -1139,7 +1139,7 @@ Nineteen subtasks on an integration branch, `jlong/tailnet-machines`, in three p
 ### Finish
 
 #### tn-qa: end to end and docs (L)
-- **Scope:** the whole catalog on real machines, **once for A and B and again for C**. Sleep ohmacky and time how long until Tailscale and then Shelbi notice, wake it and time the reconnect. Stop sshd on a test machine. Set up a clean Linux box and a clean Mac. **Turn Tailscale SSH on and test its undo, with and without an approval, on a throwaway machine or container first, not on ohmacky.** A pass on a computer with no Tailscale, and one with only remote projects. Update `Engineering/architecture.md`, `desktop/docs/parity.md`, a status doc, and the site's remote sessions and configuration pages.
+- **Scope:** the whole catalog on real machines, **once for A and B and again for C**. Sleep ohmacky and time how long until Tailscale and then Shelbi notice, wake it and time the reconnect. Stop sshd on a test machine. Set up a clean Linux box and a clean Mac. **Turn Tailscale SSH on and test its undo, with and without an approval, on a throwaway machine or container first, not on ohmacky.** A pass on a computer with no Tailscale, and one with only remote projects. Update [`Engineering/architecture.md`](../Engineering/architecture.md), `desktop/docs/parity.md`, a status doc, and the site's remote sessions and configuration pages.
 - **Depends on:** everything in the parts it covers.
 
 ### Order

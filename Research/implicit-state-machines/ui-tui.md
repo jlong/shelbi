@@ -233,10 +233,10 @@ stateDiagram-v2
 **Verified concerns:** 2 low
 
 **Key files:**
-- `/Users/jlong/Workspaces/shelbi/.shelbi/wt-sm-audit/scripts/ci/tui-smoke.sh:17-23,111-146,220-226`
-- `/Users/jlong/Workspaces/shelbi/.shelbi/wt-sm-audit/desktop/scripts/multiclient-check.sh:158-167`
-- `/Users/jlong/Workspaces/shelbi/.shelbi/wt-sm-audit/crates/shelbi-tui/src/shell/mod.rs:5097-5127,6756-6785`
-- `/Users/jlong/Workspaces/shelbi/.shelbi/wt-sm-audit/.github/workflows/app-ci.yml:89-115`
+- `scripts/ci/tui-smoke.sh:17-23,111-146,220-226`
+- `desktop/scripts/multiclient-check.sh:158-167`
+- `crates/shelbi-tui/src/shell/mod.rs:5097-5127,6756-6785`
+- `.github/workflows/app-ci.yml:89-115`
 
 **What it is.** Two shell scripts drive the TUI's focus and overlay state from outside, using only keystrokes:
 

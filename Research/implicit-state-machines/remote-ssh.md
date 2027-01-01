@@ -278,11 +278,11 @@ Make `HostLink` own an explicit `HostState { Down, Opening, Up, Failed{at, err, 
 **Verified concerns:** 1 low
 
 **Key files:**
-- `/Users/jlong/Workspaces/shelbi/.shelbi/wt-sm-audit/crates/shelbi-ssh/src/askpass.rs:300-345 (run_helper: holds notify connection, kills dialog when ssh parent goes away)`
-- `/Users/jlong/Workspaces/shelbi/.shelbi/wt-sm-audit/crates/shelbi-ssh/src/askpass.rs:400-580 (PromptWatch, AskingClock, wait_for_output, run_until)`
-- `/Users/jlong/Workspaces/shelbi/.shelbi/wt-sm-audit/crates/shelbi-app/src/launch/link.rs:84-138 (spawn_asking: wait_for_output with STEP_DEADLINE)`
-- `/Users/jlong/Workspaces/shelbi/.shelbi/wt-sm-audit/crates/shelbi-ssh/src/lib.rs:450-466 (sign_in via run_until)`
-- `/Users/jlong/Workspaces/shelbi/.shelbi/wt-sm-audit/crates/shelbi-app/src/launch/ssh.rs:385-400 (OpenSsh::run via run_until)`
+- `crates/shelbi-ssh/src/askpass.rs:300-345 (run_helper: holds notify connection, kills dialog when ssh parent goes away)`
+- `crates/shelbi-ssh/src/askpass.rs:400-580 (PromptWatch, AskingClock, wait_for_output, run_until)`
+- `crates/shelbi-app/src/launch/link.rs:84-138 (spawn_asking: wait_for_output with STEP_DEADLINE)`
+- `crates/shelbi-ssh/src/lib.rs:450-466 (sign_in via run_until)`
+- `crates/shelbi-app/src/launch/ssh.rs:385-400 (OpenSsh::run via run_until)`
 
 **Entity:** one user-initiated ssh step (sign-in, a step script, or opening the relay link) with a wall-clock deadline that should not count time the user spends answering a password, passphrase or host-key dialog.
 

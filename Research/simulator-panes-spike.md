@@ -4,7 +4,7 @@
 
 **Go for Android too, on the emulator's own gRPC interface.** It was measured later the same day, on the hub only. A tap takes about 50 ms to a frame ready to draw, and watching a moving screen uses under half the CPU of scrcpy, which was the expected choice. Linux is not proven. See [Android](#android).
 
-Run on 2026-12-29 for `sim-spike`. Plan: `Plans/simulator-panes.md`.
+Run on 2026-12-29 for `sim-spike`. Plan: [`Plans/simulator-panes.md`](../Plans/simulator-panes.md).
 
 ## Recommendation
 

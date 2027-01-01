@@ -207,9 +207,9 @@ transitions:
 
 ## Relationship to existing plans / work
 
-- Supersedes `Plans/review-workspaces.md` (the serving model + review-specific machinery).
+- Supersedes [`Plans/review-workspaces.md`](review-workspaces.md) (the serving model + review-specific machinery).
 
-- Builds on `Plans/workflow-transition-hooks.md` and the shipped agent send-back /
+- Builds on [`Plans/workflow-transition-hooks.md`](workflow-transition-hooks.md) and the shipped agent send-back /
   transition-marker feature (edges already carry actions + can be triggered; this
   adds command execution, teardown, `$SLOT`, workspace tags, and removes all
   review special-casing).
