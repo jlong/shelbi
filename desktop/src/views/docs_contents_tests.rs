@@ -227,6 +227,40 @@ impl T {
     }
 }
 
+/// Places many screens away come into view: a heading from the list, and
+/// find's match, each drawn where the caret or the selection says it is
+/// though its rows weren't painted before.
+#[gpui::test]
+fn places_far_off_screen_come_into_view(cx: &mut TestAppContext) {
+    let mut h = hub();
+    let text = document(200).replace("## Part 190\n\nA paragraph", "## Part 190\n\nA needle");
+    h.entries.get_mut(LONG).unwrap().2 = text.clone();
+    let mut t = T::open(cx, h);
+    t.show_doc(LONG);
+    let editor = t.the_editor();
+    // A heading far down, and back.
+    for n in [150, 3] {
+        let source = text.find(&format!("Part {n}\n")).unwrap();
+        t.cx.update(|window, cx| editor.update(cx, |e, cx| e.go_to(source, window, cx)));
+        t.draw();
+        let under = t.caret_under_top();
+        assert!((20.0..60.0).contains(&under), "Part {n} is at the top: {under}");
+    }
+    t.cx.update(|window, cx| editor.update(cx, |e, cx| e.focus_at(false, window, cx)));
+    t.draw();
+    t.keys(&crate::keys::test_keys::text_spec("super-f"));
+    t.draw();
+    t.cx.simulate_input("needle");
+    t.draw();
+    t.draw();
+    assert_eq!(editor.read_with(&t.cx, |e, _| e.find_status()).as_deref(), Some("1 of 1"));
+    let at = text.find("needle").unwrap();
+    let body = t.bounds("docs-doc-body").unwrap();
+    let found = editor.read_with(&t.cx, |e, _| e.point_of(at)).expect("painted");
+    assert!(body.contains(&found), "the match is in view: {found:?} in {body:?}");
+    assert!(t.writes_nothing());
+}
+
 /// With find open, an entry's heading comes to the top under the find field,
 /// from above and from below, and not to where find's match is.
 #[gpui::test]
@@ -310,6 +344,25 @@ fn the_panel_fits_the_pane(cx: &mut TestAppContext) {
         assert_eq!((panel.right(), panel.bottom()), (main.right(), main.bottom()), "{width}");
         assert_eq!(body.right(), panel.left(), "{width}");
         assert!(panel.size.width.as_f32() <= contents::WIDTH && panel.size.width < body.size.width, "{width}: {panel:?}");
-        assert!(t.bounds("docs-contents-entry-59").unwrap().top() > panel.bottom(), "{width}: it scrolls");
+        // It scrolls: the last entry is past its bottom, and a wheel over it
+        // brings that in.
+        let at = panel.center();
+        assert!(panel.right().as_f32() <= width, "{width}: it's in the window: {panel:?}");
+        assert!(!t.drawn("docs-contents-entry-59"), "{width}: it's past the bottom");
+        t.cx.simulate_event(gpui::ScrollWheelEvent {
+            position: at,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-5000.0))),
+            ..Default::default()
+        });
+        t.draw();
+        let last = t.bounds("docs-contents-entry-59").unwrap_or_else(|| panic!("{width}: the last entry shows in {panel:?}"));
+        assert!(last.top() > panel.top() && last.bottom() <= panel.bottom(), "{width}: {last:?} in {panel:?}");
+        assert!(!t.drawn("docs-contents-entry-0"), "{width}: the first is past the top");
+        t.cx.simulate_event(gpui::ScrollWheelEvent {
+            position: at,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(5000.0))),
+            ..Default::default()
+        });
+        t.draw();
     }
 }

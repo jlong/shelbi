@@ -4,6 +4,8 @@
 //! `[` ... `]`-free fixtures keep the marker unambiguous, so a selection is
 //! set with [`Editor::select`] instead.
 
+use std::sync::Arc;
+
 use super::*;
 
 /// An editor on `fixture` with the caret where its `|` is.
@@ -593,6 +595,44 @@ fn a_composition_is_one_undo_step() {
     assert!(e.undo());
     assert_eq!(e.text(), "a");
     assert_eq!(e.from_utf16(e.to_utf16(1)), 1);
+}
+
+/// The input method's offsets, at every character of a text longer than the
+/// piece they're counted in, with characters of one to four bytes.
+#[test]
+fn utf16_offsets_count_every_character() {
+    let text = "a\u{e9}\u{65e5}\u{1f642}\n".repeat(900);
+    let e = Editor::markdown(&text);
+    assert_eq!(e.utf16_len(), text.encode_utf16().count());
+    let mut units = 0;
+    for (i, c) in text.char_indices() {
+        assert_eq!(e.to_utf16(i), units, "byte {i}");
+        assert_eq!(e.from_utf16(units), i, "unit {units}");
+        units += c.len_utf16();
+        // Between the halves of a pair: past the character.
+        if c.len_utf16() == 2 {
+            assert_eq!(e.from_utf16(units - 1), i + c.len_utf8());
+        }
+    }
+    assert_eq!(e.from_utf16(units), text.len());
+    assert_eq!(e.from_utf16(units + 5), text.len());
+}
+
+/// A view that holds on to the doc knows a changed one from the same one.
+#[test]
+fn a_change_makes_another_doc() {
+    let mut e = Editor::markdown("| a | b |\n| --- | --- |\n| one | two |\n");
+    let was = e.shared_doc();
+    e.move_to(e.text().find("one").unwrap() + 3, false);
+    assert!(Arc::ptr_eq(&was, &e.shared_doc()), "a caret move changes nothing");
+    let kept = (*was).clone();
+    // A space at a cell's end, which reads the cell wider than it parses.
+    e.insert(" ");
+    let spaced = e.shared_doc();
+    assert!(!Arc::ptr_eq(&was, &spaced));
+    e.insert("x");
+    assert!(!Arc::ptr_eq(&spaced, &e.shared_doc()));
+    assert_eq!(*was, kept, "the one held on to is as it was");
 }
 
 #[test]

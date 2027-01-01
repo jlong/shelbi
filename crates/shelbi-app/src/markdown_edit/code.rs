@@ -114,8 +114,9 @@ impl CodeHighlights {
     pub fn rows(&mut self, doc: &Doc) -> Vec<Vec<SyntaxSpan>> {
         let mut out = vec![Vec::new(); doc.rows.len()];
         let mut used = HashMap::new();
-        for (block, rows) in block_rows(doc) {
-            let Some(lang) = doc.code_language(block) else {
+        for (_, rows) in block_rows(doc) {
+            let open = doc.rows[rows.clone()].iter().find(|r| r.kind == (RowKind::Fence { open: true }));
+            let Some(lang) = open.and_then(fence_language) else {
                 continue;
             };
             let code: Vec<usize> = rows.filter(|&i| doc.rows[i].kind == RowKind::Code).collect();

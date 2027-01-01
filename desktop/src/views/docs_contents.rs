@@ -11,15 +11,25 @@
 //! ```
 //!
 //! What it lists, and which documents show it when the user hasn't said, is
-//! [`shelbi_app::docs_outline`]. It is read from the editor's own rows each
-//! time the document draws, so it follows the typing. What the user shows or
+//! [`shelbi_app::docs_outline`]. It is read from the editor's own rows when
+//! the document draws after they changed ([`Outlined`]), so it follows the
+//! typing. What the user shows or
 //! hides is remembered per project and document in a global ([`Shown`]): it
 //! outlives a tab and a window, every window agrees on it, and it is gone
 //! when the app quits. Nothing saves it.
 
-use gpui::{div, prelude::*, px, relative, AnyElement, App, ClickEvent, Context, MouseButton, Role, SharedString, Window};
+use std::cell::RefCell;
+use std::panic::Location;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui::{
+    div, point, prelude::*, px, relative, size, AnyElement, App, AvailableSpace, Bounds, ClickEvent, Context, Element, ElementId,
+    Entity, GlobalElementId, InspectorElementId, LayoutId, MouseButton, Pixels, Role, SharedString, Style, Window,
+};
 use shelbi_app::docs_outline::{self as outline, ContentsShown, Heading};
 use shelbi_app::docs_sub::DocsMove;
+use shelbi_app::markdown_edit::Doc;
 use shelbi_app::source::ProjectKey;
 
 use super::DocsView;
@@ -37,6 +47,10 @@ const ENTRY_H: f32 = 28.0;
 pub const INDENT: f32 = 12.0;
 /// The panel's inset either side of its entries, and an entry's of its text.
 const PAD: f32 = 8.0;
+
+/// The headings last read, and the rows they're of: a long document isn't
+/// read through for them each time it draws.
+pub(super) type Outlined = RefCell<Option<(Arc<Doc>, Rc<[Heading]>)>>;
 
 /// The tables of contents the user showed or hid since the app started, in
 /// every window.
@@ -70,10 +84,17 @@ pub(super) fn put_back(project: &ProjectKey, shown: Vec<(String, bool)>, cx: &mu
 
 impl DocsView {
     /// The headings of the document at `path`, once it's read.
-    fn headings(&self, path: &str, cx: &App) -> Option<Vec<Heading>> {
+    fn headings(&self, path: &str, cx: &App) -> Option<Rc<[Heading]>> {
         let pane = self.pane.as_ref().filter(|p| p.path == path && matches!(self.doc, Some(Ok(()))))?;
         let editor = pane.editor.read(cx);
-        Some(outline::headings(editor.model.doc(), editor.text()))
+        let doc = editor.model.shared_doc();
+        let mut last = self.outlined.borrow_mut();
+        if let Some((_, headings)) = last.as_ref().filter(|(of, _)| Arc::ptr_eq(of, &doc)) {
+            return Some(headings.clone());
+        }
+        let headings: Rc<[Heading]> = outline::headings(&doc, editor.text()).into();
+        *last = Some((doc, headings.clone()));
+        Some(headings)
     }
 
     /// Whether the document at `path`, with `count` headings under its title,
@@ -137,8 +158,7 @@ impl DocsView {
                 .text_color(theme.muted)
                 .child("No headings yet.")
         });
-        let entries: Vec<AnyElement> =
-            headings.into_iter().enumerate().map(|(ix, h)| render_entry(ix, h, theme, cx)).collect();
+        let entries = Entries { headings, theme: *theme, docs: cx.entity() };
         Some(
             div()
                 // Its own scroll for each document.
@@ -166,18 +186,100 @@ impl DocsView {
                         .child("Contents"),
                 )
                 .children(none)
-                .children(entries)
+                .child(entries)
                 .into_any_element(),
         )
     }
 }
 
+/// The panel's entries, one under another, as tall as all of them. Only the
+/// ones that show are made: a long document has hundreds, which would
+/// otherwise be laid out and painted with every letter typed in it.
+struct Entries {
+    headings: Rc<[Heading]>,
+    theme: Theme,
+    docs: Entity<DocsView>,
+}
+
+impl IntoElement for Entries {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for Entries {
+    type RequestLayoutState = ();
+    type PrepaintState = Vec<AnyElement>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let mut style = Style { flex_shrink: 0.0, ..Style::default() };
+        style.size.width = relative(1.0).into();
+        style.size.height = px(ENTRY_H * self.headings.len() as f32).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Vec<AnyElement> {
+        let clip = window.content_mask().bounds;
+        let at = |y: Pixels| ((y - bounds.top()).as_f32() / ENTRY_H).max(0.0);
+        let from = at(clip.top()).floor() as usize;
+        let to = (at(clip.bottom()).ceil() as usize).min(self.headings.len());
+        let room = size(AvailableSpace::Definite(bounds.size.width), AvailableSpace::Definite(px(ENTRY_H)));
+        (from..to)
+            .map(|ix| {
+                let mut entry = self.docs.update(cx, |_, cx| render_entry(ix, &self.headings[ix], &self.theme, cx));
+                let top = bounds.top() + px(ENTRY_H * ix as f32);
+                entry.prepaint_as_root(point(bounds.left(), top), room, window, cx);
+                entry
+            })
+            .collect()
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        entries: &mut Vec<AnyElement>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for entry in entries {
+            entry.paint(window, cx);
+        }
+    }
+}
+
 /// One entry, `ix` in the list.
-fn render_entry(ix: usize, heading: Heading, theme: &Theme, cx: &mut Context<DocsView>) -> AnyElement {
-    let Heading { text, depth, source } = heading;
+fn render_entry(ix: usize, heading: &Heading, theme: &Theme, cx: &mut Context<DocsView>) -> AnyElement {
+    let (depth, source) = (heading.depth, heading.source);
     let id = SharedString::from(format!("docs-contents-entry-{ix}"));
     let (key, selector) = (id.clone(), id.clone());
-    let text = SharedString::from(text);
+    let text = SharedString::from(heading.text.clone());
     style::row_state_rounded(div().id(id), key, false, false, false, px(style::NAV_RADIUS), theme)
         .debug_selector(move || selector.to_string())
         .role(Role::Link)
@@ -185,6 +287,7 @@ fn render_entry(ix: usize, heading: Heading, theme: &Theme, cx: &mut Context<Doc
         .flex()
         .flex_none()
         .items_center()
+        .w_full()
         .h(px(ENTRY_H))
         .pl(px(PAD + depth as f32 * INDENT))
         .pr(px(PAD))

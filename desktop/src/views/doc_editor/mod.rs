@@ -49,11 +49,20 @@
 //! over it, so a click on an image puts the caret at its source to edit.
 
 mod element;
+mod keep;
 pub mod layout;
+#[cfg(any(test, feature = "visual-check"))]
+pub mod sample;
 mod table_bar;
+pub mod work;
 
+#[cfg(test)]
+mod long_tests;
+
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
@@ -64,7 +73,7 @@ use gpui::{
 use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState, Search};
 use shelbi_app::diff::highlight::SyntaxSpan;
 use shelbi_app::docs_document::ImageBase;
-use shelbi_app::markdown_edit::{BlockKind, CodeHighlights, Editor, MarkKind, RowKind};
+use shelbi_app::markdown_edit::{BlockKind, CodeHighlights, Doc, Editor, MarkKind, RowKind};
 
 use self::element::DocElement;
 use self::layout::{DocLayout, Field};
@@ -121,6 +130,33 @@ pub struct Painted {
     pub layout: Rc<DocLayout>,
 }
 
+/// Which of the doc's rows show as what, an entry per row in each (empty for
+/// none): [`DocEditor::shows`].
+#[derive(Clone)]
+struct Shows {
+    hidden: Rc<Vec<bool>>,
+    grid: Rc<Vec<bool>>,
+    images: Rc<Vec<bool>>,
+}
+
+/// What [`Shows`] goes by: the doc, and the selection as the fences, the
+/// tables and (when they draw) the images take it.
+struct ShowsBy {
+    doc: Arc<Doc>,
+    fences: Option<std::ops::Range<usize>>,
+    selection: Option<std::ops::Range<usize>>,
+    images: Option<Option<std::ops::Range<usize>>>,
+}
+
+impl PartialEq for ShowsBy {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.doc, &other.doc)
+            && self.fences == other.fences
+            && self.selection == other.selection
+            && self.images == other.images
+    }
+}
+
 /// The link prompt (⌘K): a URL field under the selection.
 struct LinkPrompt {
     input: Entity<InputState>,
@@ -150,6 +186,12 @@ pub struct DocEditor {
     placeholder: SharedString,
     label: SharedString,
     painted: Option<Painted>,
+    /// The layout kept between frames.
+    keep: Rc<RefCell<keep::Keep>>,
+    /// Which rows show as what, and what that was worked out from.
+    shows: Option<(ShowsBy, Shows)>,
+    /// The rows in view as last painted.
+    seen: std::ops::Range<usize>,
     /// The x a run of vertical moves keeps to.
     goal_x: Option<Pixels>,
     dragging: bool,
@@ -186,6 +228,8 @@ pub struct DocEditor {
     /// Where the body's images are read from, when it draws them
     /// ([`Self::set_image_base`]).
     images: Option<ImageBase>,
+    /// What each had to draw, last frame.
+    pictures: Rc<HashMap<String, layout::Picture>>,
     /// What the table control under the pointer is about: the cell's row, or
     /// (true) its column, tinted while it's there.
     table_hint: Option<bool>,
@@ -267,6 +311,9 @@ impl DocEditor {
             placeholder: placeholder.into(),
             label: label.into(),
             painted: None,
+            keep: Rc::default(),
+            shows: None,
+            seen: 0..0,
             goal_x: None,
             dragging: false,
             caret_on: true,
@@ -284,6 +331,7 @@ impl DocEditor {
             headings: Headings::Compact,
             heading_menu: None,
             images: None,
+            pictures: Rc::default(),
             table_hint: None,
             table_bar_at: None,
             find_at: None,
@@ -335,6 +383,7 @@ impl DocEditor {
     pub fn set_image_base(&mut self, base: Option<ImageBase>, cx: &mut Context<Self>) {
         if self.images != base {
             self.images = base;
+            self.pictures = Rc::default();
             cx.notify();
         }
     }
@@ -344,18 +393,6 @@ impl DocEditor {
     /// for Markdown that isn't a document (the task pane).
     fn doc_path(&self) -> Option<&str> {
         self.images.as_ref().map(|b| b.doc.as_str())
-    }
-
-    /// Which rows draw their images: none without an image base; with one,
-    /// each row holding images but the ones the selection touches while it
-    /// shows (`selection`: the editor has the keys, or find has the
-    /// match).
-    fn image_rows(&self, selection: bool) -> Rc<Vec<bool>> {
-        if self.images.is_none() || self.model.is_plain() {
-            return Rc::new(Vec::new());
-        }
-        let doc = self.model.doc();
-        Rc::new(doc.image_rows(self.model.revealing().filter(|_| selection)))
     }
 
     /// What [`Self::set_headings`] set.
@@ -397,36 +434,49 @@ impl DocEditor {
         self.scale
     }
 
-    /// How the doc's code and tables show: the rows left out (each fenced
-    /// block's fences, unless the editor has the keys, `focused`, and the
-    /// selection is in the block; a grid's delimiter line), each row's syntax
-    /// spans (read again only when the text changes, and then only the blocks
-    /// that changed), and the rows drawn as a table's grid (every table's,
-    /// but one shown as its source while the editor has the keys).
-    #[allow(clippy::type_complexity)]
-    fn code_view(&mut self, focused: bool) -> (Rc<Vec<bool>>, Rc<Vec<Vec<SyntaxSpan>>>, Rc<Vec<bool>>) {
-        let doc = self.model.doc();
-        let selection = self.model.revealing().filter(|_| focused);
+    /// How the doc's rows show: the ones left out (each fenced block's
+    /// fences, unless the editor has the keys, `focused`, and the selection
+    /// is in the block; a grid's delimiter line), the ones drawn as a
+    /// table's grid (every table's, but one shown as its source while the
+    /// editor has the keys), and the ones that draw their images (none
+    /// without an image base; with one, each row holding images but the ones
+    /// the selection touches while it shows). Read again when the document
+    /// or the selection they go by changes.
+    fn shows(&mut self, focused: bool) -> Shows {
+        let doc = self.model.shared_doc();
+        let revealing = self.model.revealing();
+        let selection = revealing.clone().filter(|_| focused);
         // Find's match on a fence shows it, as the caret on it does.
         let on_fence = self.find.is_some()
             && doc.rows.get(self.model.caret_row()).is_some_and(|r| matches!(r.kind, RowKind::Fence { .. }));
-        let shown = if on_fence { Some(self.model.selection()) } else { selection.clone() };
-        let hidden = Rc::new(doc.hidden_rows(shown));
-        let grid = Rc::new(if self.model.is_plain() { Vec::new() } else { doc.grid_rows(selection) });
-        let rev = self.model.revision();
-        let spans = match &self.code_spans {
-            Some((at, spans)) if *at == rev => spans.clone(),
-            _ => {
-                let spans = Rc::new(if self.model.is_plain() {
-                    Vec::new()
-                } else {
-                    self.code.rows(doc)
-                });
-                self.code_spans = Some((rev, spans.clone()));
-                spans
-            }
+        let fences = if on_fence { Some(self.model.selection()) } else { selection.clone() };
+        let plain = self.model.is_plain();
+        // Images show while the selection is elsewhere, by the test the
+        // selection paints by.
+        let images = (self.images.is_some() && !plain).then(|| revealing.filter(|_| focused || self.find.is_some()));
+        let by = ShowsBy { doc, fences, selection, images };
+        if let Some((_, shows)) = self.shows.as_ref().filter(|(was, _)| *was == by) {
+            return shows.clone();
+        }
+        let shows = Shows {
+            hidden: Rc::new(by.doc.hidden_rows(by.fences.clone())),
+            grid: Rc::new(if plain { Vec::new() } else { by.doc.grid_rows(by.selection.clone()) }),
+            images: Rc::new(by.images.clone().map_or_else(Vec::new, |selection| by.doc.image_rows(selection))),
         };
-        (hidden, spans, grid)
+        self.shows = Some((by, shows.clone()));
+        shows
+    }
+
+    /// Each row's syntax spans: read again only when the text changes, and
+    /// then only the blocks that changed.
+    fn spans(&mut self) -> Rc<Vec<Vec<SyntaxSpan>>> {
+        let rev = self.model.revision();
+        if let Some((_, spans)) = self.code_spans.as_ref().filter(|(at, _)| *at == rev) {
+            return spans.clone();
+        }
+        let spans = Rc::new(if self.model.is_plain() { Vec::new() } else { self.code.rows(self.model.doc()) });
+        self.code_spans = Some((rev, spans.clone()));
+        spans
     }
 
     /// Scroll table `block` sideways by `dx` (a scroll's delta), within
@@ -788,9 +838,8 @@ impl DocEditor {
         let Some(p) = &self.painted else {
             return r.source_of(if end { r.display.len() } else { 0 });
         };
-        let visuals = p.layout.visuals();
-        let v = p.layout.visual_of(&visuals, row, d);
-        let last = !visuals.iter().any(|o| o.row == v.row && o.top > v.top);
+        let v = p.layout.visual_of(row, d);
+        let last = p.layout.visuals(v.row).last().is_none_or(|o| o.top <= v.top);
         let to = if !end {
             v.start
         } else if last || v.end == v.start {
@@ -807,9 +856,8 @@ impl DocEditor {
             return;
         };
         let doc = self.model.doc();
-        let visuals = p.layout.visuals();
         let (row, d) = doc.locate(self.model.head());
-        let v = p.layout.visual_of(&visuals, row, d);
+        let v = p.layout.visual_of(row, d);
         let cell = self.model.cell();
         let x = self
             .goal_x
@@ -826,22 +874,13 @@ impl DocEditor {
             self.goal_x = Some(x);
             return;
         }
-        let at = visuals
-            .iter()
-            .position(|o| o.row == v.row && o.line == v.line && o.sub == v.sub)
-            .unwrap_or(0) as i32;
-        let target = at + lines;
-        let to = if target < 0 {
-            None
-        } else {
-            visuals.get(target as usize).map(|t| {
-                // Up into a grid row: its cell's last line.
-                let y = if lines < 0 { t.top + t.height - px(1.0) } else { t.top };
-                let y = if p.layout.table_of(t.row).is_some() { y } else { t.top };
-                let at = point(x, y);
-                (p.layout.source_at(doc, t, at), p.layout.cell_near(t.row, at))
-            })
-        };
+        let to = p.layout.step(&v, lines).map(|t| {
+            // Up into a grid row: its cell's last line.
+            let y = if lines < 0 { t.top + t.height - px(1.0) } else { t.top };
+            let y = if p.layout.table_of(t.row).is_some() { y } else { t.top };
+            let at = point(x, y);
+            (p.layout.source_at(doc, &t, at), p.layout.cell_near(t.row, at))
+        });
         let goal = Some(x);
         self.edit(cx, |e| match to {
             Some((src, cell)) => e.place(src, cell, extend),
@@ -866,7 +905,7 @@ impl DocEditor {
             }
         }
         let src = p.layout.hit(self.model.doc(), rel);
-        let cell = p.layout.cell_near(p.layout.visual_at_y(&p.layout.visuals(), rel.y).row, rel);
+        let cell = p.layout.cell_near(p.layout.visual_at_y(rel.y).row, rel);
         if crate::keys::link_mod(&e.modifiers) {
             if let Some(url) = self.model.link_at(src) {
                 // A `docs:` link, or a path from this document's folder,
@@ -1623,7 +1662,7 @@ impl DocEditor {
                 let kind = match f {
                     layout::Figure::Text { .. } => "text".to_string(),
                     layout::Figure::Image { .. } => "image".to_string(),
-                    layout::Figure::Placeholder { text, .. } => format!("placeholder: {}", text.text),
+                    layout::Figure::Placeholder { label, .. } => format!("placeholder: {}", label.text),
                 };
                 let b = f.bounds();
                 (kind, gpui::Bounds { origin: p.bounds.origin + b.origin, size: b.size })
@@ -1727,7 +1766,7 @@ impl DocEditor {
     pub fn cell_box(&self, row: usize, col: usize) -> Option<(Bounds<Pixels>, usize)> {
         let p = self.painted.as_ref()?;
         let c = p.layout.rows.get(row)?.cells.get(col)?;
-        let lines = c.lines.iter().map(|(_, l)| l.wrap_boundaries().len() + 1).sum();
+        let lines = c.lines.iter().map(layout::Line::count).sum();
         Some((
             Bounds {
                 origin: p.bounds.origin + c.cell.origin,

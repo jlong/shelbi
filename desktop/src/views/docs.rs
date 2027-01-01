@@ -236,6 +236,8 @@ pub struct DocsView {
     keys_wait: bool,
     /// The tree's scroll.
     scroll: ScrollHandle,
+    /// The open document's headings, as last read.
+    outlined: contents::Outlined,
     ask: Ask,
     /// The project's config (the set-up writes its `docs:` block).
     store: Store,
@@ -401,6 +403,7 @@ impl DocsView {
             column_keys: DocsKeys::default(),
             keys_wait: false,
             scroll: ScrollHandle::new(),
+            outlined: Default::default(),
             ask,
             store,
             project: ProjectKey::local(""),
@@ -3076,7 +3079,7 @@ pub(crate) mod tests {
                 .flex_row()
                 .size_full()
                 .child(div().w(px(280.0)).h_full().child(self.0.clone()))
-                .child(div().flex_1().h_full().child(main))
+                .child(div().flex_1().min_w_0().h_full().child(main))
         }
     }
 

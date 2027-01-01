@@ -302,10 +302,7 @@ impl Doc {
     /// The row a source offset belongs to: the last one starting at or
     /// before it.
     pub fn row_of(&self, src: usize) -> usize {
-        self.rows
-            .iter()
-            .rposition(|r| r.lines.start <= src)
-            .unwrap_or(0)
+        self.rows.partition_point(|r| r.lines.start <= src).saturating_sub(1)
     }
 
     /// The row and display offset `src` shows at.

@@ -14,6 +14,7 @@
 //! while a selection runs into it from outside.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use super::super::blocks::{Row, TablePart};
 use super::super::table::{cell_text, CellAt, Line, TableEdit};
@@ -362,7 +363,7 @@ impl Editor {
         };
         let wide = text.start.min(sel.start)..text.end.max(sel.end);
         if wide != text {
-            self.doc.stretch_cell(&self.text, at, wide);
+            Arc::make_mut(&mut self.doc).stretch_cell(&self.text, at, wide);
             self.stretched = true;
         }
     }
