@@ -53,7 +53,7 @@ other_devices:
 - No file: everything is offered.
 - A file that can't be read or parsed, or is empty, fails closed. That includes a key it doesn't know, so a typo can't grant anything, and a save that truncates first, caught between. The relay keeps the last policy that read, and with none offers nothing, as `unsettled`, with the reason in the welcome's `notice`. The notice names the file (`remote.yaml`), never its path.
 - A file that read and then vanishes (an editor saving by deleting and writing again) keeps its last policy for one recheck (5 s, by time, as a relay's connections share the reader) before it counts as removed. A file that was never there means the defaults at once.
-- The device is the relay's hidden `--device <name>` argument, to be set by pairing's authorized_keys line (rm-pairing), never by the client's own hello.
+- The device is the relay's hidden `--device <name>` argument, set by the phone's line in `authorized_keys` ([Phone pairing](phone-pairing.md)), never by the client's own hello. A relay whose device isn't paired refuses to start, and one whose device is removed exits.
 - A relay started with `--device` offers only what a phone needs: `remote`, and `session` for the orchestrator's and the workspaces' agents (what the API's `attach` names). `query`, `control`, `changes`, `pane`, `drop`, `simulator` and `session`'s other targets are refused, so device limits can't be gone around through `control`. The relay's own session list and `Open` by short id are refused too (`RelayServices::refuse_local_sessions`): the list is empty and an `Open` answers an `OpenError`. Without `--device`, both work as before.
 
 ## Older hubs

@@ -126,6 +126,7 @@ The phone's line in `authorized_keys` allows only `shelbi relay`: no port forwar
 - Face ID, Touch ID or the device passcode is asked for when the app opens (on by default).
 - **Settings ▸ Phones** and `shelbi remote phones` list each phone with its last use. **Remove** deletes its key and ends its connections at once.
 - Nothing from a project is kept on the phone except the last summary, in protected storage.
+How it is built (the code's format, the lines written, the store, removal): [Phone pairing](../Engineering/phone-pairing.md).
 
 ### Reaching the machine
 
