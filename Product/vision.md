@@ -30,9 +30,9 @@ Workflows are pluggable: arbitrary statuses in five fixed categories, per-status
 
 ## What Shelbi will become
 
-Two clients stay at parity. The desktop app ships for macOS first; a Linux build is planned for its own release (`Plans/desktop-app-gpui.md`, "Later: Linux desktop"). Parity is enforced by tests rather than by promise: every command has a scenario, each client has a smoke test, and a field a client doesn't show fails the build.
+Two clients stay at parity. The desktop app ships for macOS first; a Linux build is planned for its own release ([`Plans/desktop-app-gpui.md`](../Plans/desktop-app-gpui.md), "Later: Linux desktop"). Parity is enforced by tests rather than by promise: every command has a scenario, each client has a smoke test, and a field a client doesn't show fails the build.
 
-Rework resumes a conversation instead of starting cold. A task records the agent session that did its work, and a bounced task comes back to that same session with the reviewer's findings as its next message, on the same machine natively and across machines through a transcript or a hand-off summary (`Plans/resumable-task-sessions.md`; direction, not commitment).
+Rework resumes a conversation instead of starting cold. A task records the agent session that did its work, and a bounced task comes back to that same session with the reviewer's findings as its next message, on the same machine natively and across machines through a transcript or a hand-off summary ([`Plans/resumable-task-sessions.md`](../Plans/resumable-task-sessions.md); direction, not commitment).
 
 Trust keeps escalating. As your gates prove they catch what you would, you spend more of your time with Zen on. It stays an explicit choice you make per session; Shelbi will not silently escalate its own autonomy.
 

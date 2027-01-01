@@ -131,7 +131,7 @@ Machines are declared in the project YAML: `name`, `kind` (local or ssh), `work_
 
 ### Offline machines (Tailscale)
 
-Added December 2026 (`Plans/tailnet-machines.md`; what landed and why is in `desktop/docs/status/tailnet-machines.md`). It's all in `shelbi_state::tailnet`. Without Tailscale, or with `tailscale.enabled: false`, nothing below runs and every surface behaves as it did before.
+Added December 2026 ([`Plans/tailnet-machines.md`](../Plans/tailnet-machines.md); what landed and why is in `desktop/docs/status/tailnet-machines.md`). It's all in `shelbi_state::tailnet`. Without Tailscale, or with `tailscale.enabled: false`, nothing below runs and every surface behaves as it did before.
 
 - **Reading.** `tailscale status --json` is run by whichever process needs it, at most every 20 seconds for the whole machine, and written to `tailnet.json` under a lock. With a daemon running, the daemon polls. Without one, the open client does. Each host in use is matched to a tailnet machine by what `ssh -G` says it connects to. On a Mac, Shelbi first checks that the app is up, because running its CLI would start the VPN again.
 - **The verdict.** `machine_state(file, host, failure, now)` is the only place that decides a machine is offline, so every process agrees. A recent answer over SSH beats what Tailscale says. A file that is too old says nothing.
