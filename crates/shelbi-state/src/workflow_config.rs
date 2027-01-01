@@ -1492,14 +1492,20 @@ impl WorkflowConfig {
                     if views == was {
                         continue;
                     }
+                    let key_is_order = key == ProjectTreeKey::NavOrder;
                     let key = key.as_str();
-                    match views {
-                        Some(views) => {
-                            let list = views.iter().map(|v| Value::from(v.as_str())).collect();
-                            map.insert(key.into(), Value::Sequence(list));
-                        }
-                        None => {
+                    let raw = map.get(key).and_then(Value::as_sequence).cloned().unwrap_or_default();
+                    let unset = match key_is_order {
+                        true => self.nav.order(),
+                        false => self.nav.shown(),
+                    };
+                    match keep_unknown_views(&raw, views.unwrap_or(&unset)) {
+                        // Nothing set, and nothing a newer Shelbi wrote.
+                        Kept { list: _, unknown: false } if views.is_none() => {
                             map.remove(key);
+                        }
+                        Kept { list, .. } => {
+                            map.insert(key.into(), Value::Sequence(list));
                         }
                     }
                 }
@@ -1507,7 +1513,9 @@ impl WorkflowConfig {
             if docs_changed {
                 match &self.docs {
                     Some(docs) => {
-                        let block = yaml_serde::to_value(docs).map_err(|e| file_err(&disk.project_path, e))?;
+                        let raw = map.get("docs").or_else(|| map.get(LEGACY_DOCS_KEY)).cloned();
+                        let block = edited_block(raw.as_ref(), disk.docs.as_ref(), docs)
+                            .map_err(|e| file_err(&disk.project_path, e))?;
                         map.insert("docs".into(), block);
                     }
                     None => {
@@ -1520,8 +1528,9 @@ impl WorkflowConfig {
             if changelog_changed {
                 match &self.changelog {
                     Some(changelog) => {
-                        let block =
-                            yaml_serde::to_value(changelog).map_err(|e| file_err(&disk.project_path, e))?;
+                        let raw = map.get("changelog").cloned();
+                        let block = edited_block(raw.as_ref(), disk.changelog.as_ref(), changelog)
+                            .map_err(|e| file_err(&disk.project_path, e))?;
                         map.insert("changelog".into(), block);
                     }
                     None => {
@@ -1806,6 +1815,50 @@ pub(crate) fn workflow_files(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
     }
     out.sort();
     Ok(out)
+}
+
+/// A `nav:` or `nav_order:` list to write.
+struct Kept {
+    list: Vec<Value>,
+    /// It holds names this build doesn't know.
+    unknown: bool,
+}
+
+/// `views` as a YAML list, with the names in `raw` (the list as written) this
+/// build doesn't know kept: each stays after the nearest name before it that
+/// is still listed, or at the front. They are a newer Shelbi's, whose window
+/// may be the one saving next.
+fn keep_unknown_views(raw: &[Value], views: &[NavView]) -> Kept {
+    let mut list: Vec<Value> = views.iter().map(|v| Value::from(v.as_str())).collect();
+    let mut unknown = false;
+    for (i, name) in raw.iter().enumerate() {
+        if name.as_str().and_then(NavView::parse).is_some() || list.contains(name) {
+            continue;
+        }
+        unknown = true;
+        let after = raw[..i].iter().rev().find_map(|before| list.iter().position(|v| v == before));
+        list.insert(after.map_or(0, |at| at + 1), name.clone());
+    }
+    Kept { list, unknown }
+}
+
+/// The block to write for an edit from `was` (the block as this build read it,
+/// `None` when it couldn't) to `now`: only what changed is laid over `raw`, so
+/// a key this build doesn't know stays.
+fn edited_block<T: serde::Serialize>(
+    raw: Option<&Value>,
+    was: Option<&T>,
+    now: &T,
+) -> std::result::Result<Value, yaml_serde::Error> {
+    let now = yaml_serde::to_value(now)?;
+    let Some(raw @ Value::Mapping(_)) = raw else {
+        return Ok(now);
+    };
+    let was = match was {
+        Some(was) => yaml_serde::to_value(was)?,
+        None => Value::Mapping(Default::default()),
+    };
+    Ok(yaml_edit::merge(raw, &was, &now, &[]))
 }
 
 /// The views `project`'s sidebar nav lists (its project YAML's `nav:`, in

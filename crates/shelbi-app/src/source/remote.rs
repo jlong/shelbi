@@ -10,8 +10,8 @@
 //! - the `control` service carries the far daemon's `Changed` notes (what
 //!   the desktop's app-wide control watcher sees locally). The link
 //!   subscribes there as [`ClientKind::Remote`], which the far daemon never
-//!   tells to re-exec for a version difference (the window decided on the
-//!   version before it opened). A deliberate reload (`shelbi reload` on the
+//!   tells to re-exec for a version difference (the window agreed on
+//!   features before it opened). A deliberate reload (`shelbi reload` on the
 //!   far machine) still arrives, as [`ChangeWake::Reload`]: the window
 //!   reconnects and decides again whether it may stay native.
 //!
@@ -37,6 +37,7 @@ use shelbi_state::keymap::{KeymapDiagnostic, Keymaps};
 use shelbi_state::workflow_config::WorkflowConfig;
 use shelbi_state::{ErrorLogEntry, LayoutEvent, ZenModeState};
 
+use crate::launch::window::{self, WindowAgreement};
 use super::wire::{Answer, AskError, Querier, Query, QueryError};
 use super::{ActivityWindow, ProjectKey, ProjectLink, ProjectSource, ReviewOpenTarget, ReviewSlot, WorkspaceDetails};
 use crate::activity::ActivityData;
@@ -79,6 +80,17 @@ pub trait RelayLink: Send + Sync {
     /// A stream to the far session `short_id`, for
     /// [`shelbi_client::Connection::connect`].
     fn open_session(&self, short_id: &str) -> Result<RelayStream, ClientError>;
+    /// What this machine and the host have in common
+    /// ([`shelbi_remote_api::window`]). `None` for a bare channel nobody
+    /// agreed on, which holds nothing back.
+    fn agreement(&self) -> Option<Arc<WindowAgreement>> {
+        None
+    }
+    /// `Ok` when both sides have `feature`, else the sentence a window shows
+    /// in its place.
+    fn allows(&self, feature: &str) -> Result<(), String> {
+        self.agreement().map_or(Ok(()), |agreed| agreed.check(feature))
+    }
 }
 
 impl RelayLink for RemoteLink {
@@ -183,6 +195,9 @@ impl RemoteSource {
     }
 
     fn ask_staged(&self, query: Query, early: &mut dyn FnMut(Answer)) -> Result<Answer, AskError> {
+        self.link
+            .allows(crate::window_features::of_query(&query))
+            .map_err(|message| QueryError::Unsupported { message })?;
         let idle = self.idle.lock().unwrap_or_else(|p| p.into_inner()).pop();
         let reused = idle.is_some();
         let mut querier = match idle {
@@ -212,6 +227,7 @@ impl RemoteSource {
     fn text(&self, error: AskError) -> String {
         match error {
             AskError::Query(e) => e.to_string(),
+            AskError::Link(e @ ClientError::NotAgreed(_)) => e.to_string(),
             AskError::Link(e) => format!("couldn't reach {}: {e}", self.link.host()),
             AskError::Protocol(e) => format!("{} answered oddly: {e}", self.link.host()),
         }
@@ -369,6 +385,14 @@ impl ProjectSource for RemoteSource {
             project: self.name(),
             unless: unless.copied(),
         };
+        if let Err(why) = self.link.allows(window::CHANGELOG) {
+            // Said once: the same stamp again is nothing new.
+            return unless.is_none().then(|| ChangelogData {
+                project: self.name(),
+                error: Some(why),
+                ..ChangelogData::default()
+            });
+        }
         take!(self.ask(query), Answer::Changelog).ok().flatten()
     }
 
@@ -405,6 +429,9 @@ impl ProjectSource for RemoteSource {
     /// A far Shelbi from before the question can't read it: the screen says
     /// so.
     fn jobs(&self) -> JobsRead {
+        if let Err(why) = self.link.allows(window::JOBS) {
+            return JobsRead::NotHere(why);
+        }
         match take!(self.ask(Query::Jobs { project: self.name() }), Answer::Jobs) {
             Ok(read) => read,
             Err(AskError::Query(QueryError::Unsupported { .. })) => JobsRead::Unavailable,

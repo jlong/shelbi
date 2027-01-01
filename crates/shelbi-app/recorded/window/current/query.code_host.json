@@ -1,0 +1,21 @@
+{
+  "answer": {
+    "Ok": {
+      "answer": "code_host",
+      "value": {
+        "found": {
+          "problem": {
+            "cause": "no_repository",
+            "folder": "/tmp",
+            "on_github": true
+          }
+        },
+        "setting": null
+      }
+    }
+  },
+  "query": {
+    "project": "far-project",
+    "query": "code_host"
+  }
+}

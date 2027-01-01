@@ -1,0 +1,86 @@
+{
+  "answer": {
+    "Ok": {
+      "answer": "workspaces_config",
+      "value": {
+        "file": "/home/recorded/.shelbi/projects/far-project.yaml",
+        "machines": [
+          {
+            "config": {
+              "kind": "local",
+              "name": "hub",
+              "work_dir": "/tmp"
+            },
+            "host": null,
+            "kind": "local",
+            "name": "hub",
+            "work_dir": "/tmp",
+            "workspaces": 1
+          }
+        ],
+        "source": {
+          "name": "far-project",
+          "project": {
+            "agent_runners": {
+              "claude": {
+                "command": "claude",
+                "flags": []
+              }
+            },
+            "default_branch": "main",
+            "default_workflow": "task",
+            "editor": null,
+            "git": {
+              "merge_strategy": "squash"
+            },
+            "github_reconcile_interval_secs": 900,
+            "heartbeat": "1m",
+            "machines": [
+              {
+                "kind": "local",
+                "name": "hub",
+                "work_dir": "/tmp"
+              }
+            ],
+            "name": "My project",
+            "orchestrator": {
+              "runner": "claude"
+            },
+            "repo": "",
+            "workspace_poll_interval_secs": 5,
+            "workspaces": [
+              {
+                "machine": "hub",
+                "name": "alpha"
+              }
+            ],
+            "zen": {
+              "checks": {
+                "local": []
+              },
+              "ci_timeout": 900,
+              "danger_paths": {
+                "extend": []
+              }
+            }
+          }
+        },
+        "workspaces": [
+          {
+            "machine": "hub",
+            "machine_kind": "local",
+            "name": "alpha",
+            "path": "/tmp/.shelbi/wt/alpha",
+            "slot": 0,
+            "slot_explicit": false,
+            "tags": []
+          }
+        ]
+      }
+    }
+  },
+  "query": {
+    "project": "far-project",
+    "query": "workspaces_config"
+  }
+}

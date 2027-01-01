@@ -36,7 +36,7 @@ use std::time::Duration;
 use shelbi_orchestrator::mutate::{self, MutateError, OutputSink};
 use shelbi_proto::control::{
     self, AppRequest, AttachedClient, ChangeNote, ClientInfo, ClientKind, ClientMsg, DetachSelector,
-    MutationError, MutationKind, MutationRequest, ReviewRole, ReviewSessionOp, ReviewSessionRequest,
+    FromClient, MutationError, MutationKind, MutationRequest, ReviewRole, ReviewSessionOp, ReviewSessionRequest,
     SaveConfigRequest, ServerMsg, StateWriteRequest, Stream, WorkspaceSessionOp, WorkspaceSessionRequest,
     CONTROL_PROTOCOL_VERSION,
 };
@@ -565,8 +565,15 @@ fn handle_client(stream: UnixStream, state: ControlState) {
 
     let mut reader = FrameReader::new(stream);
     loop {
-        let msg = match reader.read_frame::<ClientMsg>() {
-            Ok(Some(m)) => m,
+        let msg = match reader.next() {
+            Ok(Some(FromClient::Message(m))) => m,
+            // From a newer Shelbi on another machine: say so, and go on.
+            Ok(Some(FromClient::Unknown { request_id })) => {
+                if let Some(id) = request_id {
+                    let _ = tx.send(control::unknown_request(id));
+                }
+                continue;
+            }
             Ok(None) => break,  // clean EOF
             Err(_) => break,    // framing/io error: drop the connection
         };
@@ -584,7 +591,7 @@ fn handle_client(stream: UnixStream, state: ControlState) {
             ClientMsg::Subscribe { info } => {
                 state.register(conn_id, tx.clone());
                 // A remote window's link (another machine's app, over this
-                // machine's relay) decided on the version before it opened
+                // machine's relay) agreed on features before it opened
                 // and can't re-exec this daemon's binary anyway: it is never
                 // told to for a version difference. A deliberate reload still
                 // reaches it (`ReloadClients` broadcasts to every subscriber).
@@ -1033,13 +1040,31 @@ fn run_save_config(req: SaveConfigRequest, state: ControlState, tx: Outbox) {
 /// session (`shelbi_orchestrator::far`).
 fn run_app_request(req: AppRequest, state: ControlState, tx: Outbox) {
     let request_id = req.request_id;
-    let request: shelbi_app::far::Request = match serde_json::from_value(req.body) {
-        Ok(r) => r,
+    // What a newer Shelbi says that this one has no field for.
+    let mut unread = Vec::new();
+    let read: Result<shelbi_app::far::Request, _> = serde_ignored::deserialize(req.body, |path| unread.push(path.to_string()));
+    let request = match read {
+        Ok(r) if unread.is_empty() || !r.saves_settings() => r,
+        // Saving the rest would report a setting saved that wasn't.
+        Ok(_) => {
+            let _ = tx.send(ServerMsg::Failed {
+                request_id,
+                error: MutationError::Backend {
+                    message: format!(
+                        "its Shelbi doesn't know a setting in this ({}), so nothing was saved. Update Shelbi there",
+                        unread.join(", ")
+                    ),
+                },
+            });
+            return;
+        }
         Err(e) => {
             let _ = tx.send(ServerMsg::Failed {
                 request_id,
                 error: MutationError::Backend {
-                    message: format!("a request this daemon can't read: {e}"),
+                    // `unknown variant`: the near side of an older Shelbi reads
+                    // that as "update Shelbi there" (`far_files`).
+                    message: format!("{} ({e})", control::UNKNOWN_REQUEST),
                 },
             });
             return;
@@ -1095,11 +1120,9 @@ impl FrameReader {
         }
     }
 
-    fn read_frame<T: serde::de::DeserializeOwned>(
-        &mut self,
-    ) -> Result<Option<T>, shelbi_proto::ProtoError> {
+    fn next(&mut self) -> Result<Option<FromClient>, shelbi_proto::ProtoError> {
         loop {
-            match control::decode::<T>(&self.buf[self.start..]) {
+            match control::decode_client(&self.buf[self.start..]) {
                 Ok((msg, consumed)) => {
                     self.start += consumed;
                     if self.start > 1 << 16 {
@@ -2085,6 +2108,49 @@ mod tests {
             .unwrap();
         assert_eq!(serde_json::from_value::<Reply>(body).unwrap(), Reply::Editor(Ok("p/edit/k1".into())));
         assert_eq!(seen.lock().unwrap().clone(), [("p".to_string(), request)]);
+    }
+
+    /// A newer window asks for something this daemon has no name for, or saves
+    /// a setting it has no field for: each is answered, nothing runs, and the
+    /// connection goes on.
+    #[test]
+    fn a_newer_window_s_request_is_refused_with_the_reason_and_the_next_one_answered() {
+        use shelbi_app::far::{Reply, Request};
+        use shelbi_proto::control::MutationError;
+        let seen: Arc<Mutex<Vec<Request>>> = Arc::default();
+        let far: Arc<FarFn> = {
+            let seen = seen.clone();
+            Arc::new(move |_: &str, request: Request| {
+                seen.lock().unwrap().push(request);
+                Reply::Editor(Ok("p/edit/k1".into()))
+            })
+        };
+        let served = serve_bg(ControlState::new().with_far(far), "newerwin");
+        let mut client = ControlClient::connect(&served.sock, CLIENT_VERSION).unwrap();
+        let mut ask = |body: serde_json::Value| {
+            client.app_request(&AppRequest { request_id: 1, project: "p".into(), body })
+        };
+        let why = |answer: Result<serde_json::Value, shelbi_client::ClientError>| match answer {
+            Err(shelbi_client::ClientError::Mutation(MutationError::Backend { message })) => message,
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+
+        let odd = serde_json::json!({ "hologram": { "size": 3 } });
+        assert!(why(ask(odd)).starts_with(control::UNKNOWN_REQUEST));
+
+        let save = Request::RemoveWorkspace(shelbi_core::pool::RemoveWorkspace {
+            name: "alpha".into(),
+            expected: None,
+            force: false,
+        });
+        let mut body = serde_json::to_value(&save).unwrap();
+        body["remove_workspace"]["archive"] = true.into();
+        let refused = why(ask(body));
+        assert!(refused.contains("archive") && refused.contains("nothing was saved"), "{refused}");
+        assert!(seen.lock().unwrap().is_empty(), "nothing ran");
+
+        ask(serde_json::to_value(&save).unwrap()).expect("the same connection still works");
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     // --- the shutdown drain ---------------------------------------------------

@@ -191,8 +191,16 @@ fn served(bytes: &[u8], stamp: FileStamp, request: &FileRequest) -> FileReply {
 }
 
 fn stamp(size: usize, second: u64) -> FileStamp {
-    let modified = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(second);
-    FileStamp { size: size as u64, modified: Some(modified) }
+    serde_json::from_value(stamp_json(size, second)).unwrap()
+}
+
+/// A file's version as a hub on Linux or a Mac sends it: its time is to the
+/// nanosecond, where Windows keeps steps of 100.
+fn stamp_json(size: usize, second: u64) -> serde_json::Value {
+    serde_json::json!({
+        "size": size,
+        "modified": { "secs_since_epoch": second, "nanos_since_epoch": 162_658_395 },
+    })
 }
 
 #[test]
@@ -220,6 +228,24 @@ fn a_file_comes_in_pieces_and_starts_over_when_it_changes_partway() {
     // A far side past the limit isn't believed.
     let huge = copy_with(&image("a.png"), None, &mut |r| Ok(served(&[0], stamp(MAX_IMAGE_BYTES + 1, 1), &r)));
     assert!(matches!(huge, Err(CopyError::Fetch(FetchError::Refused(FileRefusal::TooLarge { .. })))));
+}
+
+/// The hub compares the version the window says it has with the file's, to the
+/// nanosecond. A window that gave back another time would be told `Changed` at
+/// every second piece, and never get a file longer than one.
+#[test]
+fn the_version_a_window_sends_back_is_the_one_the_hub_gave_it() {
+    let bytes = vec![1u8; PIECE * 2 + 5];
+    let sent = stamp_json(bytes.len(), 1_798_832_025);
+    let mut had = Vec::new();
+    let mut hub = |request: FileRequest| {
+        had.push(serde_json::to_value(request.have).unwrap());
+        Ok(over_the_wire(served(&bytes, stamp(bytes.len(), 1_798_832_025), &request)))
+    };
+    let copied = copy_with(&image("a.png"), None, &mut hub).ok().flatten().expect("copied");
+    assert_eq!(copied.bytes, bytes);
+    assert!(matches!(copy_with(&image("a.png"), Some(copied.stamp), &mut hub), Ok(None)), "still the same");
+    assert_eq!(had, [serde_json::Value::Null, sent.clone(), sent.clone(), sent]);
 }
 
 #[test]

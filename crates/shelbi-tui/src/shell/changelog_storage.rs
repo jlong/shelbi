@@ -425,7 +425,7 @@ mod tests {
         e.key(key(KeyCode::Enter));
         let work = e.take_work();
         assert!(
-            matches!(&work[..], [StorageWork::Apply { config, move_entries: false }] if config.branch_name() == "docs/changelog"),
+            matches!(&work[..], [StorageWork::Apply { config, move_entries: false, .. }] if config.branch_name() == "docs/changelog"),
             "{work:?}"
         );
     }
@@ -459,7 +459,7 @@ mod tests {
         e.activate(at);
         let work = e.take_work();
         assert!(
-            matches!(&work[..], [StorageWork::Apply { config, move_entries: true }] if config.folder_path() == "notes"),
+            matches!(&work[..], [StorageWork::Apply { config, move_entries: true, .. }] if config.folder_path() == "notes"),
             "{work:?}"
         );
         assert!(text(&e).contains(WORKING));

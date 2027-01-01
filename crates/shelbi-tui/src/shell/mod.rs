@@ -16218,7 +16218,7 @@ mod tests {
             Arc::new(move |req: StorageRequest| {
                 asked.lock().unwrap().push(req.clone());
                 let mut s = status.lock().unwrap();
-                if let StorageRequest::Configure { config, move_entries } = req {
+                if let StorageRequest::Configure { config, move_entries, .. } = req {
                     s.moved = move_entries.then_some(s.entries);
                     s.block = Some(config.clone());
                     s.config = Some(config);
@@ -16267,6 +16267,7 @@ mod tests {
             Some(StorageRequest::Configure {
                 config: ChangelogConfig { source: ChangelogSource::Branch, branch: Some("docs/changelog".into()), path: None },
                 move_entries: true,
+                shown: None, // no block yet
             })
         );
         assert!(!editor(&st).form().can_apply(), "it is on the branch now");

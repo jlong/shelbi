@@ -1,0 +1,12 @@
+{
+  "answer": {
+    "Ok": {
+      "answer": "project_exists",
+      "value": true
+    }
+  },
+  "query": {
+    "project": "far-project",
+    "query": "project_exists"
+  }
+}

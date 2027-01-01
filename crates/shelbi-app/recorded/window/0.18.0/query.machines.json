@@ -1,0 +1,39 @@
+{
+  "answer": {
+    "Ok": {
+      "answer": "machines",
+      "value": {
+        "display_name": "My project",
+        "machines": [
+          {
+            "host": null,
+            "is_local": true,
+            "kind": "local",
+            "name": "hub",
+            "reachability": "reachable",
+            "remote": null,
+            "tags": [],
+            "workspaces": [
+              {
+                "agent": null,
+                "assignment": "idle",
+                "branch": null,
+                "current_task": null,
+                "is_review_slot": false,
+                "name": "alpha",
+                "review": null,
+                "runner": null,
+                "state": null,
+                "task_title": null
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "query": {
+    "project": "far-project",
+    "query": "machines"
+  }
+}

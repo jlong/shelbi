@@ -7,105 +7,26 @@
 //! on the same disk. Every `ProjectSource` query's answer must be equal.
 //! No SSH, no daemon, nothing of the real `~/.shelbi` or the real hub.
 
+mod remote_window_support;
+#[path = "remote_window_support/jobs.rs"]
+mod window_jobs;
+
 use std::fmt::Debug;
 use shelbi_core::platform::ipc::UnixStream;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde::Serialize;
-use shelbi_app::settings::agents::fixture::Home;
 use shelbi_app::source::remote::{ChannelLink, RemoteSource};
 use shelbi_app::source::{ActivityWindow, ProjectKey, ProjectSource};
 use shelbi_client::{QueryHandler, RelayChannel, RelayServices};
 use shelbi_orchestrator::source::{LocalSource, QueryAnswers};
 
+use remote_window_support::*;
+use window_jobs::jobs;
+
 /// How long a wait lasts at most. Each ends as soon as what it waits for happens, so only
 /// a stuck test gets there.
 const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
-
-const PROJECT: &str = "far-project";
-
-/// This test binary's lock over `SHELBI_HOME` (one test, but the fixture
-/// asks for a guard).
-static ENV: Mutex<()> = Mutex::new(());
-
-/// The project as both sources read it: the shared agents/workflows fixture
-/// plus an error, a changelog entry, a keys.yaml with a section for the
-/// project, and a few event-log lines.
-fn fixture() -> Home {
-    // The real hub's sockets must stay out of it: a read that probes the
-    // daemon goes to the fixture home's own (absent) sockets instead.
-    for var in ["SHELBI_HUB_SOCK", "SHELBI_CONTROL_SOCK", "SHELBI_HUB_ADDR"] {
-        std::env::remove_var(var);
-    }
-    let lock = ENV.lock().unwrap_or_else(|p| p.into_inner());
-    let home = Home::new("remote-source", PROJECT, lock);
-    shelbi_state::append_error(PROJECT, "the board didn't refresh", Some("poller")).unwrap();
-    shelbi_state::changelog::add_entry(
-        PROJECT,
-        shelbi_state::changelog::NewEntry {
-            title: "Remote windows read over the relay".into(),
-            date: shelbi_state::changelog::now(),
-            author: "orchestrator".into(),
-            issues: vec!["t-1".into()],
-            prs: Vec::new(),
-            urls: Vec::new(),
-            description: "Shipped.".into(),
-        },
-    )
-    .unwrap();
-    std::fs::write(
-        home.root.join("keys.yaml"),
-        format!("defaults:\n  global:\n    zen_toggle: alt-z\nprojects:\n  {PROJECT}:\n    kanban:\n      nav_up: [alt-y]\n"),
-    )
-    .unwrap();
-    std::fs::write(
-        home.root.join("events.log"),
-        format!(
-            "2026-11-02T10:00:00Z project={PROJECT} workspace=alpha task=t-1 -> working\n\
-             2026-11-02T10:05:00Z project={PROJECT} workspace=alpha task=t-1 -> awaiting_input\n\
-             2026-11-02T10:06:00Z project=other workspace=beta note=elsewhere\n"
-        ),
-    )
-    .unwrap();
-    // A tailnet, as a stand-in for `tailscale` prints it.
-    let status = concat!(env!("CARGO_MANIFEST_DIR"), "/../shelbi-state/tests/fixtures/tailnet/running.json");
-    let cli = home.root.join("tailscale");
-    shelbi_state::test_support::write_executable(&cli, format!("#!/bin/sh\ncat '{status}'\n"));
-    std::fs::write(home.root.join("config.yaml"), format!("tools:\n  tailscale: {}\n", cli.display())).unwrap();
-    home
-}
-
-/// Two of the project's commands: `j1` runs (its terminal gone), `j2` failed.
-fn jobs() {
-    use shelbi_state::awareness::{
-        job_output_path, record_finished_jobs, update_awareness, Job, JobKind, JobPlace, JobRecord, JobStatus,
-    };
-    let now = chrono::Utc::now();
-    let job = |id: &str| {
-        let log = job_output_path(PROJECT, id).unwrap();
-        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
-        std::fs::write(&log, format!("{id} printed this\n")).unwrap();
-        Job {
-            id: id.into(),
-            kind: JobKind::Command,
-            target: "make".into(),
-            label: Some("build".into()),
-            started_at: now,
-            runner_pid: None,
-            estimate: Some(std::time::Duration::from_secs(60)),
-            next_alert_at: None,
-            started_by: None,
-            started_in: Some(JobPlace::Orchestrator),
-            remote: None,
-        }
-    };
-    update_awareness(PROJECT, |s| {
-        s.jobs = vec![job("j1")];
-        Ok(())
-    })
-    .unwrap();
-    record_finished_jobs(PROJECT, vec![JobRecord::finished(&job("j2"), JobStatus::Failed, now)], now).unwrap();
-}
 
 /// Equal as the wire sees them (most answers have no `PartialEq`).
 #[track_caller]

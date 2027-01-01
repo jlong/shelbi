@@ -244,7 +244,7 @@ fn a_changed_host_shows_reopen_in_every_window_on_it(cx: &mut TestAppContext) {
     // The far Shelbi is upgraded while the link is down: the watch's own
     // reconnect check refuses it.
     far.remote
-        .set_far_version(HOST, "0.0.2", Some(shelbi_app::launch::NativeCapability::current()));
+        .set_far_version(HOST, "0.0.2", None);
     far.drop_link();
     far.restore_link();
     tick(cx, &clock, 1);

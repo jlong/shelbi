@@ -97,6 +97,9 @@ pub enum JobsRead {
     /// The source can't read the store (a host too old to send it,
     /// [`REMOTE_TEXT`]).
     Unavailable,
+    /// The two machines don't both have jobs: the sentence saying which to
+    /// update. This side's own answer; a far one never sends it.
+    NotHere(String),
     /// The store couldn't be read or parsed.
     Failed(String),
 }
@@ -237,6 +240,9 @@ pub enum JobsModel {
     Empty,
     /// Not readable from this window ([`REMOTE_TEXT`]).
     Unavailable,
+    /// The window's two machines don't both have jobs: why, and which to
+    /// update.
+    NotHere(String),
     /// The read failed, with why.
     Failed(String),
 }
@@ -250,6 +256,7 @@ impl JobsModel {
             }
             JobsRead::Jobs { running, finished, tails } => JobsModel::Rows(job_rows(&running, &finished, &tails)),
             JobsRead::Unavailable => JobsModel::Unavailable,
+            JobsRead::NotHere(why) => JobsModel::NotHere(why),
             JobsRead::Failed(e) => JobsModel::Failed(e),
         }
     }
@@ -323,6 +330,7 @@ impl JobsModel {
             JobsModel::Rows(_) => None,
             JobsModel::Empty => Some(EMPTY_TEXT.to_string()),
             JobsModel::Unavailable => Some(REMOTE_TEXT.to_string()),
+            JobsModel::NotHere(why) => Some(why.clone()),
             JobsModel::Failed(e) => Some(format!("Couldn't read the project's jobs: {e}")),
         }
     }

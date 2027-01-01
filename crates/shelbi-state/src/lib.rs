@@ -36,6 +36,7 @@ pub mod done_history;
 mod done_refresh;
 pub mod error_log;
 mod event_log;
+mod file_time;
 pub mod gh_budget;
 pub mod gh_requests;
 mod gh_retry;
@@ -124,6 +125,7 @@ pub use migrate::{
     plan_in_repo_migration, MigrationAction, MigrationPlan, IN_REPO_CONFIG_DIRS,
     IN_REPO_CONFIG_FILES, IN_REPO_GITIGNORE_SNIPPET,
 };
+pub use file_time::FileTime;
 pub use issue_auth::{
     invalidate_all_cached_tokens, invalidate_cached_token, resolve_github_token,
     resolve_github_token_by_name, token_file_path, SecretToken, TokenSource,

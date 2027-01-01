@@ -7,9 +7,10 @@
 //! `shelbi_client_core::remote`. This crate holds the types and the pure rules
 //! both ends share, and no I/O.
 //!
-//! Unlike the `query` and `control` services, which need the same Shelbi
-//! version on both sides, this one must work when the two sides run different
-//! versions: a phone updates from a store on its own schedule.
+//! It must work when the two sides run different versions: a phone updates from
+//! a store on its own schedule. A remote window on the desktop speaks the
+//! relay's `query` and `control` services instead of this API, and agrees on
+//! features by the same rules ([`window`]).
 //!
 //! ## Features are the contract
 //!
@@ -32,7 +33,8 @@
 //! - **A feature isn't a permission.** The hub checks every request, whatever
 //!   the lists say.
 //!
-//! Nothing here is about phones: a remote window can agree on the same lists.
+//! Nothing here is about phones: a remote window agrees the same way, on a list
+//! of its own ([`window`]).
 //!
 //! ## One protocol number, for the basics only
 //!
@@ -68,6 +70,7 @@ pub mod features;
 pub mod models;
 pub mod protocol;
 pub mod replay;
+pub mod window;
 
 pub use calls::{Call, METHODS};
 pub use error::{ErrorKind, RemoteError, Stale};

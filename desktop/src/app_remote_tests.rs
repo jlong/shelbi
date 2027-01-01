@@ -1,5 +1,5 @@
 //! The native remote window (remote-window P6, the default since P10): a
-//! host on this exact version opens the full main window for the far
+//! host that shares what a window needs opens the full main window for the far
 //! project, and every view reads it, and commands it, over the host's relay
 //! link. Open in Terminal View opens the far TUI beside it; a host that
 //! changed while the window was away closes its panes and offers Reopen.
@@ -47,11 +47,11 @@ pub(super) fn setup(cx: &mut TestAppContext) {
 }
 
 /// Open `far`'s project as Connect does: the listing decides (natively:
-/// same version), then the window opens over the host's link. Its commands
+/// the same features), then the window opens over the host's link. Its commands
 /// then run for real.
 pub(super) fn open(cx: &mut TestAppContext, far: &FarHost) -> WindowHandle<ShelbiWindow> {
     let RemoteOpen::Native(listing) = remote_window::choose(HOST, || far.remote.listing(HOST)) else {
-        panic!("a host on this exact version opens natively");
+        panic!("a host with these features opens natively");
     };
     let remote = RemoteWindow::new(far.session(), *listing, far.link.clone(), far.remote.clone());
     let handle = cx
@@ -504,13 +504,13 @@ fn what_a_remote_window_cant_do_yet_is_refused_with_the_reason(cx: &mut TestAppC
         update(cx, handle, |w, _, _| w.banner = None);
         run(cx, handle, kind.clone());
         let (banner, overlay) = read(cx, handle, |w, _| (w.banner.clone(), w.overlay.is_some()));
-        let reason = remote_window::command_unavailable(&kind, HOST).unwrap();
+        let reason = remote_window::command_unavailable(&kind, HOST, None).unwrap();
         assert_eq!(banner.as_deref(), Some(reason.as_str()), "{kind:?}");
         assert!(!overlay, "{kind:?} opened nothing");
     }
     // No window opened beside it (the Add Project wizard). New Window isn't
     // refused: it opens on a New tab, nothing of the far project's.
-    assert_eq!(remote_window::command_unavailable(&CommandKind::NewWindow, HOST), None);
+    assert_eq!(remote_window::command_unavailable(&CommandKind::NewWindow, HOST, None), None);
     assert_eq!(cx.update(|cx| shelbi_windows(cx)).len(), 1);
 
     // The palette lists them with the reason; the menus draw them disabled.
@@ -522,8 +522,55 @@ fn what_a_remote_window_cant_do_yet_is_refused_with_the_reason(cx: &mut TestAppC
     });
     assert_eq!(
         entry.subtitle,
-        remote_window::command_unavailable(&CommandKind::QuitShelbi, HOST)
+        remote_window::command_unavailable(&CommandKind::QuitShelbi, HOST, None)
     );
+}
+
+/// A machine without an optional feature: the window opens in full, and says
+/// what it opened without and which machine to update, once for the window and
+/// again where the feature would be.
+#[gpui::test]
+fn a_window_without_an_optional_feature_opens_in_full_and_says_what_to_update(cx: &mut TestAppContext) {
+    use shelbi_app::launch::window;
+    setup(cx);
+    let far = FarHost::new("fewer");
+    let handle = open(cx, &far);
+    draw(cx, handle);
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    assert!(vcx.debug_bounds("missing-features").is_none(), "nothing is missing on the same version");
+
+    let fewer = window::current()
+        .into_iter()
+        .filter(|f| ![window::PANES, window::JOBS].contains(&f.name()))
+        .collect();
+    far.remote.set_far_version(HOST, "0.0.1", Some(fewer));
+    let agreed = far.remote.listing(HOST).unwrap().window_decision(HOST).agreement().expect("still in full");
+    far.link.agree(agreed);
+    update(cx, handle, |_, _, cx| cx.notify());
+    draw(cx, handle);
+    let line = "Update Shelbi on devbox to use split panes and shells and jobs in this window.";
+    assert_eq!(read(cx, handle, |w, _| w.missing_line()).as_deref(), Some(line));
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    assert!(vcx.debug_bounds("missing-features").is_some());
+
+    // The command says why, and nothing is sent.
+    let split = CommandKind::Pane(shelbi_app::panes::PaneCommand::SplitRight);
+    run(cx, handle, split.clone());
+    let reason = "Shelbi on devbox (0.0.1) can't do this yet. Update Shelbi on devbox to use it.";
+    assert_eq!(read(cx, handle, |w, _| w.banner.clone()).as_deref(), Some(reason));
+    // The rest works: the board is read, and the Jobs screen explains itself.
+    let source = read(cx, handle, |w, _| w.project_handle.source.clone());
+    assert!(source.open_board().project.is_some());
+    assert_eq!(shelbi_app::jobs::JobsModel::from_read(source.jobs()).message().as_deref(), Some(reason));
+
+    // Dismissed, it stays away until something else is missing.
+    update(cx, handle, |w, _, cx| {
+        w.missing_dismissed = w.missing_line();
+        cx.notify();
+    });
+    draw(cx, handle);
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    assert!(vcx.debug_bounds("missing-features").is_none());
 }
 
 #[gpui::test]
@@ -565,7 +612,7 @@ fn a_host_that_changed_closes_the_panes_and_reopen_decides_again(cx: &mut TestAp
 
     // The far Shelbi was upgraded while the link was down: the window's own
     // reconnect check refuses it, and never opens a channel to it.
-    far.remote.set_far_version(HOST, "0.0.2", Some(shelbi_app::launch::NativeCapability::current()));
+    far.remote.set_far_version(HOST, "0.0.2", None);
     let down = HostLink::new(HOST, |_| panic!("no channel opens to a host that changed"));
     let refused = RemoteWindow::keep_up(&down, far.remote.as_ref(), &far.session());
     let Err(Some(RemoteError::NoLongerNative { message, .. })) = refused else {
@@ -610,7 +657,7 @@ fn a_host_that_changed_closes_the_panes_and_reopen_decides_again(cx: &mut TestAp
     assert_eq!(cx.update(|cx| shelbi_windows(cx)).len(), 1, "no window opened");
 
     // The same Shelbi again: Try Again shows the project natively.
-    far.remote.set_far_version(HOST, &current, Some(shelbi_app::launch::NativeCapability::current()));
+    far.remote.set_far_version(HOST, &current, Some(shelbi_app::launch::window::current()));
     update(cx, handle, |w, window, cx| w.retry_pending(window, cx));
     let key = ProjectKey::remote(HOST, PROJECT);
     assert!(read(cx, handle, |w, cx| w.shows_key(&key) && w.is_remote() && w.remote_changed(cx).is_none()));

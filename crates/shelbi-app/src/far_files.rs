@@ -26,11 +26,11 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use shelbi_client::ClientError;
 use shelbi_state::changelog::attachments::MAX_ATTACHMENT_BYTES;
+use shelbi_state::FileTime;
 
 use crate::changelog::{file_name, is_video, resolve_image, ImageSource};
 use crate::changelog_files::{shown_name, unreadable, within};
@@ -103,7 +103,13 @@ pub struct FarFile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileStamp {
     pub size: u64,
-    pub modified: Option<SystemTime>,
+    pub modified: Option<FileTime>,
+}
+
+impl FileStamp {
+    pub(crate) fn of(meta: &std::fs::Metadata) -> FileStamp {
+        FileStamp { size: meta.len(), modified: FileTime::modified(meta) }
+    }
 }
 
 /// Asks for a piece of a file.
@@ -241,7 +247,7 @@ fn read_piece(path: &Path, request: &FileRequest) -> Result<FileReply, FileRefus
     }
     let mut file = std::fs::File::open(path).map_err(unreadable)?;
     let meta = file.metadata().map_err(unreadable)?;
-    let stamp = FileStamp { size: meta.len(), modified: meta.modified().ok() };
+    let stamp = FileStamp::of(&meta);
     let max = request.file.max();
     if stamp.size > max {
         return Err(FileRefusal::TooLarge { size: stamp.size, max });
@@ -271,6 +277,8 @@ pub enum FetchError {
     TooOld,
     /// What came isn't named as the file asked for: its name there.
     Misnamed(String),
+    /// The two machines don't both have it: why, and which to update.
+    NotAgreed(String),
     Failed(String),
 }
 
@@ -290,6 +298,7 @@ impl FetchError {
             FetchError::Refused(FileRefusal::NotReferred) => format!("Not saved on {host} yet"),
             FetchError::Dropped => format!("The connection to {host} dropped"),
             FetchError::TooOld => format!("Update Shelbi on {host} to see this here"),
+            FetchError::NotAgreed(why) => why.clone(),
             FetchError::Misnamed(name) => format!("The file on {host} has another name: {}", shown_name(name)),
             FetchError::Refused(FileRefusal::Failed(why)) | FetchError::Failed(why) => {
                 format!("Couldn\u{2019}t copy it from {host}: {why}")
@@ -304,6 +313,7 @@ impl FetchError {
             ClientError::ControlProtocolMismatch { .. } | ClientError::RelayServicesUnsupported { .. } => {
                 FetchError::TooOld
             }
+            ClientError::NotAgreed(why) => FetchError::NotAgreed(why),
             ClientError::Io(e) if e.kind() == std::io::ErrorKind::InvalidData => FetchError::Failed(e.to_string()),
             _ => FetchError::Dropped,
         }

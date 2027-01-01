@@ -205,6 +205,7 @@ mod tests {
             open_tabs: None,
             open_selected: None,
             native: None,
+            features: None,
             binary: None,
         };
         assert_eq!(
@@ -257,6 +258,8 @@ mod tests {
         // The typed read agrees, and the protocol is unchanged.
         let listing: RemoteListing = serde_json::from_str(&text).unwrap();
         assert_eq!(listing.protocol, REMOTE_PROTOCOL);
+        assert_eq!(listing.features, Some(shelbi_app::launch::window::current()));
+        assert!(listing.window_decision("devbox").is_native(), "this build opens its own projects in full");
         assert!(listing.projects.iter().any(|p| p.name == "api" && p.open));
         assert!(listing.projects.iter().any(|p| p.name == "web" && !p.open));
 

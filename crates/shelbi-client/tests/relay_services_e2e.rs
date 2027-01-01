@@ -554,6 +554,28 @@ fn a_settings_write_for_another_project_is_refused_by_the_relay() {
     assert_eq!(refusal(read_server_msg(&mut halves, &mut buf)).0, 8);
 }
 
+/// A newer window's request that this relay can't check never reaches the
+/// daemon: it's answered as unknown, and the stream goes on.
+#[test]
+fn a_request_the_relay_doesnt_know_is_answered_and_the_stream_stays_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("control.sock");
+    let daemon = fake_daemon(&sock);
+    let services = RelayServices { control_socket: Some(sock), ..RelayServices::default() };
+    let relay = start_relay(dir.path(), services);
+    let stream = relay.open_service(RelayService::Control { project: "mine".into() }).expect("open control");
+    let mut halves = split(stream);
+    let mut buf = Vec::new();
+    let odd = serde_json::json!({ "Teleport": { "request_id": 9, "project": "theirs" } });
+    halves.write.write_all(&control::encode(&odd).unwrap()).unwrap();
+    let (id, why) = refusal(read_server_msg(&mut halves, &mut buf));
+    assert_eq!((id, why.as_str()), (9, control::UNKNOWN_REQUEST));
+    send(&mut halves, &ClientMsg::Hello { protocol: 99, client_version: "99.0.0".into() });
+    assert!(matches!(read_server_msg(&mut halves, &mut buf), ServerMsg::Hello { .. }));
+    assert!(matches!(daemon.recv_timeout(Duration::from_secs(5)).unwrap(), ClientMsg::Hello { .. }));
+    assert!(daemon.try_recv().is_err(), "the daemon never saw the other");
+}
+
 /// A relay that takes drops into `dir/drops`.
 fn drop_relay(dir: &Path) -> RelayChannel {
     start_relay(dir, RelayServices { drop_dir: Some(dir.join("drops")), ..RelayServices::default() })

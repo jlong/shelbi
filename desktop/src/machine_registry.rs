@@ -1364,7 +1364,7 @@ impl MachineRegistry {
             remote.remote.start_daemon(&remote.session.host)?;
             remote
                 .link
-                .connect(&|| shelbi_app::remote_window::reconnect_check(remote.remote.as_ref(), &remote.session))
+                .connect(&|| shelbi_app::remote_window::reconnect_check(remote.remote.as_ref(), &remote.session, &remote.link))
                 .map(|_| ())
         });
         Some(self.after_action(host, work, cx))
@@ -1378,7 +1378,7 @@ impl MachineRegistry {
             remote.link.allow_sign_in();
             remote
                 .link
-                .connect(&|| shelbi_app::remote_window::reconnect_check(remote.remote.as_ref(), &remote.session))
+                .connect(&|| shelbi_app::remote_window::reconnect_check(remote.remote.as_ref(), &remote.session, &remote.link))
                 .map(|_| ())
         });
         Some(self.after_action(host, work, cx))

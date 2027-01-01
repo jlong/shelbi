@@ -1,0 +1,26 @@
+{
+  "answer": {
+    "Ok": {
+      "answer": "workspace_details",
+      "value": {
+        "apps": {
+          "builtin_diff": true,
+          "diff": false,
+          "editor": false
+        },
+        "branch": null,
+        "editor_name": "Vi",
+        "is_remote": false,
+        "machine": "hub",
+        "remote_address": null,
+        "task": null,
+        "worktree": "/tmp/.shelbi/wt/alpha"
+      }
+    }
+  },
+  "query": {
+    "project": "far-project",
+    "query": "workspace_details",
+    "workspace": "alpha"
+  }
+}

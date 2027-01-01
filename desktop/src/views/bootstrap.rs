@@ -876,15 +876,17 @@ impl MachineScreen {
                         .listing
                         .and_then(RemoteListing::setup)
                         .or_else(|| facts.cause.and_then(RemoteError::setup));
-                    let mut s = match update {
+                    let here = facts
+                        .listing
+                        .is_some_and(|l| l.window_decision(&host).update() == Some(shelbi_app::launch::window::Update::Here));
+                    let side = if here { shelbi_app::settings::workspaces::LOCAL_PHRASE } else { host.as_str() };
+                    let until = format!("Its projects open in the terminal view until Shelbi on {side} is updated.");
+                    let mut s = match update.filter(|_| !here) {
                         Some(update) => s
-                            .say("Its projects open in the terminal view until both run the same version.")
+                            .say(until)
                             .say(update.note(full))
                             .act(MachineAction::UpdateShelbi),
-                        None => try_again(s.say(format!(
-                            "Its projects open in the terminal view until both run the same version. Try \
-                             again once {host} is updated."
-                        ))),
+                        None => try_again(s.say(format!("{until} Try again once it is."))),
                     };
                     s.projects = facts
                         .listing
@@ -947,11 +949,16 @@ fn connecting(host: &str, facts: &MachineFacts) -> MachineScreen {
 /// versions when they differ ("Shelbi on devbox is 0.12.1 and this Mac has
 /// 0.13.0."), else the decision's own line.
 fn not_native_line(host: &str, notice: &str, listing: Option<&RemoteListing>) -> String {
+    use shelbi_app::launch::window::Refusal;
     use shelbi_app::launch::WindowDecision;
     let here = shelbi_app::settings::workspaces::LOCAL_PHRASE;
-    match listing.map(RemoteListing::window_decision) {
-        Some(WindowDecision::Fallback { local, remote, .. }) if local != remote => {
-            format!("Shelbi on {host} is {remote} and {here} has {local}.")
+    match listing.map(|l| l.window_decision(host)) {
+        Some(WindowDecision::Fallback { local, remote, why }) if local != remote => {
+            let versions = format!("Shelbi on {host} is {remote} and {here} has {local}");
+            match why {
+                Refusal::TooOld => format!("{versions}."),
+                Refusal::Needs { feature, .. } => format!("{versions}, and they don't agree on {}.", feature.title),
+            }
         }
         _ => notice.to_string(),
     }
@@ -1894,6 +1901,7 @@ mod tests {
                 open_tabs: None,
                 open_selected: None,
                 native: Some(shelbi_app::launch::NativeCapability::current()),
+                features: None,
                 binary: None,
             };
             let status = MachineStatus::Error(MachineError::NotNative { notice: "fallback".into() });
@@ -1908,8 +1916,8 @@ mod tests {
             assert_eq!(s.projects.len(), 1);
             let p = &s.projects[0];
             assert_eq!((p.host.as_str(), p.user.as_str(), p.project.as_str(), p.display_label()), ("jlong@devbox", "jlong", "web", "Web"));
-            // Same version, other protocols: the decision's own line.
-            let same = RemoteListing { version: env!("CARGO_PKG_VERSION").into(), native: None, ..listing };
+            // The same version, which says nothing: the decision's own line.
+            let same = RemoteListing { version: env!("CARGO_PKG_VERSION").into(), ..listing };
             let s = MachineScreen::of(&MachineFacts {
                 host: "devbox",
                 status: Some(&status),

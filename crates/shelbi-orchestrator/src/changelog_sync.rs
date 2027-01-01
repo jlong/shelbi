@@ -203,7 +203,13 @@ pub fn answer(project: &str, req: StorageRequest) -> StorageReply {
     let result = match req {
         StorageRequest::Status => status(project, None),
         StorageRequest::Sync => service(project).and_then(|_| status(project, None)),
-        StorageRequest::Configure { config, move_entries } => configure(project, config, move_entries),
+        StorageRequest::Configure { config, move_entries, shown } => {
+            let config = match (shown, shelbi_state::load_project(project).ok().and_then(|p| p.changelog)) {
+                (Some(shown), Some(was)) => shelbi_app::far::edit_over(&was, &shown, config),
+                _ => config,
+            };
+            configure(project, config, move_entries)
+        }
     };
     result.unwrap_or_else(StorageReply::Failed)
 }

@@ -13,10 +13,13 @@
 //!
 //! Framing is the same length-prefix shape the session protocol uses —
 //! `[len: u32 BE][json]` — but the payload is a whole serde-tagged message, and
-//! there is no frozen-core guarantee: this protocol rides the exact-version
-//! match the mutation guard already enforces, so it may change in lockstep with
-//! the daemon/CLI version. Encoding and decoding here are **pure** (operate on
-//! byte buffers); socket I/O lives in `shelbi-client` and the daemon.
+//! there is no frozen-core guarantee. On one machine it rides the exact-version
+//! match the mutation guard enforces. Over a relay the two ends may be different
+//! releases (either the older): what they may send each other is agreed by
+//! feature (`shelbi_remote_api::window`), not by [`CONTROL_PROTOCOL_VERSION`],
+//! and each end reads around a message it doesn't know ([`decode_client`],
+//! [`decode_server`]). Encoding and decoding here are **pure** (operate on byte
+//! buffers); socket I/O lives in `shelbi-client` and the daemon.
 
 use std::collections::BTreeMap;
 
@@ -1046,7 +1049,7 @@ pub enum ServerMsg {
     /// One step of a long request (a quit) starting, finishing, or being given
     /// up on, so the client can show live progress. No protocol bump: the
     /// daemon sends it only to a client that announced its own exact version
-    /// in the hello, which is the only client sure to read it. Every other
+    /// in the hello, which was once the only client sure to read it. Every other
     /// client sees the request's `Done` and nothing else, as before.
     Progress { request_id: u64, step: Step },
 }
@@ -1096,6 +1099,12 @@ pub fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>, ProtoError> {
 /// frame. [`ProtoError::Incomplete`] means `buf` does not yet hold a whole
 /// frame — read more and retry.
 pub fn decode<T: DeserializeOwned>(buf: &[u8]) -> Result<(T, usize), ProtoError> {
+    let (payload, total) = frame(buf)?;
+    Ok((serde_json::from_slice(payload)?, total))
+}
+
+/// The payload of the frame at the front of `buf`, and the bytes it takes.
+fn frame(buf: &[u8]) -> Result<(&[u8], usize), ProtoError> {
     if buf.len() < LEN_PREFIX {
         return Err(ProtoError::Incomplete {
             needed: Some(LEN_PREFIX - buf.len()),
@@ -1111,13 +1120,173 @@ pub fn decode<T: DeserializeOwned>(buf: &[u8]) -> Result<(T, usize), ProtoError>
             needed: Some(total - buf.len()),
         });
     }
-    let msg = serde_json::from_slice(&buf[LEN_PREFIX..total])?;
+    Ok((&buf[LEN_PREFIX..total], total))
+}
+
+/// What a daemon, and the relay before it, answers a request it can't read,
+/// which a newer Shelbi on another machine may send.
+pub const UNKNOWN_REQUEST: &str = "its Shelbi is too old to do that. Update Shelbi there";
+
+/// What a client makes of an answer it can't read, from a newer daemon.
+pub const UNKNOWN_ANSWER: &str = "it answered something this Shelbi can't read. Update Shelbi here";
+
+/// A frame from a client that may be newer than this build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FromClient {
+    Message(ClientMsg),
+    /// A request this build doesn't know. Nothing ran; one with an id is
+    /// answered [`unknown_request`].
+    Unknown { request_id: Option<u64> },
+}
+
+/// [`decode`] a client's message, telling one this build doesn't know
+/// ([`FromClient::Unknown`]) from a stream that is broken (`Err`).
+pub fn decode_client(buf: &[u8]) -> Result<(FromClient, usize), ProtoError> {
+    let (payload, total) = frame(buf)?;
+    let error = match serde_json::from_slice(payload) {
+        Ok(msg) => return Ok((FromClient::Message(msg), total)),
+        Err(e) => e,
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload) else {
+        return Err(error.into());
+    };
+    let (kind, body) = kind_of(&value);
+    // A subscriber of a kind this build doesn't know still wants the changes.
+    let from = if kind == Some("Subscribe") {
+        FromClient::Message(ClientMsg::Subscribe { info: None })
+    } else {
+        FromClient::Unknown { request_id: request_id(body) }
+    };
+    Ok((from, total))
+}
+
+/// The answer to a [`FromClient::Unknown`] request.
+pub fn unknown_request(request_id: u64) -> ServerMsg {
+    ServerMsg::Failed {
+        request_id,
+        error: MutationError::Backend { message: UNKNOWN_REQUEST.to_string() },
+    }
+}
+
+/// [`decode`] a daemon's message, which may be newer than this build. `None`
+/// for one there is nothing to do about: a push or a progress line of a kind
+/// this build doesn't know. An end of a request always comes through, so
+/// nothing waits for it forever: an unreadable failure keeps its message, and
+/// an unreadable answer becomes a failure.
+pub fn decode_server(buf: &[u8]) -> Result<(Option<ServerMsg>, usize), ProtoError> {
+    let (payload, total) = frame(buf)?;
+    let error = match serde_json::from_slice(payload) {
+        Ok(msg) => return Ok((Some(msg), total)),
+        Err(e) => e,
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload) else {
+        return Err(error.into());
+    };
+    let (kind, body) = kind_of(&value);
+    let msg = match (kind, request_id(body)) {
+        (Some("Line" | "Progress"), _) | (_, None) => None,
+        (Some("Done"), Some(request_id)) => Some(ServerMsg::Done { request_id, state: None, id: None }),
+        (_, Some(request_id)) => Some(ServerMsg::Failed {
+            request_id,
+            error: MutationError::Backend {
+                message: body
+                    .get("error")
+                    .and_then(said)
+                    .unwrap_or_else(|| UNKNOWN_ANSWER.to_string()),
+            },
+        }),
+    };
     Ok((msg, total))
+}
+
+/// A message's variant and what it holds.
+fn kind_of(value: &serde_json::Value) -> (Option<&str>, &serde_json::Value) {
+    match value.as_object().and_then(|o| o.iter().next()) {
+        Some((kind, body)) => (Some(kind), body),
+        None => (value.as_str(), value),
+    }
+}
+
+fn request_id(body: &serde_json::Value) -> Option<u64> {
+    body.get("request_id")?.as_u64()
+}
+
+/// The `message` of an error of a kind this build doesn't know.
+fn said(error: &serde_json::Value) -> Option<String> {
+    let (_, body) = kind_of(error);
+    let message = body.get("message").or_else(|| error.get("message"))?.as_str()?;
+    (!message.is_empty()).then(|| message.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn raw(value: serde_json::Value) -> Vec<u8> {
+        encode(&value).unwrap()
+    }
+
+    #[test]
+    fn a_newer_client_s_request_is_answered_and_its_stream_goes_on() {
+        let mut buf = raw(serde_json::json!({ "Teleport": { "request_id": 4, "to": "mars" } }));
+        // A request it knows, of a kind it doesn't.
+        buf.extend(raw(serde_json::json!({ "WriteState": {
+            "request_id": 5, "project": "demo", "write": { "SetMood": { "to": "calm" } } } })));
+        buf.extend(raw(serde_json::json!("Ping")));
+        buf.extend(encode(&ClientMsg::QuitShelbi { request_id: 6 }).unwrap());
+        let mut read = Vec::new();
+        while !buf.is_empty() {
+            let (msg, used) = decode_client(&buf).unwrap();
+            read.push(msg);
+            buf.drain(..used);
+        }
+        assert_eq!(
+            read,
+            [
+                FromClient::Unknown { request_id: Some(4) },
+                FromClient::Unknown { request_id: Some(5) },
+                FromClient::Unknown { request_id: None },
+                FromClient::Message(ClientMsg::QuitShelbi { request_id: 6 }),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_subscriber_of_a_new_kind_still_subscribes() {
+        let frame = raw(serde_json::json!({ "Subscribe": { "info": { "client_id": "a", "kind": "watch" } } }));
+        let (msg, _) = decode_client(&frame).unwrap();
+        assert_eq!(msg, FromClient::Message(ClientMsg::Subscribe { info: None }));
+    }
+
+    #[test]
+    fn a_newer_daemon_s_messages_are_read_around() {
+        let read = |value| decode_server(&raw(value)).unwrap().0;
+        assert_eq!(read(serde_json::json!({ "Weather": { "sky": "clear" } })), None);
+        assert_eq!(read(serde_json::json!({ "Progress": { "request_id": 1, "step": { "new": 1 } } })), None);
+        assert_eq!(
+            read(serde_json::json!({ "Done": { "request_id": 2, "state": "a new shape" } })),
+            Some(ServerMsg::Done { request_id: 2, state: None, id: None })
+        );
+        let failed = |message: &str| {
+            Some(ServerMsg::Failed { request_id: 3, error: MutationError::Backend { message: message.into() } })
+        };
+        assert_eq!(
+            read(serde_json::json!({ "Failed": { "request_id": 3, "error": { "Locked": { "message": "It's locked." } } } })),
+            failed("It's locked.")
+        );
+        assert_eq!(read(serde_json::json!({ "Failed": { "request_id": 3, "error": "Locked" } })), failed(UNKNOWN_ANSWER));
+        // An answer in a shape of its own ends the wait for it.
+        assert_eq!(read(serde_json::json!({ "Picture": { "request_id": 3 } })), failed(UNKNOWN_ANSWER));
+    }
+
+    #[test]
+    fn a_broken_stream_is_still_an_error() {
+        let mut broken = raw(serde_json::json!("x"));
+        broken[LEN_PREFIX] = b'{';
+        assert!(matches!(decode_client(&broken), Err(ProtoError::Json(_))), "{:?}", decode_client(&broken));
+        assert!(decode_server(&broken).is_err());
+        assert!(matches!(decode_client(&broken[..3]), Err(ProtoError::Incomplete { .. })));
+    }
 
     #[test]
     fn round_trips_a_mutate_request() {

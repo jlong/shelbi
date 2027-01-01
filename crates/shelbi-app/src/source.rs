@@ -30,6 +30,7 @@
 //! caller showed the error as text, and text crosses a wire as it is.
 
 pub mod answers;
+pub mod lenient;
 pub mod remote;
 pub mod wire;
 
@@ -406,6 +407,16 @@ impl ProjectLink {
         shelbi_client::ControlClient::over(reader, writer, shelbi_state::CLIENT_VERSION)
     }
 
+    /// Read a far daemon's reply to `request`. Parts this build doesn't know
+    /// are left out of one that is only shown ([`lenient`]).
+    fn read_reply(request: &crate::far::Request, body: serde_json::Value) -> serde_json::Result<crate::far::Reply> {
+        if !lenient::reads_loosely(request) {
+            return serde_json::from_value(body);
+        }
+        // The reply's own kind stays.
+        lenient::from_slice(&serde_json::to_vec(&body)?, 1)
+    }
+
     /// Run one request on a remote project's far daemon. One that is on its way
     /// out refuses new work, so wait and send it to the one that replaces it,
     /// over a fresh `control` stream each time.
@@ -419,6 +430,13 @@ impl ProjectLink {
 
     pub fn key(&self) -> &ProjectKey {
         &self.key
+    }
+
+    /// What a remote project's machine and this one have in common
+    /// ([`crate::launch::window`]); `None` for a project here, which has
+    /// everything.
+    pub fn agreement(&self) -> Option<Arc<crate::launch::window::WindowAgreement>> {
+        self.relay.as_ref()?.agreement()
     }
 
     /// The connector the project's terminal panes attach through.
@@ -581,6 +599,7 @@ impl ProjectLink {
         match &self.relay {
             None => crate::settings::store::save_here(&self.key.name, plan),
             Some(relay) => {
+                relay.allows(crate::launch::window::SETTINGS).map_err(WriteFailure::Failed)?;
                 let host = crate::remote_window::bare_host(relay.host()).to_string();
                 crate::settings::store::through_drain(
                     || Self::far_control(&**relay, &self.key.name).map_err(|e| WriteFailure::Failed(e.to_string())),
@@ -605,19 +624,20 @@ impl ProjectLink {
         project: &str,
         request: &crate::far::Request,
     ) -> Result<crate::far::Reply, String> {
+        relay.allows(crate::window_features::of_request(request))?;
         let host = relay.host().to_string();
-        let request = shelbi_proto::control::AppRequest {
+        let asked = shelbi_proto::control::AppRequest {
             request_id: 1,
             project: project.to_string(),
             body: serde_json::to_value(request).map_err(|e| e.to_string())?,
         };
         let body = Self::on_far_daemon(relay, project, |client| {
             client
-                .app_request(&request)
+                .app_request(&asked)
                 .map_err(|e| crate::exec_daemon::map_client_err(e).with_host(&host))
         })
         .map_err(|e| e.to_string())?;
-        serde_json::from_value(body).map_err(|e| format!("{host} answered something this build can't read: {e}"))
+        Self::read_reply(request, body).map_err(|e| format!("{host} answered something this build can't read: {e}"))
     }
 
     /// Run `talk` with a way to ask the far daemon one request after another
@@ -643,13 +663,14 @@ impl ProjectLink {
             |client| {
                 let mut request_id = 0;
                 talk(&mut |request| {
+                    relay.allows(crate::window_features::of_request(request)).map_err(ClientError::NotAgreed)?;
                     request_id += 1;
                     let body = client.app_request(&AppRequest {
                         request_id,
                         project: self.key.name.clone(),
                         body: serde_json::to_value(request).map_err(bad)?,
                     })?;
-                    serde_json::from_value(body).map_err(bad)
+                    Self::read_reply(request, body).map_err(bad)
                 })
             },
             |e| matches!(e, ClientError::Mutation(MutationError::ShuttingDown)),
@@ -732,11 +753,14 @@ impl ProjectLink {
         match &self.relay {
             None => crate::exec_daemon::write_state_with_progress(&self.key.name, write, progress)
                 .map_err(|e| e.to_string()),
-            Some(relay) => Self::on_far_daemon(&**relay, &self.key.name, |client| {
-                crate::exec_daemon::write_state_over_with_progress(client, &self.key.name, write.clone(), &mut *progress)
-                    .map_err(|e| e.with_host(relay.host()))
-            })
-            .map_err(|e| e.to_string()),
+            Some(relay) => {
+                relay.allows(crate::window_features::of_write(&write))?;
+                Self::on_far_daemon(&**relay, &self.key.name, |client| {
+                    crate::exec_daemon::write_state_over_with_progress(client, &self.key.name, write.clone(), &mut *progress)
+                        .map_err(|e| e.with_host(relay.host()))
+                })
+                .map_err(|e| e.to_string())
+            }
         }
     }
 }

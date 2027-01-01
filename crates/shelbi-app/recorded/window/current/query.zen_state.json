@@ -1,0 +1,12 @@
+{
+  "answer": {
+    "Ok": {
+      "answer": "zen_state",
+      "value": "off"
+    }
+  },
+  "query": {
+    "project": "far-project",
+    "query": "zen_state"
+  }
+}

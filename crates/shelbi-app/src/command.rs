@@ -528,6 +528,10 @@ pub struct CommandModel {
     /// with the reason as its subtitle ([`CommandModel::unavailable`]): a
     /// menu draws them disabled and the client refuses them with that line.
     pub remote_host: Option<String>,
+    /// What that machine and this one have in common, so a command one of them
+    /// lacks is disabled with the reason. `None` for a local window, and until
+    /// a remote one's machine has said.
+    pub remote_agreement: Option<std::sync::Arc<crate::launch::window::WindowAgreement>>,
     /// The open projects other than the current one (a desktop window's
     /// other tabs; the TUI's other open projects): what Close All Other
     /// Projects closes. Empty hides the command.
@@ -581,7 +585,7 @@ impl CommandModel {
     /// ([`crate::remote_window::command_unavailable`]).
     pub fn unavailable(&self, kind: &CommandKind) -> Option<String> {
         let host = self.remote_host.as_deref()?;
-        crate::remote_window::command_unavailable(kind, host)
+        crate::remote_window::command_unavailable(kind, host, self.remote_agreement.as_deref())
     }
 }
 
@@ -1436,6 +1440,7 @@ mod tests {
             launch_screen: true,
             remote_connect: true,
             remote_host: None,
+            remote_agreement: None,
             open_others: vec![ProjectItem {
                 slug: "beta".into(),
                 label: "Beta".into(),

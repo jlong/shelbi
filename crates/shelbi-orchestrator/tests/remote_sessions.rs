@@ -837,11 +837,11 @@ fn a_far_upgrade_while_away_refuses_the_reconnect_and_offers_reopen() {
     far.drop_channels();
     read_to_end(&events);
     drop(pane);
-    remote.set_far_version(HOST, "0.0.2", Some(shelbi_app::launch::NativeCapability::current()));
+    remote.set_far_version(HOST, "0.0.2", None);
     match connector.connect(PROJECT, &SessionRef::Orchestrator) {
         Err(ConnectFailure::Message(message)) => {
             assert!(message.starts_with("Shelbi on devbox is now 0.0.2 and "), "{message}");
-            assert!(message.ends_with("Reopen to continue in its terminal view."), "{message}");
+            assert!(message.ends_with("or reopen to continue in its terminal view."), "{message}");
         }
         Err(other) => panic!("expected the refusal, got {other:?}"),
         Ok(_) => panic!("a changed host was reconnected"),
@@ -854,10 +854,99 @@ fn a_far_upgrade_while_away_refuses_the_reconnect_and_offers_reopen() {
     assert_eq!(link.opens(), 1, "nothing is sent to a daemon that may reject it");
 
     // Back on this build (say both were updated), the next attempt gets through.
-    remote.set_far_version(HOST, env!("CARGO_PKG_VERSION"), Some(shelbi_app::launch::NativeCapability::current()));
+    remote.set_far_version(HOST, env!("CARGO_PKG_VERSION"), Some(shelbi_app::launch::window::current()));
     let (_pane, events) = attach(&connector, &SessionRef::Orchestrator);
     read_until(&events, "orch ready");
     assert_eq!(connector.refusal(), None);
+}
+
+/// One connection to a far daemon of another release: its own protocol number,
+/// and a message of a kind this build has no name for before each answer.
+fn serve_another_release(listener: &UnixListener, version: &str, protocol: u32) -> ClientMsg {
+    let mut stream = accept_within(listener, TEST_WAIT).unwrap();
+    let mut buf = Vec::new();
+    assert!(matches!(read_msg(&mut stream, &mut buf), ClientMsg::Hello { .. }));
+    let hello = ServerMsg::Hello { protocol, daemon_version: version.to_string() };
+    stream.write_all(&control::encode(&hello).unwrap()).unwrap();
+    let request = read_msg(&mut stream, &mut buf);
+    let ClientMsg::WriteState(write) = &request else { panic!("unexpected {request:?}") };
+    let odd = serde_json::json!({ "Weather": { "sky": "clear" } });
+    stream.write_all(&control::encode(&odd).unwrap()).unwrap();
+    let done = ServerMsg::Done { request_id: write.request_id, state: None, id: None };
+    stream.write_all(&control::encode(&done).unwrap()).unwrap();
+    request
+}
+
+/// The window and the machine on two releases that share what a window needs,
+/// with each of them the older one in turn: the listing says it opens in full,
+/// its terminal, its reads and its writes all work, and what only one of them
+/// has is refused in place, naming the machine to update.
+#[test]
+fn two_releases_that_share_what_a_window_needs_work_in_full_either_way_round() {
+    use shelbi_app::launch::window::{self, WindowFeature};
+    use shelbi_app::source::remote::RemoteSource;
+    use shelbi_app::source::ProjectSource;
+
+    let without_panes: Vec<WindowFeature> = window::current().into_iter().filter(|f| f.name() != window::PANES).collect();
+    let mut with_more = window::current();
+    with_more.push(
+        serde_json::from_value(serde_json::json!({ "name": "window.weather", "title": "the weather" })).unwrap(),
+    );
+    let here = if cfg!(target_os = "macos") { "this Mac" } else { "this computer" };
+    let cases = [
+        // The machine is the older one: no panes yet.
+        ("0.0.1", CONTROL_PROTOCOL_VERSION - 1, without_panes, "Update Shelbi on devbox to use split panes and shells in this window.".to_string()),
+        // The window is the older one: it has never heard of the weather.
+        ("99.0.0", CONTROL_PROTOCOL_VERSION + 1, with_more, format!("Update Shelbi on {here} to use the weather in this window.")),
+    ];
+    for (version, protocol, features, notice) in cases {
+        let mut far = Far::new();
+        let control = far.control_socket();
+        far.start("demo/orch", "printf 'orch ready\\n'; exec cat");
+        // A query this far side doesn't know is refused; the rest answer, with
+        // a field no one here has read before.
+        far.query = Some(Arc::new(|payload: &[u8], reply: &mut dyn FnMut(Vec<u8>)| {
+            let request: serde_json::Value = serde_json::from_slice(payload).unwrap();
+            let result = match request["query"]["query"].as_str() {
+                Some("project_exists") => serde_json::json!({ "Ok": { "answer": "project_exists", "value": true, "since": 1 } }),
+                _ => serde_json::json!({ "Err": { "error": "unsupported", "message": "unknown variant" } }),
+            };
+            reply(serde_json::to_vec(&serde_json::json!({ "id": request["id"], "result": result, "took_ms": 2 })).unwrap());
+        }));
+        let remote = healthy();
+        remote.set_far_version(HOST, version, Some(features));
+        let agreement = remote.listing(HOST).unwrap().window_decision(HOST).agreement();
+        let agreement = agreement.unwrap_or_else(|| panic!("{version} opens in full"));
+        assert_eq!(agreement.notice(), Some(notice), "{version}");
+
+        let link = far.link();
+        link.agree(agreement);
+        link.connect(&|| Ok(())).unwrap();
+        let connector = Arc::new(RemoteSessionConnector::new(link.clone(), session(), remote.clone()));
+        let (_pane, events) = attach(&*connector, &SessionRef::Orchestrator);
+        read_until(&events, "orch ready");
+
+        let source = RemoteSource::new(PROJECT, link.clone());
+        assert!(source.project_exists(), "{version}: a known read answers");
+        assert!(source.sidebar().is_none(), "{version}: an unknown one costs only itself");
+        assert!(source.project_exists(), "{version}: and the next still answers");
+
+        let served = std::thread::spawn(move || serve_another_release(&control, version, protocol));
+        let project = ProjectLink::remote(PROJECT, link.clone(), connector);
+        project.write_state(StateWrite::RequestRelaunch { pane: RelaunchPane::Orchestrator }).unwrap();
+        assert!(matches!(served.join().unwrap(), ClientMsg::WriteState(_)), "{version}");
+
+        let panes = link.open_service(shelbi_proto::RelayService::Pane { project: PROJECT.into() });
+        match version {
+            "0.0.1" => {
+                let Err(shelbi_client::ClientError::NotAgreed(why)) = panes.map(drop) else {
+                    panic!("{version}: no panes there");
+                };
+                assert!(why.ends_with("Update Shelbi on devbox to use it."), "{why}");
+            }
+            _ => assert!(!matches!(panes.map(drop), Err(shelbi_client::ClientError::NotAgreed(_))), "{version}"),
+        }
+    }
 }
 
 // --- two hops: a workspace on another of the far project's machines --------

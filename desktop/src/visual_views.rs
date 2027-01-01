@@ -533,6 +533,7 @@ pub fn run(out: PathBuf) -> ! {
             open_tabs: None,
             open_selected: None,
             native: Some(shelbi_app::launch::NativeCapability::current()),
+            features: None,
             binary: None,
         };
         let err = |e: MachineError| MachineStatus::Error(e);
@@ -580,7 +581,12 @@ pub fn run(out: PathBuf) -> ! {
             (
                 "changed",
                 err(MachineError::Changed {
-                    notice: shelbi_app::remote_window::changed_notice(host, "0.13.0", "0.13.1"),
+                    notice: shelbi_app::remote_window::changed_notice(
+                        host,
+                        "0.13.1",
+                        "0.13.0",
+                        shelbi_app::launch::window::Update::There,
+                    ),
                 }),
                 None,
                 false,

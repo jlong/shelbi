@@ -887,7 +887,7 @@ mod tests {
             MachineError::HostKey,
             MachineError::NoShelbi,
             MachineError::NotNative {
-                notice: "Shelbi on devbox is 0.12.1, and this machine has 0.13.0. Update them to the same version."
+                notice: "Shelbi on devbox is 0.12.1, and this machine has 0.13.0. Update Shelbi on devbox."
                     .into(),
             },
             MachineError::DaemonStopped,
@@ -938,17 +938,19 @@ mod tests {
 
     #[test]
     fn a_host_that_is_not_native_reads_its_decision() {
-        use crate::launch::ssh::FallbackReason;
+        use crate::launch::window::Refusal;
         let fallback = WindowDecision::Fallback {
             local: "0.13.0".into(),
             remote: "0.12.1".into(),
-            why: FallbackReason::Version,
+            why: Refusal::TooOld,
         };
         let Some(MachineError::NotNative { notice }) = MachineError::from_decision(&fallback, "jlong@devbox") else {
             panic!("a fallback is NotNative");
         };
         assert!(notice.starts_with("Shelbi on devbox is 0.12.1"), "{notice}");
-        assert_eq!(MachineError::from_decision(&WindowDecision::Native, "devbox"), None);
+        use crate::launch::{FakeRemote, RemoteConnector};
+        let same = FakeRemote::new().with_host("devbox", "jlong", &[]).listing("devbox").unwrap();
+        assert_eq!(MachineError::from_decision(&same.window_decision("devbox"), "devbox"), None);
 
         let clock = ManualClock::new();
         let mut life = MachineLife::new(clock.now());

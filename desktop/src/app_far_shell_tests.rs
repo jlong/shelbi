@@ -666,8 +666,7 @@ fn reopen_brings_a_changed_machines_shells_back(cx: &mut TestAppContext) {
     let clock = watch_with_clock(cx);
     let id = open_one(cx, h);
     let names = rig.panes().names();
-    let native = Some(shelbi_app::launch::NativeCapability::current());
-    rig.far.remote.set_far_version(HOST, "0.0.2", native);
+    rig.far.remote.set_far_version(HOST, "0.0.2", None);
     rig.far.cut_link();
     rig.far.restore_link();
     settle(cx, "the change", |cx| {
@@ -678,8 +677,8 @@ fn reopen_brings_a_changed_machines_shells_back(cx: &mut TestAppContext) {
     let screen = read(cx, h, |w, cx| w.machine_screen(cx)).expect("the machine screen");
     assert_eq!(screen.action, Some(boot_view::MachineAction::Reopen));
     // It's the same Shelbi as this one again.
-    let native = shelbi_app::launch::NativeCapability::current();
-    rig.far.remote.set_far_version(HOST, env!("CARGO_PKG_VERSION"), Some(native));
+    let features = shelbi_app::launch::window::current();
+    rig.far.remote.set_far_version(HOST, env!("CARGO_PKG_VERSION"), Some(features));
     click(cx, h, "machine-screen-action");
     // Its pane gave up on the changed Shelbi, and says so until it's let go.
     settle(cx, "the pane let go", |cx| card(cx, h, &id).is_none());

@@ -340,7 +340,7 @@ impl ConnectFlow {
         if !self.keep_found(host, listing.user.clone(), sessions) {
             return None;
         }
-        let decision = listing.window_decision();
+        let decision = listing.window_decision(host);
         if !decision.is_native() {
             return self.open_one(decision.notice(host));
         }

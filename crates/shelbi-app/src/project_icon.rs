@@ -364,8 +364,7 @@ pub struct Found {
 }
 
 fn stamp(path: &Path) -> Option<FileStamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some(FileStamp { size: meta.len(), modified: meta.modified().ok() })
+    Some(FileStamp::of(&std::fs::metadata(path).ok()?))
 }
 
 /// Look at the icon of `project`, on this machine: `None` while everything it

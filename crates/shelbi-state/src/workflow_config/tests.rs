@@ -1827,3 +1827,38 @@ fn review_serve_setup_saves_without_clobbering_a_custom_recipe() {
         Err(SaveError::NoReviewWorkflow)
     ));
 }
+
+/// A newer Shelbi wrote views, and keys in the docs and changelog blocks, that
+/// this one has no name for. Saving from this one changes what was changed and
+/// leaves the rest.
+#[test]
+fn a_save_keeps_what_a_newer_shelbi_wrote_in_the_project_file() {
+    use shelbi_core::{ChangelogConfig, DocsConfig, NavView};
+    let home = Home::new();
+    let file = home.projects.join(format!("{PROJECT}.yaml"));
+    let newer = "nav: [orchestrator, timeline, issues, docs]\n\
+                 nav_order: [timeline, orchestrator, issues, docs, changelog, jobs]\n\
+                 docs:\n  source: branch\n  search: semantic\n\
+                 changelog:\n  source: branch\n  channels:\n  - beta\n";
+    fs::write(&file, home.project_yaml() + newer).unwrap();
+
+    let views = |key: &str| -> Vec<String> {
+        let yaml: yaml_serde::Value = yaml_serde::from_str(&home.project_yaml()).unwrap();
+        yaml_serde::from_value(yaml[key].clone()).unwrap()
+    };
+    save(&load().set_nav(&[NavView::Orchestrator, NavView::Docs]));
+    assert_eq!(views("nav"), ["orchestrator", "timeline", "docs"], "Issues went, and only Issues");
+    let moved = load().nav_config().moved(NavView::Docs, -1).unwrap();
+    save(&load().set_nav_config(moved));
+    assert_eq!(views("nav_order")[0], "timeline", "{}", home.project_yaml());
+
+    let docs = DocsConfig { branch: Some("handbook".into()), ..load().docs().cloned().unwrap() };
+    save(&load().set_docs(Some(docs)).unwrap());
+    let changelog = ChangelogConfig { branch: Some("news".into()), ..load().changelog().cloned().unwrap() };
+    save(&load().set_changelog(Some(changelog)).unwrap());
+    let yaml: yaml_serde::Value = yaml_serde::from_str(&home.project_yaml()).unwrap();
+    assert_eq!(yaml["docs"]["branch"].as_str(), Some("handbook"));
+    assert_eq!(yaml["docs"]["search"].as_str(), Some("semantic"), "{}", home.project_yaml());
+    assert_eq!(yaml["changelog"]["branch"].as_str(), Some("news"));
+    assert_eq!(yaml["changelog"]["channels"][0].as_str(), Some("beta"), "{}", home.project_yaml());
+}

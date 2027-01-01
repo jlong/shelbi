@@ -1,0 +1,16 @@
+{
+  "answer": {
+    "Ok": {
+      "answer": "project_git",
+      "value": {
+        "base_branch": "main",
+        "branch": "{{github_user}}/{{id}}",
+        "merge_strategy": "squash"
+      }
+    }
+  },
+  "query": {
+    "project": "far-project",
+    "query": "project_git"
+  }
+}

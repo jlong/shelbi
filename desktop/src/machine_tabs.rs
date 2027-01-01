@@ -154,6 +154,7 @@ mod tests {
             open_tabs: None,
             open_selected: None,
             native: None,
+            features: None,
             binary: None,
         }
     }

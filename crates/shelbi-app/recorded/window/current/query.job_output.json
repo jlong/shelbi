@@ -1,0 +1,15 @@
+{
+  "answer": {
+    "Ok": {
+      "answer": "job_output",
+      "value": {
+        "saved": "ajIgcHJpbnRlZCB0aGlzDQo="
+      }
+    }
+  },
+  "query": {
+    "job": "j2",
+    "project": "far-project",
+    "query": "job_output"
+  }
+}

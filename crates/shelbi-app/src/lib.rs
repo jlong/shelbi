@@ -158,6 +158,7 @@ pub mod docs_outline;
 pub mod docs_sub;
 pub mod docs_tree;
 pub mod docs_tree_edit;
+pub mod window_features;
 pub mod wire;
 pub mod workspace_panel;
 pub mod zen;

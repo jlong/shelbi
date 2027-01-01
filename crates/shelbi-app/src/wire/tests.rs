@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use shelbi_core::{Column, MachineKind, ProjectStatus, ProjectStatuses, Reachability, StatusCategory};
 use shelbi_state::awareness::{JobPlace, JobStarter};
-use shelbi_state::changelog::{AttachmentKind, ChangelogStamp, Link};
+use shelbi_state::changelog::{AttachmentKind, Link};
 use shelbi_state::machine_state::MachineRecord;
 use shelbi_state::{IssueFile, OwnershipGate, WorkspaceState, ZenModeState};
 
@@ -27,6 +27,7 @@ use crate::exec::EditTarget;
 use crate::nav::View;
 use crate::overlay::palette_search::{IssueDoc, SearchCorpus};
 use crate::settings::summary::ProjectSummary;
+use crate::source::wire::Query;
 use crate::view::{
     MachineRow, MachineWorkspace, MachinesModel, NavItem, ReviewRow, ReviewSlot, ReviewState,
     RunningJob, RunningSim, SidebarModel, SlotAssignment, WorkspaceBadge, WorkspaceRow,
@@ -793,17 +794,17 @@ fn shelbi_app_release() -> crate::changelog::Release {
 #[test]
 fn changelog_data_round_trips() {
     let (entry, entry_json) = changelog_entry();
+    // A time to the nanosecond, as a hub on Linux or a Mac sends.
+    let stamp = json!({
+        "entries": 4,
+        "modified": { "secs_since_epoch": 1_793_000_000u64, "nanos_since_epoch": 162_658_395 }
+    });
     let data = ChangelogData {
         project: "shelbi".into(),
         entries: vec![entry],
         skipped: 1,
         error: Some("unreadable entry".into()),
-        stamp: ChangelogStamp {
-            entries: 4,
-            // 500ns: Windows keeps SystemTime in 100ns ticks.
-            modified: Some(UNIX_EPOCH + Duration::new(1_793_000_000, 500)),
-            not_set_up: false,
-        },
+        stamp: serde_json::from_value(stamp.clone()).unwrap(),
         releases: vec![shelbi_app_release()],
         releases_error: Some("releases.label: unknown placeholder".into()),
         not_set_up: false,
@@ -815,10 +816,7 @@ fn changelog_data_round_trips() {
             "entries": [entry_json],
             "skipped": 1,
             "error": "unreadable entry",
-            "stamp": {
-                "entries": 4,
-                "modified": { "secs_since_epoch": 1_793_000_000u64, "nanos_since_epoch": 500 }
-            },
+            "stamp": stamp,
             "releases": [{
                 "tag": "v0.14.0",
                 "label": "v0.14.0",
@@ -827,6 +825,10 @@ fn changelog_data_round_trips() {
             "releases_error": "releases.label: unknown placeholder"
         }),
     );
+    // The next read gives the stamp back as it came, or the hub would send the
+    // whole changelog every time.
+    let next = Query::Changelog { project: "shelbi".into(), unless: Some(data.stamp) };
+    assert_eq!(serde_json::to_value(next).unwrap()["unless"], stamp);
     // A project with no releases sends neither key.
     let bare = ChangelogData {
         releases: vec![],

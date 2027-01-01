@@ -2353,7 +2353,7 @@ fn the_changelog_page_offers_to_move_the_entries_to_a_new_place(cx: &mut TestApp
     let ask: shelbi_app::changelog_storage::Ask = std::sync::Arc::new(move |req: StorageRequest| {
         log.lock().unwrap().push(req.clone());
         let mut st = st.lock().unwrap();
-        if let StorageRequest::Configure { config, move_entries } = req {
+        if let StorageRequest::Configure { config, move_entries, .. } = req {
             st.moved = move_entries.then_some(st.entries);
             if !move_entries {
                 st.entries = 0;
@@ -2401,7 +2401,8 @@ fn the_changelog_page_offers_to_move_the_entries_to_a_new_place(cx: &mut TestApp
                 branch: Some("docs/changelog".into()),
                 path: None
             },
-            move_entries: true
+            move_entries: true,
+            shown: None, // no block yet
         })
     );
     assert!(s.drawn("changelog-storage-notice"), "it says what moved");

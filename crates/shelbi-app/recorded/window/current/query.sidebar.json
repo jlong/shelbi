@@ -1,0 +1,74 @@
+{
+  "answer": {
+    "Ok": {
+      "answer": "sidebar",
+      "value": {
+        "active_jobs": 1,
+        "board_banner": null,
+        "board_loading": false,
+        "collapsed_machines": [],
+        "config_error": null,
+        "daemon_version_line": "daemon not running · cli 0.18.0",
+        "daemon_version_mismatch": false,
+        "nav": [
+          {
+            "label": "Orchestrator",
+            "view": {
+              "session": "orch"
+            }
+          },
+          {
+            "label": "Issues",
+            "view": "issues"
+          },
+          {
+            "label": "Documentation",
+            "view": "docs"
+          },
+          {
+            "label": "Changelog",
+            "view": "changelog"
+          }
+        ],
+        "orchestrator_status": null,
+        "project_label": "My project",
+        "reviews": [
+          {
+            "branch": "jlong/t-1",
+            "location": null,
+            "number": null,
+            "state": "pending",
+            "task_id": "t-1",
+            "title": "Far issue t-1",
+            "workspace": null
+          }
+        ],
+        "running_jobs": [
+          {
+            "id": "j1",
+            "label": "build",
+            "started_in": "orchestrator"
+          }
+        ],
+        "session_lost": null,
+        "status_line": "",
+        "unread_errors": 1,
+        "workspaces": [
+          {
+            "agent": null,
+            "badge": "idle",
+            "current_task": null,
+            "is_remote": false,
+            "machine": "hub",
+            "name": "alpha"
+          }
+        ],
+        "zen_mode": "off"
+      }
+    }
+  },
+  "query": {
+    "project": "far-project",
+    "query": "sidebar"
+  }
+}

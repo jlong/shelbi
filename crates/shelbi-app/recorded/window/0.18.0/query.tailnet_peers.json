@@ -1,0 +1,43 @@
+{
+  "answer": {
+    "Ok": {
+      "answer": "tailnet_peers",
+      "value": [
+        {
+          "added": false,
+          "alias": false,
+          "host": "100.64.0.3",
+          "last_seen": null,
+          "name": "devbox",
+          "os": "linux",
+          "state": "online",
+          "tagged": false
+        },
+        {
+          "added": false,
+          "alias": false,
+          "host": "100.64.0.2",
+          "last_seen": null,
+          "name": "mac2",
+          "os": "macOS",
+          "state": "online",
+          "tagged": false
+        },
+        {
+          "added": false,
+          "alias": false,
+          "host": "100.64.0.4",
+          "last_seen": "2027-01-01T00:00:00Z",
+          "name": "ohmacky",
+          "os": "linux",
+          "state": "offline",
+          "tagged": false
+        }
+      ]
+    }
+  },
+  "query": {
+    "project": "far-project",
+    "query": "tailnet_peers"
+  }
+}

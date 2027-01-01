@@ -82,7 +82,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use chrono::{
     DateTime, FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc,
@@ -90,7 +89,7 @@ use chrono::{
 use serde::{Deserialize, Serialize};
 use shelbi_core::{Error, Result};
 
-use crate::{atomic_write, config_project_dir, ensure_dir, expand_tilde_str};
+use crate::{atomic_write, config_project_dir, ensure_dir, expand_tilde_str, FileTime};
 
 /// The directory under a project's state root holding one file per entry.
 pub const CHANGELOG_DIR: &str = "changelog";
@@ -1042,7 +1041,7 @@ fn origin_from_config(config: &str) -> Option<String> {
 #[serde(default)]
 pub struct ChangelogStamp {
     pub entries: usize,
-    pub modified: Option<SystemTime>,
+    pub modified: Option<FileTime>,
     /// The project has no changelog yet ([`Storage::NotSetUp`]), so setting
     /// one up changes the stamp even when it starts empty.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -1066,7 +1065,7 @@ pub fn changelog_stamp(project: &str) -> ChangelogStamp {
 pub fn changelog_stamp_in(dir: &Path) -> ChangelogStamp {
     let mut stamp = ChangelogStamp {
         entries: 0,
-        modified: fs::metadata(dir).and_then(|m| m.modified()).ok(),
+        modified: fs::metadata(dir).ok().and_then(|m| FileTime::modified(&m)),
         not_set_up: false,
     };
     let Ok(rd) = fs::read_dir(dir) else {
@@ -1077,8 +1076,8 @@ pub fn changelog_stamp_in(dir: &Path) -> ChangelogStamp {
             continue;
         }
         stamp.entries += 1;
-        if let Ok(m) = entry.metadata().and_then(|m| m.modified()) {
-            stamp.modified = stamp.modified.max(Some(m));
+        if let Ok(meta) = entry.metadata() {
+            stamp.modified = stamp.modified.max(FileTime::modified(&meta));
         }
     }
     stamp

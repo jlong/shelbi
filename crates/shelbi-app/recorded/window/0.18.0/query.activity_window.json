@@ -1,0 +1,53 @@
+{
+  "answer": {
+    "Ok": {
+      "answer": "activity_window",
+      "value": {
+        "data": {
+          "events": [
+            {
+              "workspace": {
+                "name": "alpha",
+                "new": "working",
+                "prev": null,
+                "project": "far-project",
+                "raw": "2026-11-02T10:00:00Z project=far-project workspace=alpha task=t-1 -> working",
+                "ts": "2027-01-01T00:00:00Z"
+              }
+            },
+            {
+              "workspace": {
+                "name": "alpha",
+                "new": "awaiting_input",
+                "prev": null,
+                "project": "far-project",
+                "raw": "2026-11-02T10:05:00Z project=far-project workspace=alpha task=t-1 -> awaiting_input",
+                "ts": "2027-01-01T00:00:00Z"
+              }
+            },
+            {
+              "unknown": {
+                "raw": "2026-11-02T10:06:00Z project=other workspace=beta note=elsewhere",
+                "ts": "2027-01-01T00:00:00Z"
+              }
+            }
+          ],
+          "has_older": false,
+          "status": null,
+          "task_cache": {},
+          "window": 50
+        },
+        "info": {
+          "label": "My project",
+          "reviewers": []
+        },
+        "more_titles": false
+      }
+    }
+  },
+  "query": {
+    "project": "far-project",
+    "query": "activity_window",
+    "window": 50
+  }
+}

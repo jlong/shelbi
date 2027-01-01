@@ -88,4 +88,10 @@ pub enum ClientError {
     /// asked it nothing.
     #[error("the remote relay speaks protocol {version}, which can't show simulators; update Shelbi there")]
     RelaySimulatorsUnsupported { version: u16 },
+
+    /// The two machines didn't agree on the feature this needs, so the far one
+    /// wasn't asked. Carries the sentence for the user, which names the
+    /// machine and the side to update.
+    #[error("{0}")]
+    NotAgreed(String),
 }

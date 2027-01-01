@@ -47,6 +47,8 @@ use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
+use shelbi_remote_api::window::{self, Refusal, Side, Update, WindowAgreement, WindowFeature};
+use shelbi_remote_api::Missing;
 use shelbi_ssh::failure::tailscale_line;
 use shelbi_ssh::{approval_of, connection_opts, has_tailscale_server, AT_INFO};
 use shelbi_state::tailnet::ssh::{in_force, wrong_tailnet_key};
@@ -193,7 +195,8 @@ pub struct RemoteProject {
 /// The protocols a host's Shelbi speaks for a native remote window (one that
 /// reads, commands and streams the far project over a [`relay_command`]
 /// link instead of running the far TUI in a terminal). Advertised in the
-/// [`RemoteListing`] so a client knows before it tries.
+/// [`RemoteListing`] for clients up to 0.18, which open natively only on an
+/// exact match. Since then [`RemoteListing::features`] decides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeCapability {
     /// The relay channel protocol (`shelbi_proto::RELAY_PROTOCOL_VERSION`).
@@ -254,12 +257,18 @@ pub struct RemoteListing {
     /// [`Self::open_tabs`].
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "readable_tab")]
     pub open_selected: Option<RemoteTab>,
-    /// The protocols this Shelbi speaks for a native remote window. `None`
-    /// from a host that predates it (its listing has no `native`), which
-    /// then opens in the terminal view. Additive, so [`REMOTE_PROTOCOL`] is
-    /// unchanged: an older client ignores the field.
+    /// The protocols this Shelbi speaks for a native remote window, which a
+    /// client up to 0.18 compares with its own. Nothing reads it since:
+    /// [`Self::features`] says it. Additive, as is that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<NativeCapability>,
+    /// What this Shelbi has for a remote window, each with whether its own
+    /// windows need it ([`shelbi_remote_api::window`]): both machines' lists
+    /// decide whether a project here opens in full there
+    /// ([`Self::window_decision`]). `None` from a host that predates it, which
+    /// opens in the terminal view.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "readable_features")]
+    pub features: Option<Vec<WindowFeature>>,
     /// Where the far `shelbi` is, as the probe that read this listing found
     /// it (never in the listing itself): whether Shelbi may update it
     /// ([`Self::setup`]).
@@ -301,6 +310,10 @@ fn readable<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<V
 }
 
 fn readable_tabs<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Vec<RemoteTab>>, D::Error> {
+    readable(from).map(Some)
+}
+
+fn readable_features<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Vec<WindowFeature>>, D::Error> {
     readable(from).map(Some)
 }
 
@@ -357,6 +370,7 @@ impl RemoteListing {
             open_selected,
             shells,
             native: Some(NativeCapability::current()),
+            features: Some(window::current()),
             binary: None,
         })
     }
@@ -396,80 +410,117 @@ fn running_shells(mut shells: Vec<RemoteShell>) -> Vec<RemoteShell> {
 }
 
 /// Whether a project on a remote host opens in a native window (sidebar,
-/// board and views read over the relay link) or in today's terminal view
-/// (the far TUI over `ssh -t`). [`RemoteListing::window_decision`] makes it.
+/// board and views read over the relay link) or in the terminal view (the far
+/// TUI over `ssh -t`). [`RemoteListing::window_decision`] makes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowDecision {
-    /// Both sides run the same Shelbi and speak the same protocols.
-    Native,
+    /// Both sides have what a window can't do without. What else the window
+    /// may use, and what it opens without, is the agreement's to say.
+    Native(Box<WindowAgreement>),
     /// Open the terminal view, saying why.
     Fallback {
         /// This build's version.
         local: String,
         /// The far Shelbi's version, from its listing.
         remote: String,
-        why: FallbackReason,
+        why: Refusal,
     },
 }
 
-/// Why a remote project opens in the terminal view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FallbackReason {
-    /// The far Shelbi predates the native window (its listing has no
-    /// `native`).
-    NoNative,
-    /// Its relay, control or query protocol differs from this build's.
-    Protocol,
-    /// Its version isn't exactly this build's.
-    Version,
+/// What this machine is called in a sentence.
+pub fn this_machine() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "this Mac"
+    } else {
+        "this computer"
+    }
+}
+
+/// Which machine to update for the full window.
+fn update_line(why: &Refusal, host: &str) -> String {
+    match why.update() {
+        Update::Here => format!("Update Shelbi on {} to get the full window.", this_machine()),
+        Update::There => format!("Update Shelbi on {host} to get the full window."),
+    }
 }
 
 impl WindowDecision {
     pub fn is_native(&self) -> bool {
-        matches!(self, WindowDecision::Native)
+        matches!(self, WindowDecision::Native(_))
     }
 
-    /// The one line a fallback window shows about why, naming both
-    /// versions; `None` for a native window.
+    /// What the two sides agreed on, for a native window.
+    pub fn agreement(self) -> Option<WindowAgreement> {
+        match self {
+            WindowDecision::Native(agreement) => Some(*agreement),
+            WindowDecision::Fallback { .. } => None,
+        }
+    }
+
+    /// The machine to update for the full window, when that would help.
+    pub fn update(&self) -> Option<Update> {
+        match self {
+            WindowDecision::Native(_)
+            | WindowDecision::Fallback { why: Refusal::Needs { reason: Missing::TurnedOff | Missing::NotAllowed | Missing::Unsettled | Missing::Other, .. }, .. } => None,
+            WindowDecision::Fallback { why, .. } => Some(why.update()),
+        }
+    }
+
+    /// The one line a fallback window shows about why, naming both versions
+    /// and the side to update; `None` for a native window.
     pub fn notice(&self, host: &str) -> Option<String> {
-        let WindowDecision::Fallback { local, remote, .. } = self else {
+        let WindowDecision::Fallback { local, remote, why } = self else {
             return None;
         };
-        let here = if cfg!(target_os = "macos") { "this Mac" } else { "this computer" };
-        Some(if local == remote {
-            format!(
-                "Shelbi on {host} can't open a full window here, so it opens in its terminal view."
-            )
+        let here = this_machine();
+        let versions = if local == remote {
+            format!("Shelbi on {host} and {here} are both {local}")
         } else {
-            format!(
-                "Shelbi on {host} is {remote} and {here} has {local}, so it opens in its \
-                 terminal view. Update both to get the full window."
-            )
+            format!("Shelbi on {host} is {remote} and {here} has {local}")
+        };
+        Some(match why {
+            Refusal::TooOld => {
+                format!("{versions}, so it opens in its terminal view. {}", update_line(why, host))
+            }
+            Refusal::Needs { feature, reason: Missing::Unsupported, .. } => format!(
+                "{versions}, and they don't agree on {}, so it opens in its terminal view. {}",
+                feature.title,
+                update_line(why, host)
+            ),
+            // Not a matter of versions: nothing to update.
+            Refusal::Needs { feature, .. } => format!(
+                "Shelbi on {host} isn't offering {}, so it opens in its terminal view.",
+                feature.title
+            ),
         })
     }
 }
 
 impl RemoteListing {
-    /// Whether this listing's host opens natively for this build.
-    pub fn window_decision(&self) -> WindowDecision {
-        self.window_decision_for(env!("CARGO_PKG_VERSION"), NativeCapability::current())
+    /// Whether this listing's host opens natively for this build. `host` as
+    /// sentences call it.
+    pub fn window_decision(&self, host: &str) -> WindowDecision {
+        self.window_decision_for(host, env!("CARGO_PKG_VERSION"), window::current())
     }
 
     /// [`window_decision`](Self::window_decision) for a build of
-    /// `local_version` speaking `local`. Native only when the listing
-    /// advertises `native`, its relay, control and query protocols equal
-    /// `local`'s, and its version equals `local_version` exactly (the
-    /// maintainer's rule: no release-line leeway, a patch apart falls back).
-    pub fn window_decision_for(&self, local_version: &str, local: NativeCapability) -> WindowDecision {
-        let why = match self.native {
-            None => Some(FallbackReason::NoNative),
-            Some(far) if far != local => Some(FallbackReason::Protocol),
-            Some(_) if self.version != local_version => Some(FallbackReason::Version),
-            Some(_) => None,
+    /// `local_version` that has `features`. The two lists decide and the
+    /// versions never do ([`window::agree`]): native when each side has what
+    /// the other can't do without.
+    pub fn window_decision_for(&self, host: &str, local_version: &str, features: Vec<WindowFeature>) -> WindowDecision {
+        let here = Side {
+            machine: this_machine().to_string(),
+            shelbi_version: local_version.to_string(),
+            features: Some(features),
         };
-        match why {
-            None => WindowDecision::Native,
-            Some(why) => WindowDecision::Fallback {
+        let there = Side {
+            machine: crate::remote_window::bare_host(host).to_string(),
+            shelbi_version: self.version.clone(),
+            features: self.features.clone(),
+        };
+        match window::agree(&here, &there) {
+            Ok(agreement) => WindowDecision::Native(Box::new(agreement)),
+            Err(why) => WindowDecision::Fallback {
                 local: local_version.to_string(),
                 remote: self.version.clone(),
                 why,
@@ -927,7 +978,9 @@ pub fn parse_probe(host: &str, out: &SshOutput, local_version: &str) -> Result<R
     else {
         return Err(mismatch());
     };
-    if listing.protocol != REMOTE_PROTOCOL || !same_release_line(local_version, &listing.version) {
+    // Any version's listing is good for something: the full window when the
+    // features agree, else the terminal view, which runs the far Shelbi.
+    if listing.protocol != REMOTE_PROTOCOL {
         return Err(RemoteError::VersionMismatch {
             host: host.to_string(),
             local: local_version.to_string(),
@@ -1070,16 +1123,6 @@ fn version_of(line: &str) -> Option<String> {
         .filter(|v| v.chars().next().is_some_and(|c| c.is_ascii_digit()))
 }
 
-/// Whether two versions share `major.minor`, the rule Shelbi already holds
-/// remote machines to: patch releases talk to each other.
-pub fn same_release_line(a: &str, b: &str) -> bool {
-    fn line(v: &str) -> Option<(u64, u64)> {
-        let mut parts = v.trim().trim_start_matches('v').split(['.', '-', '+']);
-        Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
-    }
-    matches!((line(a), line(b)), (Some(x), Some(y)) if x == y)
-}
-
 fn last_line(text: &str) -> Option<&str> {
     text.lines().map(str::trim).rfind(|l| !l.is_empty())
 }
@@ -1156,6 +1199,7 @@ mod tests {
             open_tabs: None,
             open_selected: None,
             native: None,
+            features: None,
             binary: None,
         }
     }
@@ -1292,10 +1336,9 @@ mod tests {
                 update: false,
             }
         );
-        assert_eq!(
-            err("newer").to_string(),
-            "Shelbi on newer is 0.43.0, and this machine has 0.42.0. Update them to the same version."
-        );
+        // Another release answers: its projects open in the full window or in
+        // the terminal view, as its features say.
+        assert_eq!(remote.find_sessions("newer").unwrap().1.len(), 2);
     }
 
     #[test]
@@ -1308,15 +1351,16 @@ mod tests {
         let too_old = || answered("shelbi 0.41.9", "error: unrecognized subcommand 'remote'", 2);
         let error = |out| parse_probe("devbox", &out, "0.42.0").unwrap_err();
         assert_eq!(error(managed(too_old())).setup(), update);
-        assert_eq!(error(managed(ok_host("0.41.9", true))).setup(), update);
         assert_eq!(error(too_old()).setup(), None, "a package is its owner's to update");
-        assert_eq!(error(managed(ok_host("0.43.0", true))).setup(), None, "never a downgrade");
 
-        // A patch apart connects, and only the full window needs the update.
+        // One that lists its projects connects, and only the full window may
+        // need the update.
         let mut found = parse_probe("devbox", &managed(ok_host("0.0.1", true)), "0.0.2").unwrap().listing;
         assert_eq!(found.setup(), Some(SetupKind::Update { from: "0.0.1".into() }));
         found.version = env!("CARGO_PKG_VERSION").into();
         assert_eq!(found.setup(), None);
+        found.version = "999.0.0".into();
+        assert_eq!(found.setup(), None, "never a downgrade");
     }
 
     #[test]
@@ -1555,11 +1599,7 @@ mod tests {
     }
 
     #[test]
-    fn release_lines_match_on_major_minor() {
-        assert!(same_release_line("0.42.0", "0.42.7"));
-        assert!(same_release_line("v1.2.3", "1.2.0-rc.1"));
-        assert!(!same_release_line("0.42.0", "0.43.0"));
-        assert!(!same_release_line("0.42.0", "nonsense"));
+    fn the_version_line_reads() {
         assert_eq!(version_of("shelbi 0.42.1"), Some("0.42.1".into()));
         assert_eq!(version_of(""), None);
     }
@@ -1916,73 +1956,88 @@ mod tests {
         assert_eq!((read.open_selected, read.projects.len()), (None, 2));
     }
 
-    fn native_listing(version: &str, native: Option<NativeCapability>) -> RemoteListing {
+    fn native_listing(version: &str, features: Option<Vec<WindowFeature>>) -> RemoteListing {
         RemoteListing {
-            native,
+            features,
             ..listing(version, true)
         }
     }
 
-    #[test]
-    fn the_same_version_and_protocols_open_natively() {
-        let here = NativeCapability::current();
-        let far = native_listing("0.13.0", Some(here));
-        assert_eq!(far.window_decision_for("0.13.0", here), WindowDecision::Native);
-        assert!(far.window_decision_for("0.13.0", here).notice("devbox").is_none());
-        // This build against a listing of itself.
-        let me = native_listing(env!("CARGO_PKG_VERSION"), Some(here));
-        assert!(me.window_decision().is_native());
+    fn features_without(name: &str) -> Vec<WindowFeature> {
+        window::current().into_iter().filter(|f| f.name() != name).collect()
     }
 
     #[test]
-    fn a_different_patch_version_falls_back() {
-        let here = NativeCapability::current();
-        let far = native_listing("0.13.1", Some(here));
-        let decision = far.window_decision_for("0.13.0", here);
-        assert_eq!(
-            decision,
-            WindowDecision::Fallback {
-                local: "0.13.0".into(),
-                remote: "0.13.1".into(),
-                why: FallbackReason::Version,
-            }
-        );
-        let notice = decision.notice("devbox").unwrap();
-        assert!(notice.contains("devbox is 0.13.1"), "{notice}");
-        assert!(notice.contains("has 0.13.0"), "{notice}");
-        assert!(notice.contains("terminal view"), "{notice}");
-    }
-
-    #[test]
-    fn a_listing_without_native_falls_back() {
-        let here = NativeCapability::current();
-        let far = native_listing("0.13.0", None);
-        assert_eq!(
-            far.window_decision_for("0.13.0", here),
-            WindowDecision::Fallback {
-                local: "0.13.0".into(),
-                remote: "0.13.0".into(),
-                why: FallbackReason::NoNative,
-            }
-        );
-    }
-
-    #[test]
-    fn a_protocol_mismatch_falls_back_even_on_the_same_version() {
-        let here = NativeCapability::current();
-        let mismatches = [
-            NativeCapability { relay: here.relay + 1, ..here },
-            NativeCapability { control: here.control + 1, ..here },
-            NativeCapability { query: here.query + 1, ..here },
-        ];
-        for far in mismatches {
-            let decision = native_listing("0.13.0", Some(far)).window_decision_for("0.13.0", here);
-            assert!(
-                matches!(decision, WindowDecision::Fallback { why: FallbackReason::Protocol, .. }),
-                "{far:?}: {decision:?}"
-            );
-            assert!(decision.notice("devbox").unwrap().contains("terminal view"));
+    fn two_versions_with_the_needed_features_open_natively_either_way_round() {
+        // The far machine a patch ahead, a release behind, and the same.
+        for (far, here) in [("0.19.1", "0.19.0"), ("0.19.0", "0.20.0"), ("0.19.0", "0.19.0")] {
+            let decision =
+                native_listing(far, Some(window::current())).window_decision_for("devbox", here, window::current());
+            assert!(decision.is_native(), "{far} from {here}: {decision:?}");
+            assert_eq!(decision.notice("devbox"), None);
+            assert_eq!(decision.agreement().unwrap().notice(), None, "nothing is missing");
         }
+        // This build against a listing of itself.
+        assert!(native_listing(env!("CARGO_PKG_VERSION"), Some(window::current())).window_decision("devbox").is_native());
+    }
+
+    #[test]
+    fn an_optional_feature_missing_on_either_side_still_opens_natively() {
+        let far = native_listing("0.19.0", Some(features_without(window::DOCS)));
+        let agreed = far.window_decision_for("jlong@devbox", "0.20.0", window::current()).agreement().unwrap();
+        assert_eq!(agreed.notice().unwrap(), "Update Shelbi on devbox to use docs in this window.");
+        let far = native_listing("0.20.0", Some(window::current()));
+        let agreed = far.window_decision_for("devbox", "0.19.0", features_without(window::DOCS)).agreement().unwrap();
+        assert_eq!(
+            agreed.notice().unwrap(),
+            format!("Update Shelbi on {} to use docs in this window.", this_machine())
+        );
+    }
+
+    #[test]
+    fn a_missing_needed_feature_falls_back_and_names_the_side_to_update() {
+        let here = this_machine();
+        // The far side is the older one.
+        let far = native_listing("0.19.0", Some(features_without(window::SESSIONS)));
+        let notice = far.window_decision_for("devbox", "0.20.0", window::current()).notice("devbox").unwrap();
+        assert_eq!(
+            notice,
+            format!(
+                "Shelbi on devbox is 0.19.0 and {here} has 0.20.0, and they don't agree on showing its terminals, so \
+                 it opens in its terminal view. Update Shelbi on devbox to get the full window."
+            )
+        );
+        // This side is.
+        let far = native_listing("0.20.0", Some(window::current()));
+        let notice =
+            far.window_decision_for("devbox", "0.19.0", features_without(window::SESSIONS)).notice("devbox").unwrap();
+        assert!(notice.ends_with(&format!("Update Shelbi on {here} to get the full window.")), "{notice}");
+    }
+
+    #[test]
+    fn a_listing_with_no_features_is_too_old_for_the_full_window() {
+        let far = native_listing("0.18.0", None);
+        let decision = far.window_decision_for("devbox", "0.19.0", window::current());
+        assert!(matches!(decision, WindowDecision::Fallback { why: Refusal::TooOld, .. }), "{decision:?}");
+        assert_eq!(
+            decision.notice("devbox").unwrap(),
+            format!(
+                "Shelbi on devbox is 0.18.0 and {} has 0.19.0, so it opens in its terminal view. Update Shelbi on \
+                 devbox to get the full window.",
+                this_machine()
+            )
+        );
+    }
+
+    #[test]
+    fn a_newer_listing_s_odd_feature_costs_only_itself() {
+        let mut value = serde_json::to_value(native_listing("0.30.0", Some(window::current()))).unwrap();
+        let list = value["features"].as_array_mut().unwrap();
+        list.push(serde_json::json!({ "name": { "was": "a string" } }));
+        list.push(serde_json::json!({ "name": "window.maps", "title": "maps", "since": "0.30.0" }));
+        let read: RemoteListing = serde_json::from_value(value).unwrap();
+        assert_eq!(read.features.as_ref().unwrap().len(), window::current().len() + 1);
+        assert!(read.window_decision("devbox").is_native());
     }
 
     #[test]

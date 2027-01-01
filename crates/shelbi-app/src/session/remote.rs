@@ -141,7 +141,7 @@ impl RemoteSessionConnector {
         }
         let opened = self
             .link
-            .connect(&|| crate::remote_window::reconnect_check(self.remote.as_ref(), &self.session));
+            .connect(&|| crate::remote_window::reconnect_check(self.remote.as_ref(), &self.session, &self.link));
         let mut refusal = self.refusal.lock().unwrap_or_else(|p| p.into_inner());
         match opened {
             Ok(link) => {
@@ -518,6 +518,7 @@ fn pane_open_error(link: &dyn RelayLink, error: ClientError) -> RemotePaneError 
         ClientError::RelayPanesUnsupported { .. } | ClientError::RelayServicesUnsupported { .. } => {
             RemotePaneError::Unsupported { host: host.to_string() }
         }
+        ClientError::NotAgreed(why) => RemotePaneError::Failed(why),
         other => RemotePaneError::Failed(format!("{host}: {other}")),
     }
 }

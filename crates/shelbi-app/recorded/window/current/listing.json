@@ -1,0 +1,98 @@
+{
+  "binary": "/home/recorded/.shelbi/bin/shelbi",
+  "daemon_running": false,
+  "features": [
+    {
+      "name": "window.read",
+      "needed": true,
+      "title": "reading the project"
+    },
+    {
+      "name": "window.command",
+      "needed": true,
+      "title": "sending it commands"
+    },
+    {
+      "name": "window.changes",
+      "needed": true,
+      "title": "following its changes"
+    },
+    {
+      "name": "window.sessions",
+      "needed": true,
+      "title": "showing its terminals"
+    },
+    {
+      "name": "window.panes",
+      "title": "split panes and shells"
+    },
+    {
+      "name": "window.simulators",
+      "title": "simulators"
+    },
+    {
+      "name": "window.drops",
+      "title": "dropping files on a terminal"
+    },
+    {
+      "name": "window.jobs",
+      "title": "jobs"
+    },
+    {
+      "name": "window.docs",
+      "title": "docs"
+    },
+    {
+      "name": "window.changelog",
+      "title": "the changelog"
+    },
+    {
+      "name": "window.diff",
+      "title": "diffs"
+    },
+    {
+      "name": "window.editor",
+      "title": "opening files in an editor"
+    },
+    {
+      "name": "window.settings",
+      "title": "project settings"
+    },
+    {
+      "name": "window.workspaces",
+      "title": "changing machines and workspaces"
+    },
+    {
+      "name": "window.tracker",
+      "title": "connecting an issue tracker"
+    },
+    {
+      "name": "window.board_rules",
+      "title": "board rules"
+    },
+    {
+      "name": "window.switch",
+      "title": "switching providers"
+    },
+    {
+      "name": "window.files",
+      "title": "images and attachments"
+    }
+  ],
+  "native": {
+    "control": 17,
+    "query": 1,
+    "relay": 4
+  },
+  "projects": [
+    {
+      "label": "My project",
+      "name": "far-project",
+      "open": false,
+      "path": ""
+    }
+  ],
+  "protocol": 1,
+  "user": "recorded",
+  "version": "0.18.0"
+}
