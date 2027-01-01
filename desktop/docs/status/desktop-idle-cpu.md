@@ -89,6 +89,13 @@ see this because its project had no work in progress, so no dot breathed.
 change took a working project's window from 21% of a core to about 7%, and
 that one takes on the rest.
 
+`scripts/perf/check.sh` runs the idle scenarios with the others and judges
+them against `scripts/perf/budgets.json`: the check to run before a
+release. A `bench` build run with `SHELBI_BENCH_REGRESS=vsync-loop` brings
+this regression back on purpose (no system layers, a loop that asks for
+every vsync), and `check.sh --self-test` requires the `working` draw
+budget to catch it.
+
 The live 0.18.0 app, sampled read-only with the screen locked (so drawing
 nothing), used 5-13% of a core at that moment and 1.4% averaged over its
 two-day life. That is background threads (`open` and `stat` show at the

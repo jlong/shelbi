@@ -177,6 +177,13 @@ fn phase(elapsed: Duration, period: Duration) -> f32 {
 /// window's other loops scheduled nothing because they count on this tick.
 fn schedule_tick(window: &mut Window, cx: &mut App, now: Instant, after: Duration, source: &'static str) {
     crate::frame_trace::loop_frame(source);
+    #[cfg(feature = "bench")]
+    if regress("vsync-loop") {
+        // The regression `desktop-idle-cpu` fixed, on purpose: the next
+        // vsync, as gpui's repeating animation asked.
+        window.request_animation_frame();
+        return;
+    }
     let id = window.window_handle().window_id();
     let due = now + after;
     let pending = TICKS.with(|t| t.borrow().get(&id).copied());
@@ -196,6 +203,30 @@ fn schedule_tick(window: &mut Window, cx: &mut App, now: Instant, after: Duratio
             cx.update(|window, _| window.refresh()).ok();
         })
         .detach();
+}
+
+/// A regression a `bench` build was asked to bring back on purpose, so
+/// `scripts/perf/check.sh --self-test` can show that its budgets catch it
+/// (`SHELBI_BENCH_REGRESS`, comma-separated). Never in a shipped build: the
+/// `bench` feature is off by default.
+///
+/// - `vsync-loop`: what `desktop-idle-cpu` fixed. A loop asks for the next
+///   vsync, as gpui's repeating animation did, and the dots are gpui's
+///   (it implies `no-layers`).
+/// - `no-layers`: what `desktop-working-cpu` fixed. The system doesn't
+///   animate the dots, so gpui draws the window for each breath.
+#[cfg(feature = "bench")]
+pub(crate) fn regress(what: &str) -> bool {
+    static ON: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let on = ON.get_or_init(|| {
+        std::env::var("SHELBI_BENCH_REGRESS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|w| w.trim().to_string())
+            .filter(|w| !w.is_empty())
+            .collect()
+    });
+    on.iter().any(|w| w == what || (what == "no-layers" && w == "vsync-loop"))
 }
 
 #[cfg(test)]

@@ -37,10 +37,16 @@
 //!   [`SessionView`]: CPU and frames while a quiet seventh is shown (hidden
 //!   views must cost no frames), then the latency of switching the view to
 //!   each streaming workspace (switch until a frame paints its content).
+//! - **Churn**: the same [`SessionView`] detached and attached 60 times over
+//!   two quiet sessions; this process's resident memory and the sessions'
+//!   before the first cycle and after the last (a baseline for leaks on
+//!   attach and detach). It waits for output fed, not painted, so it reads
+//!   the same in an occluded window.
 //!
 //! Options: `--input <name>[,<name>...]` (default all), `--source
 //! direct|session` (default both), `--skip-stream`, `--skip-idle`,
-//! `--skip-many`, `--json <file>` (append the results), `--label <text>`.
+//! `--skip-many`, `--skip-churn`, `--on-top` (open the window above every
+//! other, without focus: a covered window paints nothing), `--json <file>` (append the results), `--label <text>`.
 //! The `shelbi` CLI that runs the sessions comes from `$SHELBI_BENCH_CLI`,
 //! `desktop.cli_path`, or `PATH`.
 //!
@@ -65,7 +71,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     canvas, div, point, prelude::*, px, size, App, AsyncApp, Bounds, Context, Entity, Window,
-    WindowBounds, WindowHandle, WindowOptions,
+    WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 use shelbi_app::session::{ConnectFailure, NoopRelauncher, ReconnectPolicy, RetryPolicy, SessionRef};
 use shelbi_client::{Connection, SessionEvent, SpawnSpec};
@@ -79,7 +85,7 @@ use crate::elements::terminal::{TerminalPane, TerminalSettings};
 use crate::theme::Theme;
 use crate::views::overlay::{ActiveOverlay, OverlayEvent, OverlayHost};
 use crate::views::session_view::{SessionConnector, SessionDeps, SessionView};
-use report::{CaseResult, IdleResult, ManyResult, Report};
+use report::{CaseResult, ChurnResult, IdleResult, ManyResult, Report};
 
 /// The display's refresh period the dropped-frame count is measured against.
 const REFRESH: Duration = Duration::from_micros(16_667);
@@ -105,6 +111,11 @@ struct Options {
     sources: Vec<Source>,
     many: bool,
     idle: bool,
+    churn: bool,
+    /// Open the window above every other (a pop-up, as `bench_push` does),
+    /// so none can cover it: an occluded window paints nothing. It still
+    /// doesn't take focus.
+    on_top: bool,
     json: Option<PathBuf>,
     label: String,
 }
@@ -115,6 +126,8 @@ fn parse(args: &[String]) -> Options {
         sources: vec![Source::Direct, Source::Session],
         many: true,
         idle: true,
+        churn: true,
+        on_top: false,
         json: None,
         label: String::new(),
     };
@@ -137,6 +150,8 @@ fn parse(args: &[String]) -> Options {
             "--skip-stream" => o.inputs.clear(),
             "--skip-many" => o.many = false,
             "--skip-idle" => o.idle = false,
+            "--skip-churn" => o.churn = false,
+            "--on-top" => o.on_top = true,
             "--json" => o.json = it.next().map(PathBuf::from),
             "--label" => o.label = it.next().cloned().unwrap_or_default(),
             other => {
@@ -155,6 +170,9 @@ struct Sandbox {
     exe: PathBuf,
     /// Sessions the bench started, killed at the end.
     sockets: RefCell<Vec<PathBuf>>,
+    /// Each started session's directory, by name (its `meta.json` names
+    /// the session process's pid).
+    dirs: RefCell<Vec<(String, PathBuf)>>,
 }
 
 impl Sandbox {
@@ -181,6 +199,9 @@ impl Sandbox {
                 "SHELBI_MANAGED_CONTEXT",
                 "SHELBI_PROJECT",
                 "SHELBI_SESSION",
+                "SHELBI_HUB_IDENTITY",
+                "SHELBI_WORKSPACE",
+                "SHELBI_AGENT",
                 "TASK_ID",
                 "PROJECT",
             ] {
@@ -192,6 +213,7 @@ impl Sandbox {
             cli,
             exe: std::env::current_exe().expect("the bench's own path"),
             sockets: RefCell::new(Vec::new()),
+            dirs: RefCell::new(Vec::new()),
         }
     }
 
@@ -243,7 +265,26 @@ impl Sandbox {
         let spawned = shelbi_client::spawn_with_exe(&self.cli, &spec)
             .unwrap_or_else(|e| panic!("spawn {name}: {e}"));
         self.sockets.borrow_mut().push(spawned.sock.clone());
+        self.dirs.borrow_mut().push((name.to_string(), spawned.dir.clone()));
         spawned.sock
+    }
+
+    /// The pid of session `name`'s process, from its `meta.json` (written
+    /// once it has started).
+    fn session_pid(&self, name: &str) -> Option<u32> {
+        let dir = self.dirs.borrow().iter().find(|(n, _)| n == name).map(|(_, d)| d.clone())?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let pid = std::fs::read(dir.join("meta.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .and_then(|v| v.get("pid").and_then(|p| p.as_u64()))
+                .filter(|&p| p > 0);
+            if pid.is_some() || Instant::now() > deadline {
+                return pid.map(|p| p as u32);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Kill every session the bench started (through its own socket), and
@@ -311,8 +352,9 @@ impl Render for BenchRoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.probe.borrow_mut().frame_start = Some(Instant::now());
         let theme = *cx.global::<Theme>();
+        let viewport = window.viewport_size();
         let overlay = self.overlay.as_ref().map(|o| {
-            crate::views::overlay::render_layer(o, window.viewport_size(), None, &self.keymaps, &theme, cx)
+            crate::views::overlay::render_layer(o, viewport, None, &self.keymaps, &theme, window, cx)
         });
         let palette_open = self.overlay.is_some();
         let probe = self.probe.clone();
@@ -385,6 +427,7 @@ pub fn run(args: &[String]) -> ! {
                 .open_window(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        kind: if options.on_top { WindowKind::PopUp } else { WindowKind::Normal },
                         focus: false,
                         ..Default::default()
                     },
@@ -417,6 +460,11 @@ pub fn run(args: &[String]) -> ! {
                     let many = many_case(&sandbox, window, &probe, cx).await;
                     many.print();
                     report.many = Some(many);
+                }
+                if options.churn {
+                    let churn = churn_case(&sandbox, window, cx).await;
+                    churn.print();
+                    report.churn = Some(churn);
                 }
                 report.print_table();
                 if let Some(path) = &options.json {
@@ -848,6 +896,104 @@ async fn idle_case(
         frames,
         cpu_pct: 100.0 * cpu.as_secs_f64() / wall.as_secs_f64(),
     }
+}
+
+/// Attach/detach cycles in the churn case, and how long one may take.
+const CHURN_CYCLES: usize = 60;
+const CHURN_ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Resident memory of `pid`, in KiB (`ps`, so it reads another process's
+/// too).
+fn rss_kib(pid: u32) -> Option<u64> {
+    let out = shelbi_core::platform::command("ps").args(["-o", "rss=", "-p", &pid.to_string()]).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// Attach and detach the real [`SessionView`] over two quiet sessions,
+/// [`CHURN_CYCLES`] times (hide, then show the other one until its output
+/// is fed): this process's resident memory and the sessions' before the
+/// first cycle and after the last. Waits for output fed, not painted, so
+/// it measures the same with the window occluded.
+async fn churn_case(sandbox: &Sandbox, window: WindowHandle<BenchRoot>, cx: &mut AsyncApp) -> ChurnResult {
+    let size = Size { cols: 120, rows: 40 };
+    let names = ["churn-a", "churn-b"];
+    for n in names {
+        sandbox.spawn(
+            &format!("bench/ws/{n}"),
+            size,
+            vec!["/bin/sh".into(), "-c".into(), format!("seq 1 2000; echo {n}; exec sleep 3600")],
+        );
+    }
+    let pids: Vec<u32> = names.iter().filter_map(|n| sandbox.session_pid(&format!("bench/ws/{n}"))).collect();
+    let sessions_rss = || -> Option<u64> {
+        let all: Vec<u64> = pids.iter().filter_map(|&p| rss_kib(p)).collect();
+        (all.len() == names.len()).then(|| all.iter().sum())
+    };
+    let connector = Arc::new(BenchConnector::default());
+    let view = with_root(window, cx, |root, window, cx| {
+        let handle = window.window_handle();
+        let deps = SessionDeps {
+            connector,
+            relauncher: Arc::new(NoopRelauncher),
+            retry: RetryPolicy::default(),
+            reconnect: ReconnectPolicy::default(),
+            clock: Rc::new(Instant::now),
+        };
+        let view = cx.new(|cx| {
+            SessionView::new("bench", SessionRef::Workspace(names[0].into()), names[0], handle, deps, None, cx)
+        });
+        root.content = Content::Session(view.clone());
+        cx.notify();
+        view
+    });
+    // One cycle: detach whatever is shown, attach `n`, wait for its replay.
+    let cycle = async |n: &str, cx: &mut AsyncApp| -> Option<Duration> {
+        let t = Instant::now();
+        view.update(cx, |v, cx| {
+            v.hide(cx);
+            v.show_target(SessionRef::Workspace(n.to_string()), cx);
+        });
+        let deadline = t + CHURN_ATTACH_TIMEOUT;
+        loop {
+            if let Some(Some(fed)) = pane_stat(window, cx, |p| p.first_content().0) {
+                return Some(fed - t);
+            }
+            if Instant::now() > deadline {
+                return None;
+            }
+            sleep(cx, Duration::from_millis(2)).await;
+        }
+    };
+    // Warm up (first connects, allocator pools), then the baseline.
+    for n in names {
+        cycle(n, cx).await;
+    }
+    sleep(cx, Duration::from_millis(500)).await;
+    let app_before = rss_kib(std::process::id());
+    let sessions_before = sessions_rss();
+    let mut attach = Vec::new();
+    let mut failures = 0;
+    for i in 0..CHURN_CYCLES {
+        match cycle(names[i % 2], cx).await {
+            Some(d) => attach.push(d),
+            None => failures += 1,
+        }
+    }
+    view.update(cx, |v, cx| v.hide(cx));
+    with_root(window, cx, |root, _, cx| {
+        root.content = Content::Empty;
+        cx.notify();
+    });
+    sleep(cx, Duration::from_millis(500)).await;
+    ChurnResult::new(
+        CHURN_CYCLES,
+        failures,
+        &attach,
+        app_before,
+        rss_kib(std::process::id()),
+        sessions_before,
+        sessions_rss(),
+    )
 }
 
 /// The bench's session connector: the pane's own connect, in the sandbox,
