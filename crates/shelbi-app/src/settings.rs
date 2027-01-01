@@ -24,6 +24,8 @@
 //! - [`summary`]: what the TUI's General page summarizes.
 //! - [`general`]: the General page's appearance and editor preferences, and
 //!   where a save of them stands.
+//! - [`phones`]: the Phones page (the phones paired with this computer for
+//!   Shelbi Remote, Add Phone's code, Remove), over [`crate::phones`].
 //! - [`tailscale`]: the General page's Tailscale group: what it found, how
 //!   the group shows, and its words.
 //! - [`tailscale_ssh`]: that group's table of machines, and the dialog that
@@ -73,6 +75,7 @@ pub mod machine_check;
 pub mod machine_form;
 pub mod navigation;
 pub mod orchestrator;
+pub mod phones;
 pub mod properties;
 pub mod store;
 pub mod summary;
@@ -104,6 +107,9 @@ pub enum SettingsPage {
     Keybindings,
     /// The terminals' font, size, and Option key.
     Terminal,
+    /// The phones paired with this computer (Shelbi Remote): Add Phone's
+    /// code, and Remove.
+    Phones,
     /// The project YAML's own settings: its label, repository, default
     /// branch and workflow, editor, and poll intervals.
     Properties,
@@ -144,6 +150,7 @@ impl SettingsPage {
             SettingsPage::Appearance => "Appearance",
             SettingsPage::Keybindings => "Keybindings",
             SettingsPage::Terminal => "Terminal",
+            SettingsPage::Phones => "Phones",
             SettingsPage::Workspaces => "Workspaces",
             SettingsPage::Workflows => "Workflows",
             SettingsPage::Agents => "Agents",
@@ -160,8 +167,8 @@ impl SettingsPage {
     /// the project tabs), the digit key in the TUI. Counted in the order the
     /// sidebar lists every page, as the Figma frame (2252:27532) numbers
     /// them: General 1 onward. Only nine keys exist, so a page past the
-    /// ninth (Workflows, Workspaces and Navigation, since Appearance joined)
-    /// has no number. Both clients
+    /// ninth (Issues onward, since Phones joined the Global pages) has no
+    /// number. Both clients
     /// offer every page, so the count is the same whichever client draws it.
     pub fn shortcut(self) -> Option<u8> {
         let at = pages().position(|p| p == self).expect("every page is in a section");
@@ -176,9 +183,11 @@ impl SettingsPage {
 
     pub fn scope(self) -> Scope {
         match self {
-            SettingsPage::General | SettingsPage::Appearance | SettingsPage::Keybindings | SettingsPage::Terminal => {
-                Scope::Global
-            }
+            SettingsPage::General
+            | SettingsPage::Appearance
+            | SettingsPage::Keybindings
+            | SettingsPage::Terminal
+            | SettingsPage::Phones => Scope::Global,
             SettingsPage::Properties
             | SettingsPage::Workspaces
             | SettingsPage::Workflows
@@ -207,6 +216,7 @@ impl SettingsPage {
             SettingsPage::Appearance => 1 << 10,
             SettingsPage::Navigation => 1 << 11,
             SettingsPage::Changelog => 1 << 12,
+            SettingsPage::Phones => 1 << 13,
         }
     }
 }
@@ -237,6 +247,7 @@ pub const SECTIONS: &[Section] = &[
             SettingsPage::Appearance,
             SettingsPage::Keybindings,
             SettingsPage::Terminal,
+            SettingsPage::Phones,
         ],
     },
     Section {
@@ -271,6 +282,7 @@ impl PageSet {
             | SettingsPage::Appearance.bit()
             | SettingsPage::Keybindings.bit()
             | SettingsPage::Terminal.bit()
+            | SettingsPage::Phones.bit()
             | SettingsPage::Workspaces.bit()
             | SettingsPage::Workflows.bit()
             | SettingsPage::Agents.bit()
@@ -287,7 +299,8 @@ impl PageSet {
         SettingsPage::General.bit()
             | SettingsPage::Appearance.bit()
             | SettingsPage::Keybindings.bit()
-            | SettingsPage::Terminal.bit(),
+            | SettingsPage::Terminal.bit()
+            | SettingsPage::Phones.bit(),
     );
 
     /// No page.
@@ -654,8 +667,9 @@ mod tests {
     #[test]
     fn the_pages_are_numbered_in_order() {
         let all: Vec<_> = pages().collect();
-        // Project leads the project section, then Navigation, Orchestrator,
-        // Agents, Issues, Documentation, Workflows, Workspaces.
+        // Phones ends the Global section. Project leads the project section,
+        // then Navigation, Orchestrator, Agents, Issues, Documentation,
+        // Workflows, Workspaces.
         assert_eq!(
             all,
             [
@@ -663,6 +677,7 @@ mod tests {
                 SettingsPage::Appearance,
                 SettingsPage::Keybindings,
                 SettingsPage::Terminal,
+                SettingsPage::Phones,
                 SettingsPage::Properties,
                 SettingsPage::Navigation,
                 SettingsPage::Orchestrator,
@@ -674,28 +689,30 @@ mod tests {
                 SettingsPage::Workspaces,
             ]
         );
-        // Numbered ⌃1 to ⌃9 in that order; the last four have no key.
+        // Numbered ⌃1 to ⌃9 in that order; the last five have no key.
         assert_eq!(
             all.iter().map(|p| p.shortcut()).collect::<Vec<_>>(),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9].map(Some).into_iter().chain([None, None, None, None]).collect::<Vec<_>>()
+            [1, 2, 3, 4, 5, 6, 7, 8, 9].map(Some).into_iter().chain([None; 5]).collect::<Vec<_>>()
         );
         assert_eq!(SettingsPage::for_shortcut(2), Some(SettingsPage::Appearance), "right under General");
         assert_eq!(SettingsPage::Appearance.scope(), Scope::Global);
-        assert_eq!(SettingsPage::for_shortcut(5), Some(SettingsPage::Properties));
+        assert_eq!(SettingsPage::for_shortcut(5), Some(SettingsPage::Phones));
+        assert_eq!(SettingsPage::Phones.scope(), Scope::Global);
+        assert_eq!(SettingsPage::for_shortcut(6), Some(SettingsPage::Properties));
         // The project's own page is named Project (`settings-project-rename`;
         // it was Properties, the enum's name still).
         assert_eq!(SettingsPage::Properties.label(), "Project");
         // Navigation sits right under Project.
-        assert_eq!(SettingsPage::for_shortcut(6), Some(SettingsPage::Navigation));
-        assert_eq!(SettingsPage::for_shortcut(7), Some(SettingsPage::Orchestrator));
-        assert_eq!(SettingsPage::for_shortcut(8), Some(SettingsPage::Agents));
-        assert_eq!(SettingsPage::for_shortcut(9), Some(SettingsPage::Issues));
+        assert_eq!(SettingsPage::for_shortcut(7), Some(SettingsPage::Navigation));
+        assert_eq!(SettingsPage::for_shortcut(8), Some(SettingsPage::Orchestrator));
+        assert_eq!(SettingsPage::for_shortcut(9), Some(SettingsPage::Agents));
+        assert_eq!(SettingsPage::Issues.shortcut(), None);
         assert_eq!(SettingsPage::Docs.shortcut(), None);
         assert_eq!(SettingsPage::for_shortcut(10), None);
         assert_eq!(SettingsPage::for_shortcut(0), None);
         assert_eq!(
             SECTIONS.iter().map(|s| (s.header, s.pages.len())).collect::<Vec<_>>(),
-            [(Header::Title("Global"), 4), (Header::Project, 9)]
+            [(Header::Title("Global"), 5), (Header::Project, 9)]
         );
         assert_eq!(SettingsPage::Terminal.scope(), Scope::Global);
         assert_eq!(SettingsPage::Properties.scope(), Scope::Project);
@@ -729,8 +746,8 @@ mod tests {
         assert!(!tui.contains(SettingsPage::Agents));
         assert_eq!(tui.pages().collect::<Vec<_>>(), [SettingsPage::General]);
         assert_eq!(tui.for_shortcut(1), Some(SettingsPage::General));
-        assert_eq!(tui.for_shortcut(7), None, "Agents isn't offered");
-        assert_eq!(PageSet::ALL.pages().count(), 13);
+        assert_eq!(tui.for_shortcut(8), None, "Agents isn't offered");
+        assert_eq!(PageSet::ALL.pages().count(), 14);
         assert_eq!(PageSet::NONE.first(), None);
         // Reversed input still walks in sidebar order.
         let set = PageSet::of(&[SettingsPage::Agents, SettingsPage::General]);
@@ -772,11 +789,11 @@ mod tests {
         nav.offer(PageSet::GLOBAL);
         assert_eq!(nav.page(), SettingsPage::General, "a project's page goes");
         assert!(!nav.show(SettingsPage::Workspaces));
-        nav.show(SettingsPage::Terminal);
+        nav.show(SettingsPage::Phones);
         nav.step(true);
-        assert_eq!(nav.selected(), SettingsPage::Terminal, "the last row");
+        assert_eq!(nav.selected(), SettingsPage::Phones, "the last row");
         nav.offer(PageSet::ALL);
-        assert_eq!(nav.page(), SettingsPage::Terminal, "stays while it's offered");
+        assert_eq!(nav.page(), SettingsPage::Phones, "stays while it's offered");
     }
 
     #[test]
@@ -787,7 +804,7 @@ mod tests {
         assert_eq!(nav.selected(), SettingsPage::General, "stops at the top");
         nav.step(true);
         assert_eq!(nav.selected(), SettingsPage::Appearance, "right under General");
-        for _ in 0..11 {
+        for _ in 0..12 {
             nav.step(true);
         }
         assert_eq!(
@@ -804,14 +821,14 @@ mod tests {
         assert!(!nav.activate(), "already shown");
         // Project leads the project section and Navigation follows it:
         // Orchestrator is two down from Project, Project one down from
-        // Terminal.
+        // Phones.
         nav.select(SettingsPage::Orchestrator);
         nav.step(false);
         assert_eq!(nav.selected(), SettingsPage::Navigation);
         nav.step(false);
         assert_eq!(nav.selected(), SettingsPage::Properties);
         nav.step(false);
-        assert_eq!(nav.selected(), SettingsPage::Terminal);
+        assert_eq!(nav.selected(), SettingsPage::Phones);
         nav.step(true);
         assert_eq!(nav.selected(), SettingsPage::Properties);
     }

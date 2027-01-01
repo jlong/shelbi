@@ -101,6 +101,17 @@ pub(crate) fn fit_color(color: Color, truecolor: bool) -> Color {
     }
 }
 
+/// A pairing QR code's style: [`shelbi_app::theme::QR_INK`] on
+/// [`shelbi_app::theme::QR_PAPER`], the same in every theme so a camera can
+/// read it (xterm-256's exact black and white on a terminal without
+/// truecolor).
+pub(crate) fn qr_style() -> ratatui::style::Style {
+    let exact = |rgb: Rgb| fit_color(Color::Rgb(rgb.r, rgb.g, rgb.b), truecolor());
+    ratatui::style::Style::default()
+        .fg(exact(shelbi_app::theme::QR_INK))
+        .bg(exact(shelbi_app::theme::QR_PAPER))
+}
+
 /// The diff view's line tints: a changed line's background, and the stronger
 /// one on the words that changed within it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1367,6 +1378,36 @@ mod tests {
         assert_eq!(palette().canvas, rgb(term.background), "the canvas is the palette's background");
         assert_eq!((buf[(1, 0)].fg, buf[(1, 0)].bg), (rgb(term.ansi[1]), rgb(term.ansi[4])));
         assert_eq!((buf[(2, 0)].fg, buf[(2, 0)].bg), (Color::Rgb(1, 2, 3), Color::Indexed(200)));
+        uninstall_for_test();
+    }
+
+    /// A pairing code is black on white in every theme, so a camera reads
+    /// it: exact RGB on truecolor, xterm-256's own black and white without,
+    /// and a palette's frame paint leaves both alone.
+    #[test]
+    fn the_qr_code_is_black_on_white_in_every_theme() {
+        let themes = [
+            ClientTheme::roadster(ThemePreference::Dark),
+            ClientTheme::roadster(ThemePreference::Light),
+            chosen("tokyo-night"),
+            chosen("catppuccin-latte"),
+        ];
+        for (truecolor, ink, paper) in [
+            (true, Color::Rgb(0, 0, 0), Color::Rgb(255, 255, 255)),
+            (false, Color::Indexed(16), Color::Indexed(231)),
+        ] {
+            set_truecolor_for_test(truecolor);
+            for theme in themes {
+                install(theme);
+                let style = qr_style();
+                assert_eq!((style.fg, style.bg), (Some(ink), Some(paper)), "{theme:?} at truecolor={truecolor}");
+                let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 1, 1));
+                buf[(0, 0)].set_style(style);
+                paint_frame(&mut buf);
+                assert_eq!((buf[(0, 0)].fg, buf[(0, 0)].bg), (ink, paper), "{theme:?} frame paint");
+            }
+        }
+        set_truecolor_for_test(true);
         uninstall_for_test();
     }
 

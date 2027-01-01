@@ -129,6 +129,7 @@ mod theme_list;
 mod tool_picker;
 pub(crate) mod changelog;
 pub(crate) mod docs;
+pub(crate) mod phones;
 mod workflow_editor;
 mod workflows;
 pub(crate) mod workspaces;
@@ -140,6 +141,7 @@ use agents::{AgentsHit, AgentsPage, Outcome};
 use issues::IssuesPage;
 use changelog::ChangelogSettingsPage;
 use docs::DocsPage;
+use phones::PhonesSettingsPage;
 use properties::PropertiesPage;
 use ssh_layer::SshLayer;
 use theme_list::ThemeList;
@@ -178,6 +180,7 @@ pub(crate) const OFFERED: PageSet = PageSet::NONE
     .with(SettingsPage::Appearance)
     .with(SettingsPage::Keybindings)
     .with(SettingsPage::Terminal)
+    .with(SettingsPage::Phones)
     .with(SettingsPage::Workspaces)
     .with(SettingsPage::Workflows)
     .with(SettingsPage::Agents)
@@ -341,6 +344,9 @@ pub(crate) enum SettingsAction {
     /// The Changelog page has work (the hub's answer, a switch) to run off
     /// the UI thread ([`SettingsShell::take_changelog_work`]).
     ChangelogWork,
+    /// The Phones page has work (the list, a code, a removal) to run off
+    /// the UI thread ([`SettingsShell::take_phones_work`]).
+    PhonesWork,
 }
 
 /// The Properties page's save: `project`'s config with the edited
@@ -390,6 +396,15 @@ fn docs_action(page: &DocsPage) -> SettingsAction {
 fn changelog_action(page: &ChangelogSettingsPage) -> SettingsAction {
     if page.work_due() {
         SettingsAction::ChangelogWork
+    } else {
+        SettingsAction::Stay
+    }
+}
+
+/// What a Phones key or click asks for: the page's work, if it has some.
+fn phones_action(page: &PhonesSettingsPage) -> SettingsAction {
+    if page.work_due() {
+        SettingsAction::PhonesWork
     } else {
         SettingsAction::Stay
     }
@@ -546,6 +561,7 @@ fn page_glyph(page: SettingsPage) -> &'static str {
         SettingsPage::Appearance => "🎨",
         SettingsPage::Keybindings => "🔤",
         SettingsPage::Terminal => "💻",
+        SettingsPage::Phones => "📱",
         SettingsPage::Workspaces => "📁",
         SettingsPage::Workflows => "📑",
         SettingsPage::Agents => "🤖",
@@ -635,6 +651,8 @@ pub(crate) struct SettingsShell {
     /// The Documentation page, loaded per project.
     docs: DocsPage,
     changelog: ChangelogSettingsPage,
+    /// The Phones page: this computer's, whichever project is shown.
+    phones: PhonesSettingsPage,
     /// The page's text start column at the last draw (editor clicks).
     page_x: u16,
     /// The workflow editor, while it shows (over both columns).
@@ -708,6 +726,7 @@ impl Default for SettingsShell {
             issues: IssuesPage::default(),
             docs: DocsPage::default(),
             changelog: ChangelogSettingsPage::default(),
+            phones: PhonesSettingsPage::default(),
             page_x: 0,
             editor: None,
             agent_editor: None,
@@ -819,6 +838,16 @@ impl SettingsShell {
     #[cfg(test)]
     pub(crate) fn changelog(&self) -> &ChangelogSettingsPage {
         &self.changelog
+    }
+
+    #[cfg(test)]
+    pub(crate) fn phones_mut(&mut self) -> &mut PhonesSettingsPage {
+        &mut self.phones
+    }
+
+    #[cfg(test)]
+    pub(crate) fn phones(&self) -> &shelbi_app::settings::phones::PhonesPage {
+        self.phones.page()
     }
 
     #[cfg(test)]
@@ -1576,6 +1605,7 @@ impl SettingsShell {
             // nothing.
             SettingsPage::Keybindings
             | SettingsPage::Terminal
+            | SettingsPage::Phones
             | SettingsPage::Workspaces
             | SettingsPage::Workflows
             | SettingsPage::Agents
@@ -1658,8 +1688,33 @@ impl SettingsShell {
                 self.changelog.visit(project);
                 None
             }
+            // Read on every visit, as the page's own work
+            // ([`Self::take_phones_work`]): a phone paired from the CLI shows.
+            SettingsPage::Phones => {
+                self.phones.visit();
+                None
+            }
             SettingsPage::Terminal => None,
         }
+    }
+
+    /// The Phones page's work to run now.
+    pub(crate) fn take_phones_work(&mut self) -> Vec<shelbi_app::settings::phones::PhonesWork> {
+        self.phones.take_work()
+    }
+
+    /// A piece of the Phones page's work landed.
+    pub(crate) fn phones_done(&mut self, done: shelbi_app::settings::phones::PhonesDone) -> SettingsAction {
+        self.phones.done(done);
+        phones_action(&self.phones)
+    }
+
+    /// The Phones page's clock: whether to redraw (a shown code counts
+    /// down, once a second as it is asked about), and whether there's work
+    /// to run ([`Self::take_phones_work`]).
+    pub(crate) fn tick_phones(&mut self, now: std::time::Instant) -> (bool, bool) {
+        let (work, waiting) = self.phones.tick(now);
+        (work && waiting && self.nav.page() == SettingsPage::Phones, work)
     }
 
     /// The Properties page's read landed.
@@ -2130,6 +2185,7 @@ impl SettingsShell {
             SettingsPage::Navigation => self.navigation_actions(),
             // Terminal only explains and shows: nothing on it acts.
             SettingsPage::Terminal
+            | SettingsPage::Phones
             | SettingsPage::Keybindings
             | SettingsPage::Workspaces
             | SettingsPage::Workflows
@@ -2483,6 +2539,15 @@ impl SettingsShell {
             let action = editor.handle_key(k, nav);
             return self.route_editor(action);
         }
+        if self.region == Region::Page
+            && self.nav.page() == SettingsPage::Phones
+            && k.code == KeyCode::Esc
+            && self.phones.holds_esc()
+        {
+            // Esc keeps a phone, or closes the code (and takes its key out).
+            self.phones.key(k, nav);
+            return phones_action(&self.phones);
+        }
         let on_workflows = self.nav.page() == SettingsPage::Workflows;
         if on_workflows && self.workflows.modal_open() {
             // A menu, picker, confirm or name field holds every key (Esc
@@ -2530,6 +2595,19 @@ impl SettingsShell {
                         self.docs.refresh();
                         return docs_action(&self.docs);
                     }
+                    _ => {}
+                }
+                SettingsAction::Stay
+            }
+            Region::Page if self.nav.page() == SettingsPage::Phones => {
+                if self.phones.key(k, nav) {
+                    return phones_action(&self.phones);
+                }
+                match k.code {
+                    KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(8),
+                    KeyCode::PageDown => self.scroll = self.scroll.saturating_add(8),
+                    KeyCode::Home => self.scroll = 0,
+                    KeyCode::End => self.scroll = u16::MAX,
                     _ => {}
                 }
                 SettingsAction::Stay
@@ -2896,6 +2974,10 @@ impl SettingsShell {
                         self.docs.activate(i);
                         docs_action(&self.docs)
                     }
+                    Some(Hit::Action(i)) if self.nav.page() == SettingsPage::Phones => {
+                        self.phones.activate(i);
+                        phones_action(&self.phones)
+                    }
                     Some(Hit::Action(i)) if self.nav.page() == SettingsPage::Changelog => {
                         if self.changelog.typing() {
                             if i == self.changelog.cursor() {
@@ -3208,6 +3290,7 @@ impl SettingsShell {
             SettingsPage::Issues => self.issues.cursor(),
             SettingsPage::Docs => self.docs.cursor(),
             SettingsPage::Changelog => self.changelog.cursor(),
+            SettingsPage::Phones => self.phones.cursor(),
             _ => self.action,
         };
         // Keep the focused rows in view: the last marked, then the first (an
@@ -3299,6 +3382,7 @@ impl SettingsShell {
                 appearance_rows(&self.general, &self.form, self.save_error.as_deref(), width, actions, focus)
             }
             SettingsPage::Terminal => terminal_rows(width),
+            SettingsPage::Phones => self.phones.rows(width, self.region == Region::Page),
             SettingsPage::Orchestrator => {
                 let focus = (self.region == Region::Page).then_some(self.action);
                 let has_project = self.orch_load.project().is_some();
@@ -4944,6 +5028,7 @@ mod tests {
                 Stop::Page(SettingsPage::Appearance),
                 Stop::Page(SettingsPage::Keybindings),
                 Stop::Page(SettingsPage::Terminal),
+                Stop::Page(SettingsPage::Phones),
                 Stop::Switcher,
                 Stop::Page(SettingsPage::Properties),
                 Stop::Page(SettingsPage::Navigation),
@@ -4970,6 +5055,8 @@ mod tests {
         assert_eq!(s.stop, Stop::Page(SettingsPage::Keybindings));
         s.handle_key(key(KeyCode::Down), &km);
         assert_eq!(s.stop, Stop::Page(SettingsPage::Terminal));
+        s.handle_key(key(KeyCode::Down), &km);
+        assert_eq!(s.stop, Stop::Page(SettingsPage::Phones));
         s.handle_key(key(KeyCode::Down), &km);
         assert_eq!(s.stop, Stop::Switcher);
         for page in [
@@ -5002,6 +5089,7 @@ mod tests {
         s.handle_key(key(KeyCode::Up), &km);
         s.handle_key(key(KeyCode::Up), &km);
         s.handle_key(key(KeyCode::Up), &km);
+        s.handle_key(key(KeyCode::Up), &km);
         assert_eq!(s.stop, Stop::Back);
         s.handle_key(key(KeyCode::Up), &km);
         assert_eq!(s.stop, Stop::Back, "stops at the top");
@@ -5013,7 +5101,7 @@ mod tests {
         let mut s = SettingsShell::default();
         s.open(None);
         let km = keymaps();
-        for _ in 0..4 {
+        for _ in 0..5 {
             s.handle_key(key(KeyCode::Down), &km);
         }
         assert_eq!(s.handle_key(key(KeyCode::Enter), &km), SettingsAction::OpenSwitcher);

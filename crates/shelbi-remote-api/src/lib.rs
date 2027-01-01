@@ -54,6 +54,11 @@
 //! - A [`ChangeNote`] says something changed; the client reads again.
 //! - Terminals don't go through this API. They use the session protocol.
 //!
+//! ## Pairing
+//!
+//! [`pairing`] is what comes before any of this: the code a machine shows and
+//! the one exchange a phone has with it to put its own key there.
+//!
 //! ## Recorded answers
 //!
 //! `recorded/` holds what each release's hub answered and its client sent,
@@ -68,6 +73,7 @@ pub mod calls;
 pub mod error;
 pub mod features;
 pub mod models;
+pub mod pairing;
 pub mod protocol;
 pub mod replay;
 pub mod window;

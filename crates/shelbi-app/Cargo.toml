@@ -21,7 +21,7 @@ shelbi-palette = { workspace = true }
 shelbi-proto = { workspace = true }
 shelbi-client = { workspace = true }
 # The feature list two machines agree on before a remote window opens in full
-# (`window`). Types and rules only.
+# (`window`), and a phone's pairing code (`phones`). Types and rules only.
 shelbi-remote-api = { workspace = true }
 # A split pane's Runner and Agent launches (`panes::launch`) build their
 # command lines with the runner adapters dispatch uses. serde_json only.
@@ -35,6 +35,10 @@ serde = { workspace = true, features = ["rc"] }
 # Contact Us's request body and the remembered name and email.
 serde_json = { workspace = true }
 chrono = { workspace = true }
+# Phones (`phones`): the QR code a pairing code is shown as, and host key
+# fingerprints.
+qrcode = { version = "0.14", default-features = false }
+sha2 = "0.10"
 tracing = { workspace = true }
 # Task descriptions as plain prose (`review::description_text`).
 pulldown-cmark = { workspace = true }

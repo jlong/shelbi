@@ -529,6 +529,11 @@ impl RemoteListing {
     }
 }
 
+/// The user this process runs as ([`local_user`]), for a pairing code.
+pub fn local_user_name() -> String {
+    local_user()
+}
+
 /// The user this process runs as: `$USER`, else `$LOGNAME`, else `id -un`
 /// (Windows: else `%USERNAME%`, which is always set there).
 fn local_user() -> String {

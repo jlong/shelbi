@@ -124,6 +124,7 @@ pub mod orchestrator_switch;
 pub mod opencode_models;
 pub mod overlay;
 pub mod panes;
+pub mod phones;
 pub mod prereqs;
 pub mod print;
 pub mod project_icon;

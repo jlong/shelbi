@@ -105,6 +105,7 @@ fn scaffold(page: SettingsPage) -> &'static str {
         SettingsPage::Appearance => "settings-appearance",
         SettingsPage::Keybindings => "settings-keybindings",
         SettingsPage::Terminal => "settings-terminal",
+        SettingsPage::Phones => "settings-phones",
         SettingsPage::Properties => "settings-properties",
         SettingsPage::Orchestrator => "settings-orchestrator",
         SettingsPage::Workspaces => "settings-workspaces",
@@ -170,7 +171,7 @@ fn changing_pages_leaves_the_keys_where_they_are(cx: &mut TestAppContext) {
     assert_eq!((s.page(), s.lit()), (Some(SettingsPage::Keybindings), Sidebar));
     // From the page, the new page has them.
     s.key("ctrl-l");
-    for (n, page) in [(4, SettingsPage::Terminal), (8, SettingsPage::Agents), (1, SettingsPage::General)] {
+    for (n, page) in [(4, SettingsPage::Terminal), (9, SettingsPage::Agents), (1, SettingsPage::General)] {
         s.key(&row_spec(&format!("ctrl-{n}")));
         assert_eq!((s.page(), s.lit()), (Some(page), Page), "from the page");
     }

@@ -41,6 +41,7 @@ pub mod reload_session;
 pub mod relay;
 pub mod remind;
 pub mod remote;
+pub mod remote_phones;
 pub mod review_serve;
 pub mod send;
 pub mod session;
