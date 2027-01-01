@@ -6595,6 +6595,37 @@ fn assert_titlebar_drags(s: &mut Settings, prefix: &str) {
     assert_eq!(test_log::drag_from(&mut s.h.cx, back.center()), [], "{prefix}: Back is a button");
 }
 
+/// In macOS full screen an editor's titlebar row keeps no room for the traffic
+/// lights, only the gap Back has where there are none at all.
+fn assert_full_screen_drops_the_lights_room(s: &mut Settings, prefix: &str) {
+    use crate::platform::full_screen::toggle;
+    let at = |s: &mut Settings, part: &str| {
+        let selector: &'static str = Box::leak(format!("{prefix}-{part}").into_boxed_str());
+        s.bounds(selector).unwrap_or_else(|| panic!("{selector} is drawn"))
+    };
+    let windowed = s.h.cx.update(|window, _| window.viewport_size());
+    let before = (at(s, "back"), at(s, "drag-lead"));
+    toggle(&mut s.h.cx, windowed);
+    let (back, lead) = (at(s, "back"), at(s, "drag-lead"));
+    assert_eq!((back.left(), lead.right()), (px(12.0), px(12.0)), "{prefix}");
+    toggle(&mut s.h.cx, windowed);
+    assert_eq!((at(s, "back"), at(s, "drag-lead")), before, "{prefix}: the room is back");
+}
+
+#[gpui::test]
+fn the_workflow_editors_titlebar_drops_the_lights_room_in_full_screen(cx: &mut TestAppContext) {
+    let _home = Home::with_project("ed-full", "alpha");
+    let mut s = Settings::open_editor(cx, "task");
+    assert_full_screen_drops_the_lights_room(&mut s, "workflow-editor");
+}
+
+#[gpui::test]
+fn the_agent_editors_titlebar_drops_the_lights_room_in_full_screen(cx: &mut TestAppContext) {
+    let _home = crate::views::agents_state::tests::home_for("ad-full", "alpha");
+    let mut s = Settings::open_agent(cx, "developer");
+    assert_full_screen_drops_the_lights_room(&mut s, "agent-editor");
+}
+
 #[gpui::test]
 fn the_workflow_editors_titlebar_moves_the_window_from_its_empty_space(cx: &mut TestAppContext) {
     let _home = Home::with_project("ed-drag", "alpha");

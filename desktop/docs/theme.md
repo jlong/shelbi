@@ -111,7 +111,10 @@ with one pane, `2980:34541` and `2980:34799` with two):
   8pt corners) in the middle of a slot of its own, and grows into a tab's pill
   as it turns into the New tab. The full-window editors (workflow, agent) and
   the Acknowledgements, remote file and remote session windows use the same
-  title bar over one card.
+  title bar over one card. In macOS full screen there are no lights and no room
+  for them (`sidebar::full_screen` decides, from the window): the first tab's
+  pill, the machine switcher or the Show sidebar button, whichever is first,
+  lines up with the sidebar's rows, and the other title bars start 12pt in.
 - **Notice bands** run along the foot of the main area's card and take its
   corners. Under a split tab's panes, and across the window's foot, each is
   a bar of its own with 12pt corners.

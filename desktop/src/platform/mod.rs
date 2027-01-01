@@ -40,6 +40,7 @@ pub mod dock_icon;
 pub mod env;
 pub mod feedback;
 pub mod font_smoothing;
+pub mod full_screen;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub mod hyprland;
 #[cfg(all(unix, not(target_os = "macos")))]

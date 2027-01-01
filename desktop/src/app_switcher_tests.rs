@@ -192,6 +192,34 @@ fn the_switcher_shows_in_every_window_once_a_remote_is_held(cx: &mut TestAppCont
     assert_eq!(machine_of(cx, a), MachineId::Local);
 }
 
+/// In macOS full screen there are no traffic lights to start after: the
+/// switcher is in line with the sidebar's rows, and so is the first tab while
+/// there is none.
+#[gpui::test]
+fn in_full_screen_the_switcher_lines_up_with_the_sidebars_rows(cx: &mut TestAppContext) {
+    let (_f, far, a) = local(cx, "sw-full-screen");
+    hold(cx, &far);
+    draw(cx, a);
+    let windowed = vcx(cx, a).update(|window, _| window.viewport_size());
+    let before = bounds_in(cx, a, "machine-switcher").unwrap();
+    crate::platform::full_screen::toggle(&mut vcx(cx, a), gpui::size(px(1710.0), px(1073.0)));
+    let button = bounds_in(cx, a, "machine-switcher").unwrap();
+    let rows = bounds_in(cx, a, "sidebar-nav-Orchestrator").unwrap().left();
+    let full = crate::keys::MAC;
+    assert_eq!(button.left(), if full { rows } else { before.left() });
+    assert_eq!(first_x(cx, a), button.right().as_f32() + crate::views::machine_switcher::TRAIL);
+
+    let registry = machines(cx);
+    cx.update(|cx| registry.update(cx, |r, cx| r.disconnect(HOST, cx)));
+    cx.run_until_parked();
+    let pill = bounds_in(cx, a, "tab-pill-alpha").unwrap().left();
+    assert_eq!(pill, if full { rows } else { px(tab_bar::LEAD_X + tab_bar::SLOT_PAD) });
+
+    hold(cx, &far);
+    crate::platform::full_screen::toggle(&mut vcx(cx, a), windowed);
+    assert_eq!(bounds_in(cx, a, "machine-switcher"), Some(before));
+}
+
 #[gpui::test]
 fn the_switcher_menu_lists_local_then_remotes_by_recency(cx: &mut TestAppContext) {
     let (_f, far, a) = local(cx, "sw-menu");

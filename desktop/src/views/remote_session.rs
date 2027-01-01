@@ -557,6 +557,7 @@ impl Render for RemoteSessionView {
             Connection::Reconnecting => theme.warning,
             Connection::Connecting => theme.muted,
         };
+        let side = sidebar::beside_traffic_lights(window) + sidebar::WINDOW_CONTROLS_W;
         let titlebar = div()
             .id("remote-titlebar")
             .debug_selector(|| "remote-titlebar".into())
@@ -565,8 +566,7 @@ impl Render for RemoteSessionView {
             .pt(px(sidebar::TITLEBAR_TOP))
             // As much on the left as Windows' own buttons take on the right,
             // so the label stays centered.
-            .pl(px(sidebar::BESIDE_TRAFFIC_LIGHTS + sidebar::WINDOW_CONTROLS_W))
-            .pr(px(sidebar::BESIDE_TRAFFIC_LIGHTS + sidebar::WINDOW_CONTROLS_W))
+            .px(px(side))
             .flex()
             .flex_row()
             .items_center()
@@ -748,6 +748,23 @@ pub(crate) mod tests {
         let titlebar = vcx.debug_bounds("remote-titlebar").expect("the title bar is drawn");
         assert_eq!((titlebar.top(), titlebar.size.height), (px(0.0), px(52.0)), "as tall as the project window's");
         assert!(vcx.debug_bounds("remote-dot").is_some());
+    }
+
+    /// With no traffic lights the label has the room they took, at both ends:
+    /// it stays centered.
+    #[gpui::test]
+    fn in_full_screen_the_label_has_the_lights_room(cx: &mut TestAppContext) {
+        let (_, mut vcx, _, _) = open_fake(cx, 0);
+        // Too narrow for the label beside the lights.
+        let narrow = gpui::size(px(240.0 + 2.0 * sidebar::WINDOW_CONTROLS_W), px(400.0));
+        vcx.simulate_resize(narrow);
+        let label = |vcx: &mut VisualTestContext| vcx.debug_bounds("remote-label").unwrap();
+        let before = label(&mut vcx);
+        crate::platform::full_screen::toggle(&mut vcx, narrow);
+        let full = label(&mut vcx);
+        assert_eq!(full.size.width > before.size.width, crate::keys::MAC, "{before:?} {full:?}");
+        crate::platform::full_screen::toggle(&mut vcx, narrow);
+        assert_eq!(label(&mut vcx), before);
     }
 
     #[gpui::test]

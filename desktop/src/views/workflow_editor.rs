@@ -1857,7 +1857,7 @@ impl Render for WorkflowEditor {
                 }
                 cx.stop_propagation();
             }))
-            .child(self.render_titlebar(&theme, cx))
+            .child(self.render_titlebar(&theme, window, cx))
             .child(card::under_title_bar().child(body))
             // Under the dialogs, which cover the whole window.
             .child(card::corners(&theme))
@@ -1869,7 +1869,8 @@ impl Render for WorkflowEditor {
 impl WorkflowEditor {
     /// The titlebar row: the traffic lights' room, Back, the name and its
     /// badge; Builder | Form; Discard, Save and ⋮.
-    fn render_titlebar(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
+    fn render_titlebar(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> Div {
+        let lead = sidebar::beside_traffic_lights(window);
         let state = self.state.as_ref();
         let name = state.map(|s| s.name().to_string()).unwrap_or_default();
         let dirty = state.is_some_and(EditorState::is_dirty);
@@ -1925,7 +1926,7 @@ impl WorkflowEditor {
             .flex_none()
             .items_center()
             .gap(px(8.0))
-            .pl(px(sidebar::BESIDE_TRAFFIC_LIGHTS))
+            .pl(px(lead))
             .pr(px(12.0 + sidebar::WINDOW_CONTROLS_W))
             .h(px(sidebar::TITLEBAR_H))
             .pt(px(sidebar::TITLEBAR_TOP))
@@ -1938,7 +1939,7 @@ impl WorkflowEditor {
                     .absolute()
                     .top_0()
                     .left_0()
-                    .w(px(sidebar::BESIDE_TRAFFIC_LIGHTS))
+                    .w(px(lead))
                     .h_full(),
             )
             .child(

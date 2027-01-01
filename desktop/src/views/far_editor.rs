@@ -183,14 +183,14 @@ impl FarEditorView {
 impl Render for FarEditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
+        let side = sidebar::beside_traffic_lights(window) + sidebar::WINDOW_CONTROLS_W;
         let titlebar = div()
             .flex_none()
             .h(px(sidebar::TITLEBAR_H))
             .pt(px(sidebar::TITLEBAR_TOP))
             // As much on the left as Windows' own buttons take on the right,
             // so the label stays centered.
-            .pl(px(sidebar::BESIDE_TRAFFIC_LIGHTS + sidebar::WINDOW_CONTROLS_W))
-            .pr(px(sidebar::BESIDE_TRAFFIC_LIGHTS + sidebar::WINDOW_CONTROLS_W))
+            .px(px(side))
             .flex()
             .flex_row()
             .items_center()

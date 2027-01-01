@@ -101,6 +101,9 @@
 //! item, and the space past the `+` slot. A double click there is the system's
 //! titlebar action.
 //!
+//! In macOS full screen there are no traffic lights, so the bar starts where
+//! the sidebar's rows do ([`lead_x`]) and the room comes back with them.
+//!
 //! On Windows the window's own buttons sit over the bar's right end
 //! (`elements::window_controls`). The bar keeps their room clear, and a
 //! little more that always moves the window; the tabs, their gaps and the
@@ -120,7 +123,7 @@ use shelbi_app::overlay::palette::{project_indicator, ProjectIndicator};
 use super::name_field::{self, NamePlace};
 use super::project_menu;
 use super::sidebar::{
-    self, SidebarEvent, SidebarHost, TOOLBAR_BUTTON, TOOLBAR_BUTTON_RADIUS, TRAFFIC_LIGHTS_RIGHT, WINDOW_CONTROLS_W,
+    self, SidebarEvent, SidebarHost, ROWS_X, TOOLBAR_BUTTON, TOOLBAR_BUTTON_RADIUS, TRAFFIC_LIGHTS_RIGHT, WINDOW_CONTROLS_W,
 };
 use super::tab_drag::{SharedLayout, TabFrame};
 use super::tab_tearoff;
@@ -155,9 +158,21 @@ const PILL_RADIUS: f32 = SLOT_H / 2.0 - SLOT_PAD;
 /// real lights end at [`TRAFFIC_LIGHTS_RIGHT`], so the bar keeps the frame's
 /// 20pt past them.
 const LIGHTS_GAP: f32 = 20.0;
-/// Where the bar's first item starts: the first tab's slot, or, while the
-/// sidebar is hidden, the Toggle sidebar button.
+/// Where the bar's first item starts beside them: the first tab's slot, or,
+/// while the sidebar is hidden, the Toggle sidebar button.
 pub const LEAD_X: f32 = TRAFFIC_LIGHTS_RIGHT + LIGHTS_GAP;
+/// Where the bar's first item starts: [`LEAD_X`], or in `full_screen`
+/// (`sidebar::full_screen`) wherever puts what it draws in line with the
+/// sidebar's rows. A tab's pill is [`SLOT_PAD`] into its slot and a button
+/// (the toggle, the machine switcher) isn't, so it moves by that as one comes
+/// in, `button` of the way (0 to 1).
+pub fn lead_x(full_screen: bool, button: f32) -> f32 {
+    if full_screen {
+        ROWS_X - SLOT_PAD * (1.0 - button.clamp(0.0, 1.0))
+    } else {
+        LEAD_X
+    }
+}
 /// The room the Toggle sidebar button takes while the sidebar is hidden:
 /// the button, as far from the first pill as the pills are from each other.
 pub const TOGGLE_ROOM: f32 = TOOLBAR_BUTTON + SLOT_PAD;
@@ -253,6 +268,8 @@ pub struct Tab {
 
 /// Everything one bar frame draws.
 pub struct TabBarProps<'a> {
+    /// The window is in macOS full screen (`sidebar::full_screen`).
+    pub full_screen: bool,
     pub tabs: &'a [Tab],
     /// The tab under the pointer (its dot is an `×`).
     pub hovered: Option<&'a str>,
@@ -718,6 +735,8 @@ pub fn render<H: SidebarHost>(props: TabBarProps<'_>, theme: &Theme, cx: &mut Co
     // opens as the sidebar leaves (the tabs step right) and closes as it
     // comes back, the button fading with it.
     let hidden = 1.0 - props.reveal.clamp(0.0, 1.0);
+    let lead = lead_x(props.full_screen, props.switcher.as_ref().map_or(0.0, |s| s.phase).max(hidden));
+    props.layout.borrow_mut().lead = lead;
     let toggle = (hidden > 0.0).then(|| {
         div()
             .flex()
@@ -873,13 +892,13 @@ pub fn render<H: SidebarHost>(props: TabBarProps<'_>, theme: &Theme, cx: &mut Co
         .h(px(TAB_BAR_H))
         // No fill and no rule: it sits on the window's background.
         .text_color(theme.foreground)
-        // The traffic lights' room, up to the first item: it moves the
-        // window (the lights are native buttons over it).
+        // The traffic lights' room (none in full screen), up to the first
+        // item: it moves the window (the lights are native buttons over it).
         .child(
             window_drag::region("tab-bar-drag-lead")
                 .debug_selector(|| "tab-bar-drag-lead".into())
                 .flex_none()
-                .w(px(LEAD_X))
+                .w(px(lead))
                 .h(px(TAB_BAR_H)),
         )
         .children(toggle)
@@ -909,7 +928,7 @@ pub fn render<H: SidebarHost>(props: TabBarProps<'_>, theme: &Theme, cx: &mut Co
                 .debug_selector(|| "tab-bar-drag-top".into())
                 .absolute()
                 .top_0()
-                .left(px(LEAD_X))
+                .left(px(lead))
                 .right(px(WINDOW_CONTROLS_W + DRAG_ROOM))
                 .h(px(sidebar::TITLEBAR_TOP)),
         )

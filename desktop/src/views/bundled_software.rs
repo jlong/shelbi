@@ -30,7 +30,7 @@ use crate::theme::style::{self, ButtonContent, ButtonKind, ButtonSize, Type, Typ
 use crate::theme::{self, Theme};
 use crate::elements::{window_controls, window_drag};
 use crate::views::about::{heading_type, open_url};
-use crate::views::sidebar::{BESIDE_TRAFFIC_LIGHTS, TITLEBAR_H, TITLEBAR_TOP, WINDOW_CONTROLS_W};
+use crate::views::sidebar::{beside_traffic_lights, TITLEBAR_H, TITLEBAR_TOP, WINDOW_CONTROLS_W};
 
 /// The window's size (the frame's).
 pub const SIZE: (f32, f32) = (1000.0, 760.0);
@@ -157,7 +157,7 @@ impl BundledSoftwareView {
             .clone()
     }
 
-    fn render_header(&self, theme: &Theme) -> impl IntoElement {
+    fn render_header(&self, theme: &Theme, window: &Window) -> impl IntoElement {
         let done = style::button("bundled-done", "Done", ButtonKind::Primary, ButtonSize::Small, false, theme)
             .on_click(|_: &ClickEvent, window, _| window.remove_window());
         div()
@@ -167,10 +167,11 @@ impl BundledSoftwareView {
             .items_center()
             .h(px(TITLEBAR_H))
             .pt(px(TITLEBAR_TOP))
-            .pl(px(BESIDE_TRAFFIC_LIGHTS))
+            .pl(px(beside_traffic_lights(window)))
             .pr(px(12.0 + WINDOW_CONTROLS_W))
             .child(
                 div()
+                    .debug_selector(|| "bundled-title".into())
                     .flex()
                     .flex_1()
                     .items_center()
@@ -436,7 +437,7 @@ impl Render for BundledSoftwareView {
             .flex_col()
             .child(card::backdrop(&theme))
             .font_family(style::UI_FAMILY)
-            .child(self.render_header(&theme))
+            .child(self.render_header(&theme, window))
             .child(
                 card::under_title_bar()
                     .flex_row()
@@ -492,6 +493,19 @@ mod tests {
     fn done_sits_beside_windows_own_buttons(cx: &mut TestAppContext) {
         let (_, cx) = open(cx);
         crate::elements::window_controls::test_log::assert_clear(cx, &["bundled-done"]);
+    }
+
+    #[gpui::test]
+    fn the_title_takes_the_traffic_lights_room_in_full_screen(cx: &mut TestAppContext) {
+        use crate::platform::full_screen::toggle;
+        let (_, cx) = open(cx);
+        let size = cx.update(|window, _| window.viewport_size());
+        let left = |cx: &mut VisualTestContext| cx.debug_bounds("bundled-title").unwrap().left();
+        assert_eq!(left(cx), px(crate::views::sidebar::BESIDE_TRAFFIC_LIGHTS));
+        toggle(cx, size);
+        assert_eq!(left(cx), px(12.0), "as far from the edge as Done is from the other");
+        toggle(cx, size);
+        assert_eq!(left(cx), px(crate::views::sidebar::BESIDE_TRAFFIC_LIGHTS));
     }
 
     #[gpui::test]
