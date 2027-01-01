@@ -354,7 +354,12 @@ squash-merged pull request, not a direct push.
 
 4. Run the [local dry run](#local-dry-run) and
    [artifact verification](#local-artifact-verification).
-5. Tag the merged commit and push. Only tags matching `v*.*.*` start the
+5. On a Mac, with the screen unlocked and nothing else running, run the
+   performance check: `scripts/perf/check.sh` (about 30 minutes; see
+   `scripts/perf/README.md`). Release only on `PASS` (exit 0). `REGRESSION`
+   (exit 1) names the budget that was exceeded. `INCONCLUSIVE` (exit 3)
+   means a run was too noisy or incomplete to judge, so rerun it.
+6. Tag the merged commit and push. Only tags matching `v*.*.*` start the
    publishing path, and the `release` job asserts the tag points at the commit it
    checks out, so tag the exact commit on `main`:
 
@@ -363,7 +368,7 @@ squash-merged pull request, not a direct push.
    git push origin "v$VERSION"
    ```
 
-6. Watch the run. No environment approval is configured, so the jobs proceed
+7. Watch the run. No environment approval is configured, so the jobs proceed
    without a manual gate (unless you have added a required-reviewer rule as
    described under [Permissions and environments](#permissions-and-environments)).
    If a macOS job is cancelled after 15 minutes without a step, see

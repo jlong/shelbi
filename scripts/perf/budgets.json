@@ -1,0 +1,291 @@
+{
+ "reference_machine": "Apple M2, 8 cores, 16 GB, macOS 26.4, AC power (mac2). Baseline runs: the project docs' Research/perf-regression-check-baseline.md",
+ "load_ceiling_per_core": 0.75,
+ "budgets": [
+  {
+   "suite": "hub",
+   "scenario": "local-1",
+   "metric": "hub_spawns_per_min",
+   "max": 3,
+   "unit": "/min",
+   "kind": "count",
+   "selftest": true,
+   "why": "0 after hub-idle-cpu; 0.18.0 started about 190 a minute (a cat per marker file per tick)",
+   "regression": "the idle hub starts processes again (hub-idle-cpu: a cat per marker file per poll tick)"
+  },
+  {
+   "suite": "hub",
+   "scenario": "local-1",
+   "metric": "hub_cpu_pct",
+   "max": 1.0,
+   "unit": "%",
+   "kind": "cpu",
+   "why": "the one-project idle hub, against the below-1% one-session budget"
+  },
+  {
+   "suite": "hub",
+   "scenario": "local-4",
+   "metric": "hub_spawns_per_min",
+   "max": 6,
+   "unit": "/min",
+   "kind": "count",
+   "why": "0 after hub-idle-cpu (origin_url cached); 0.18.0 about 770",
+   "regression": "process starts scale with projects again (marker reads or git remote per tick)"
+  },
+  {
+   "suite": "hub",
+   "scenario": "local-4",
+   "metric": "hub_cpu_pct",
+   "max": 2.0,
+   "unit": "%",
+   "kind": "cpu",
+   "why": "four idle projects; timer wakeups only"
+  },
+  {
+   "suite": "hub",
+   "scenario": "down-1",
+   "metric": "hub_spawns_per_min",
+   "max": 15,
+   "unit": "/min",
+   "kind": "count",
+   "why": "relay retries back off 5 s doubling to 30 s; 0.18.0 about 65",
+   "regression": "a down machine is retried without backoff again"
+  },
+  {
+   "suite": "hub",
+   "scenario": "down-1",
+   "metric": "hub_cpu_pct",
+   "max": 1.5,
+   "unit": "%",
+   "kind": "cpu",
+   "why": "one project on a down remote"
+  },
+  {
+   "suite": "hub",
+   "scenario": "down-3",
+   "metric": "ssh_relay_starts_per_min",
+   "max": 6,
+   "unit": "/min",
+   "kind": "count",
+   "why": "relay starts are single-flight per machine across projects: three projects cost what one does; 0.18.0 about 46",
+   "regression": "projects on one down machine each start their own relays again (no shared backoff)"
+  },
+  {
+   "suite": "hub",
+   "scenario": "down-3",
+   "metric": "hub_spawns_per_min",
+   "max": 20,
+   "unit": "/min",
+   "kind": "count",
+   "why": "0.18.0 about 60",
+   "regression": "a down machine costs process starts per project again"
+  },
+  {
+   "suite": "hub",
+   "scenario": "down-3",
+   "metric": "hub_cpu_pct",
+   "max": 2.0,
+   "unit": "%",
+   "kind": "cpu",
+   "why": "three projects on a down remote"
+  },
+  {
+   "suite": "desktop",
+   "scenario": "quiet",
+   "metric": "app_cpu_pct",
+   "max": 1.0,
+   "unit": "%",
+   "kind": "cpu",
+   "needs_screen": true,
+   "why": "the below-1% one-session idle budget: 0.50% in desktop-working-cpu's runs (Dec 31, unlocked, load 2 to 5), 0.27% in dt-terminal-perf-multiclient"
+  },
+  {
+   "suite": "desktop",
+   "scenario": "quiet",
+   "metric": "draws_per_s",
+   "max": 1.0,
+   "unit": "/s",
+   "kind": "count",
+   "needs_screen": true,
+   "why": "a quiet window draws nothing once the cursor stops blinking: 0 in desktop-working-cpu's runs (Dec 31, unlocked, load 2 to 5)",
+   "regression": "something keeps a quiet window drawing"
+  },
+  {
+   "suite": "desktop",
+   "scenario": "quiet",
+   "metric": "hub_cpu_pct",
+   "max": 1.0,
+   "unit": "%",
+   "kind": "cpu",
+   "why": "the sandbox daemon behind one quiet session"
+  },
+  {
+   "suite": "desktop",
+   "scenario": "quiet",
+   "metric": "app_spawns_per_min",
+   "max": 2,
+   "unit": "/min",
+   "kind": "count",
+   "why": "an idle app has no reason to start processes",
+   "provisional": true,
+   "regression": "the idle app starts processes on a timer"
+  },
+  {
+   "suite": "desktop",
+   "scenario": "working",
+   "metric": "draws_per_s",
+   "max": 1.0,
+   "unit": "/s",
+   "kind": "count",
+   "needs_screen": true,
+   "selftest": true,
+   "why": "the system animates a working dot (desktop-working-cpu): 0 in desktop-working-cpu's runs (Dec 31, unlocked, load 2 to 5); with gpui drawing it, 12/s (no-layers), and at every vsync, 60/s (vsync-loop, desktop-idle-cpu)",
+   "regression": "a working dot draws the window again (desktop-working-cpu, or desktop-idle-cpu's per-vsync loop)"
+  },
+  {
+   "suite": "desktop",
+   "scenario": "working",
+   "metric": "app_cpu_pct",
+   "max": 1.0,
+   "unit": "%",
+   "kind": "cpu",
+   "needs_screen": true,
+   "why": "0.60% in desktop-working-cpu's runs (Dec 31, unlocked, load 2 to 5); 4.3% before desktop-working-cpu, 21% before desktop-idle-cpu. One number to tighten as it comes down"
+  },
+  {
+   "suite": "desktop",
+   "scenario": "windows-2",
+   "metric": "draws_per_s",
+   "max": 2.0,
+   "unit": "/s",
+   "kind": "count",
+   "needs_screen": true,
+   "why": "two working windows: 0 in desktop-working-cpu's runs (Dec 31, unlocked, load 2 to 5); 20.6/s before desktop-working-cpu, 84/s before desktop-idle-cpu",
+   "regression": "working dots draw their windows again"
+  },
+  {
+   "suite": "desktop",
+   "scenario": "windows-2",
+   "metric": "app_cpu_pct",
+   "max": 1.5,
+   "unit": "%",
+   "kind": "cpu",
+   "needs_screen": true,
+   "why": "0.50% in desktop-working-cpu's runs (Dec 31, unlocked, load 2 to 5); 7.1% before desktop-working-cpu"
+  },
+  {
+   "suite": "desktop",
+   "scenario": "hidden-output",
+   "metric": "draws_per_s",
+   "max": 2.0,
+   "unit": "/s",
+   "kind": "count",
+   "needs_screen": true,
+   "why": "output in a session that isn't shown draws nothing: 0 in desktop-working-cpu's runs (Dec 31, unlocked, load 2 to 5)",
+   "regression": "hidden terminal output redraws the window"
+  },
+  {
+   "suite": "desktop",
+   "scenario": "hidden-output",
+   "metric": "app_cpu_pct",
+   "max": 1.5,
+   "unit": "%",
+   "kind": "cpu",
+   "needs_screen": true,
+   "why": "0.90% in desktop-working-cpu's runs (Dec 31, unlocked, load 2 to 5), with a line of output a second"
+  },
+  {
+   "suite": "active",
+   "scenario": "stream-claude-session",
+   "metric": "palette_p50_ms",
+   "max": 40,
+   "unit": "ms",
+   "kind": "latency",
+   "needs_screen": true,
+   "why": "the palette opens in 10 to 17 ms p50 while a capture streams (dt-terminal-perf-multiclient)"
+  },
+  {
+   "suite": "active",
+   "scenario": "stream-claude-session",
+   "metric": "palette_max_ms",
+   "max": 120,
+   "unit": "ms",
+   "kind": "latency",
+   "needs_screen": true,
+   "why": "18 ms worst recorded"
+  },
+  {
+   "suite": "active",
+   "scenario": "many",
+   "metric": "hidden_frames_per_s",
+   "max": 1.0,
+   "unit": "/s",
+   "kind": "count",
+   "needs_screen": true,
+   "why": "six hidden sessions streaming draw no frames",
+   "regression": "hidden sessions draw"
+  },
+  {
+   "suite": "active",
+   "scenario": "many",
+   "metric": "switch_p50_ms",
+   "max": 60,
+   "unit": "ms",
+   "kind": "latency",
+   "needs_screen": true,
+   "why": "21 ms p50 recorded; 141 ms before the font enumeration fix"
+  },
+  {
+   "suite": "active",
+   "scenario": "many",
+   "metric": "switch_max_ms",
+   "max": 200,
+   "unit": "ms",
+   "kind": "latency",
+   "needs_screen": true,
+   "why": "23 ms worst recorded"
+  },
+  {
+   "suite": "active",
+   "scenario": "many",
+   "metric": "switch_failures",
+   "max": 0,
+   "unit": "",
+   "kind": "count",
+   "needs_screen": true,
+   "why": "every switch paints",
+   "regression": "a switch never painted its session"
+  },
+  {
+   "suite": "active",
+   "scenario": "churn",
+   "metric": "churn_failures",
+   "max": 0,
+   "unit": "",
+   "kind": "count",
+   "why": "every attach gets its replay",
+   "regression": "an attach after a detach never got output"
+  },
+  {
+   "suite": "active",
+   "scenario": "churn",
+   "metric": "app_rss_growth_mib",
+   "max": 20,
+   "unit": "MiB",
+   "kind": "memory",
+   "provisional": true,
+   "why": "a baseline for 60 detach/attach cycles; set from the first measured runs"
+  },
+  {
+   "suite": "active",
+   "scenario": "churn",
+   "metric": "sessions_rss_growth_mib",
+   "max": 4,
+   "unit": "MiB",
+   "kind": "memory",
+   "provisional": true,
+   "why": "the sessions' memory across 60 clients coming and going"
+  }
+ ],
+ "note": "Each budget is one number: tighten it in place when a fix lands (and say why), and keep the old value's measurement in `why`."
+}

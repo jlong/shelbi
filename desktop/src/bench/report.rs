@@ -238,6 +238,69 @@ impl ManyResult {
     }
 }
 
+/// The churn case: the real session view attached and detached over and
+/// over, resident memory before the first cycle and after the last.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChurnResult {
+    pub cycles: usize,
+    /// Cycles whose attach never fed output.
+    pub failures: usize,
+    /// Detach plus attach until the replay was fed.
+    pub attach_ms: Spread,
+    pub app_rss_before_kib: Option<u64>,
+    pub app_rss_after_kib: Option<u64>,
+    /// The two sessions' processes, summed.
+    pub sessions_rss_before_kib: Option<u64>,
+    pub sessions_rss_after_kib: Option<u64>,
+}
+
+impl ChurnResult {
+    pub fn new(
+        cycles: usize,
+        failures: usize,
+        attach: &[Duration],
+        app_before: Option<u64>,
+        app_after: Option<u64>,
+        sessions_before: Option<u64>,
+        sessions_after: Option<u64>,
+    ) -> ChurnResult {
+        ChurnResult {
+            cycles,
+            failures,
+            attach_ms: Spread::of(attach),
+            app_rss_before_kib: app_before,
+            app_rss_after_kib: app_after,
+            sessions_rss_before_kib: sessions_before,
+            sessions_rss_after_kib: sessions_after,
+        }
+    }
+
+    fn growth(before: Option<u64>, after: Option<u64>) -> String {
+        match (before, after) {
+            (Some(b), Some(a)) => format!(
+                "{:.1} -> {:.1} MiB ({:+.1} MiB)",
+                b as f64 / 1024.0,
+                a as f64 / 1024.0,
+                (a as f64 - b as f64) / 1024.0
+            ),
+            _ => "not read".to_string(),
+        }
+    }
+
+    pub fn print(&self) {
+        println!(
+            "\n== churn: {} attach/detach cycles ({} never fed)",
+            self.cycles, self.failures
+        );
+        println!("   attach until fed: {}", self.attach_ms.short());
+        println!("   app memory: {}", Self::growth(self.app_rss_before_kib, self.app_rss_after_kib));
+        println!(
+            "   sessions' memory: {}",
+            Self::growth(self.sessions_rss_before_kib, self.sessions_rss_after_kib)
+        );
+    }
+}
+
 /// Everything one run measured.
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
@@ -247,6 +310,7 @@ pub struct Report {
     pub cases: Vec<CaseResult>,
     pub idle: Option<IdleResult>,
     pub many: Option<ManyResult>,
+    pub churn: Option<ChurnResult>,
 }
 
 impl Report {
@@ -258,6 +322,7 @@ impl Report {
             cases: Vec::new(),
             idle: None,
             many: None,
+            churn: None,
         }
     }
 
@@ -302,6 +367,16 @@ impl Report {
                 m.switch_ms.max,
                 m.shown_frame_ms.p95,
                 m.shown_cpu_pct
+            );
+        }
+        if let Some(c) = &self.churn {
+            println!(
+                "Churn ({} cycles, {} failed): attach p50 {:.0} ms; app {}; sessions {}",
+                c.cycles,
+                c.failures,
+                c.attach_ms.p50,
+                ChurnResult::growth(c.app_rss_before_kib, c.app_rss_after_kib),
+                ChurnResult::growth(c.sessions_rss_before_kib, c.sessions_rss_after_kib)
             );
         }
     }

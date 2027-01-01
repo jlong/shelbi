@@ -125,6 +125,10 @@ pub fn cover() -> impl IntoElement {
 /// Let the system animate the dots. The app says so before its first window;
 /// an offscreen render doesn't, as it would miss them.
 pub fn use_layers() {
+    #[cfg(feature = "bench")]
+    if super::looping::regress("no-layers") {
+        return;
+    }
     LAYERS.with(|l| l.set(true));
 }
 

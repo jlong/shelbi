@@ -6,7 +6,8 @@
 # Usage: desktop/scripts/bench-term.sh [bench options]
 #   --input claude,yes,...   inputs to stream (default all four)
 #   --source direct|session  where the output comes from (default both)
-#   --skip-stream / --skip-idle / --skip-many
+#   --skip-stream / --skip-idle / --skip-many / --skip-churn
+#   --on-top                 open the window above every other (none can cover it)
 #   --json <file>            append the results as one JSON line
 #   --label <text>           name the run in the table
 #   $SHELBI_BENCH_CLI        the `shelbi` CLI that runs the sandboxed sessions
