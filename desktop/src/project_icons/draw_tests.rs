@@ -1,4 +1,5 @@
 use super::*;
+use crate::project_icons::{BADGE_CENTER, BADGE_ROOM};
 
 const RED: [u8; 4] = [255, 0, 0, 255];
 const BLUE: [u8; 4] = [0, 0, 255, 255];
@@ -214,8 +215,11 @@ fn an_svg_nested_past_reason_is_refused_and_one_within_it_is_drawn() {
 #[test]
 fn the_working_dots_room_is_cut_from_the_corner_alone() {
     let whole = RgbaImage::from_pixel(32, 32, Rgba(RED));
-    let cut = notched(&whole, 13.0 / 16.0, 4.5 / 16.0);
-    assert_eq!(at(&cut, 0.8, 0.8)[3], 0);
+    let cut = notched(&whole, BADGE_CENTER, BADGE_ROOM);
+    assert_eq!(at(&cut, BADGE_CENTER, BADGE_CENTER)[3], 0);
+    // Out to the edges below and to the right of the dot's middle.
+    assert_eq!(at(&cut, 0.99, BADGE_CENTER)[3], 0);
+    assert_eq!(at(&cut, BADGE_CENTER, 0.99)[3], 0);
     for (x, y) in [(0.0, 0.0), (0.5, 0.5), (0.99, 0.0), (0.0, 0.99)] {
         assert_eq!(at(&cut, x, y), RED);
     }
@@ -238,7 +242,7 @@ fn the_piece_fills_the_room_evenly_over_any_background() {
     let faint = RgbaImage::from_pixel(40, 40, Rgba([0, 0, 255, 128]));
     let edged = RgbaImage::from_fn(40, 40, |x, y| Rgba([200, 90, 10, (320 - 4 * (x + y).min(80)) as u8]));
     for whole in [solid, faint, edged].map(rounded) {
-        let cut = notched(&whole, 13.0 / 16.0, 4.5 / 16.0);
+        let cut = notched(&whole, BADGE_CENTER, BADGE_ROOM);
         let piece = piece(&whole, &cut);
         for ground in [[0.0, 0.0, 0.0, 0.0], [1.0; 4], [0.1, 0.4, 0.2, 1.0]] {
             for shown in [0.0, 0.25, 0.5, 1.0] {
@@ -252,7 +256,9 @@ fn the_piece_fills_the_room_evenly_over_any_background() {
                 }
             }
         }
-        let outside = |x: u32, y: u32| (x as f32 - 32.0).hypot(y as f32 - 32.0) > 13.0;
+        // A pixel's middle further than the room's radius and half a pixel.
+        let (middle, room) = (BADGE_CENTER * 40.0, BADGE_ROOM * 40.0 + 0.75);
+        let outside = |x: u32, y: u32| (x as f32 + 0.5 - middle).hypot(y as f32 + 0.5 - middle) > room;
         assert!(piece.enumerate_pixels().all(|(x, y, p)| !outside(x, y) || p[3] == 0), "nothing beyond the room");
     }
 }

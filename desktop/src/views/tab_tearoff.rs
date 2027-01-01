@@ -492,6 +492,9 @@ pub fn ghost(
                 .flex_none()
                 .items_center()
                 .w((lead + px(TAB_GAP)) * dot_room)
+                // As tall as the pill: a working icon's dot reaches past the
+                // icon's bottom, and this clips to its own box.
+                .h_full()
                 .overflow_hidden()
                 .opacity(dot_room)
                 .child(

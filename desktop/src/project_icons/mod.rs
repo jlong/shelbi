@@ -42,7 +42,9 @@ pub const PREVIEW_SIDE: f32 = 20.0;
 
 /// The working dot on an icon's corner, as shares of the icon's side: its
 /// middle, across and down, its width, and the radius of the room round it.
-pub const BADGE_CENTER: f32 = 13.0 / 16.0;
+/// In a tab the middle is 18.25pt in, so the dot reaches 2pt past the icon's
+/// bottom right, out over the corner it rounds off.
+pub const BADGE_CENTER: f32 = 13.0 / 16.0 + 2.0 / TAB_SIDE;
 pub const BADGE_SIDE: f32 = 6.0 / 16.0;
 pub const BADGE_ROOM: f32 = 4.5 / 16.0;
 

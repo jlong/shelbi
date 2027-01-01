@@ -31,6 +31,13 @@ bite in it and nothing there.
   corner (185.4 on 824), filling the box. It takes the smaller of the mask and
   the icon's own alpha, so an icon already that shape, or round, isn't thinned
   at its edge.
+- **The dot on the corner, not inside it** (`icon-dot-nudge`). Its middle is
+  `BADGE_CENTER` of the icon's side across and down: 18.25pt of 20, so the
+  7.5pt dot reaches 2pt past the icon's bottom right. The room and the piece
+  are cut round the same middle, so the gap stays even and the piece still
+  fills it exactly. Past the icon's box the dot still has 8pt of the pill
+  below it and 6pt of the gap before the name. The drag ghost's icon box
+  clips, so it is as tall as the pill.
 - **20pt in a tab**, from 16. The `x` and the closing spinner sit in the middle
   of the same 20pt, so the name doesn't move. A tab with only a dot is as it
   was.
