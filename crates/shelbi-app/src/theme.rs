@@ -655,6 +655,16 @@ pub fn project_pulse_alpha(phase: f32) -> f32 {
 /// blink. Both clients animate at it.
 pub const PROJECT_PULSE_PERIOD: std::time::Duration = std::time::Duration::from_millis(1143);
 
+/// A pairing QR code's dark modules (Settings ▸ Phones ▸ Add Phone). Not a
+/// theme token and never changed by one: a camera reads a code most reliably
+/// as black on white, and some don't read an inverted or tinted one at all,
+/// so both clients paint the code in these two colors in every theme.
+pub const QR_INK: Rgb = Rgb::hex(0x000000);
+
+/// A pairing QR code's light modules and quiet zone, [`QR_INK`]'s ground.
+/// Fixed for the same reason.
+pub const QR_PAPER: Rgb = Rgb::hex(0xffffff);
+
 /// The appearance a `theme:` setting resolves to. `system_is_dark` as in
 /// [`Theme::for_preference`].
 pub fn resolve_appearance(pref: ThemePreference, system_is_dark: Option<bool>) -> Appearance {

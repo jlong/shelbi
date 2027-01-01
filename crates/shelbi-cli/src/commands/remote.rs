@@ -10,6 +10,9 @@
 //!   the dialog: find the host's sessions, connect, remember it in the recent
 //!   remote sessions, and hand this terminal to the host's Shelbi, reconnecting
 //!   when `ssh` drops.
+//! - `shelbi remote pair` and `shelbi remote phones` pair phones (Shelbi
+//!   Remote) with this machine, list them and remove one
+//!   ([`super::remote_phones`]).
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Subcommand;
@@ -39,6 +42,22 @@ pub enum RemoteCmd {
         /// The project on that machine. Optional when it has just one.
         project: Option<String>,
     },
+    /// Pair a phone (Shelbi Remote) with this machine: show a code to scan.
+    /// The code works once, for 10 minutes. The phone's key is added to
+    /// `authorized_keys`, limited to `shelbi relay`.
+    Pair(super::remote_phones::PairArgs),
+    /// What a pairing code's one-time key runs (sshd starts it): reads the
+    /// phone's key on stdin and puts it in place of the one-time key.
+    #[command(hide = true, name = "pair-accept")]
+    PairAccept {
+        /// The pairing.
+        id: String,
+    },
+    /// The phones paired with this machine, with when each last connected.
+    Phones {
+        #[command(subcommand)]
+        cmd: Option<super::remote_phones::PhonesCmd>,
+    },
 }
 
 pub fn run(cmd: RemoteCmd) -> Result<()> {
@@ -48,6 +67,9 @@ pub fn run(cmd: RemoteCmd) -> Result<()> {
             Ok(())
         }
         RemoteCmd::Connect { host, project } => connect(&host, project.as_deref()),
+        RemoteCmd::Pair(args) => super::remote_phones::pair(args),
+        RemoteCmd::PairAccept { id } => super::remote_phones::pair_accept(&id),
+        RemoteCmd::Phones { cmd } => super::remote_phones::phones(cmd),
     }
 }
 

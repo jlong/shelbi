@@ -122,6 +122,7 @@ use super::navigation::{NavigationEvent, NavigationPage};
 use super::orchestrator::OrchestratorPage;
 use super::issues_settings::IssuesSettingsPage;
 use super::changelog_storage::ChangelogSettingsPage;
+use super::settings_phones::PhonesSettings;
 use super::docs_settings::DocsSettingsPage;
 use super::properties::PropertiesPage;
 use super::settings_nav::SettingsPage;
@@ -547,6 +548,8 @@ pub struct SettingsView {
     docs: Entity<DocsSettingsPage>,
     /// The project's Changelog page: where its changelog is stored.
     changelog: Entity<ChangelogSettingsPage>,
+    /// Settings ▸ Phones: the phones paired for Shelbi Remote.
+    phones: Entity<PhonesSettings>,
     /// The Add machine / Configure machine dialog while it's open, and what
     /// had the keyboard before it (it gets it back).
     machine_form: Option<OpenForm>,
@@ -606,6 +609,7 @@ impl SettingsView {
         let issues = cx.new(|cx| IssuesSettingsPage::new(handle, window, cx));
         let docs = cx.new(|cx| DocsSettingsPage::new(handle, window, cx));
         let changelog = cx.new(|cx| ChangelogSettingsPage::new(handle, window, cx));
+        let phones = cx.new(PhonesSettings::new);
         let range = |r: &std::ops::RangeInclusive<u8>| *r.start() as i32..=*r.end() as i32;
         let initial = Translucency::default();
         let opacity_slider = cx.new(|cx| {
@@ -765,6 +769,7 @@ impl SettingsView {
             issues,
             docs,
             changelog,
+            phones,
             machine_form: None,
             scroll: ScrollHandle::new(),
             loaded: false,
@@ -929,6 +934,11 @@ impl SettingsView {
     #[cfg(any(test, feature = "visual-check"))]
     pub(crate) fn docs(&self) -> Entity<DocsSettingsPage> {
         self.docs.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn phones(&self) -> Entity<PhonesSettings> {
+        self.phones.clone()
     }
 
     #[cfg(test)]
@@ -1175,6 +1185,7 @@ impl SettingsView {
                 SettingsPage::Issues => self.issues.update(cx, |p, _| p.reload_when_drawn()),
                 SettingsPage::Docs => self.docs.update(cx, |p, _| p.reload_when_drawn()),
                 SettingsPage::Changelog => self.changelog.update(cx, |p, _| p.reload_when_drawn()),
+                SettingsPage::Phones => self.phones.update(cx, |p, _| p.reload_when_drawn()),
                 _ => {}
             }
             self.page = page;
@@ -2466,6 +2477,8 @@ impl Render for SettingsView {
             SettingsPage::Docs => page.p_0().overflow_hidden().child(self.docs.clone()),
             // Where the project's changelog is stored, on the scaffold.
             SettingsPage::Changelog => page.p_0().overflow_hidden().child(self.changelog.clone()),
+            // The phones paired for Shelbi Remote, on the scaffold.
+            SettingsPage::Phones => page.p_0().overflow_hidden().child(self.phones.clone()),
             // Drawn above, on its own scroll.
             SettingsPage::Terminal => page,
         };
@@ -2485,6 +2498,7 @@ impl Render for SettingsView {
                     | SettingsPage::Issues
                     | SettingsPage::Docs
                     | SettingsPage::Changelog
+                    | SettingsPage::Phones
                     | SettingsPage::Terminal
             )
         });
@@ -2514,6 +2528,7 @@ pub fn page_selector(page: SettingsPage) -> &'static str {
         SettingsPage::Appearance => "settings-page-appearance",
         SettingsPage::Keybindings => "settings-page-keybindings",
         SettingsPage::Terminal => "settings-page-terminal",
+        SettingsPage::Phones => "settings-page-phones",
         SettingsPage::Workflows => "settings-page-workflows",
         SettingsPage::Agents => "settings-page-agents",
         SettingsPage::Workspaces => "settings-page-workspaces",

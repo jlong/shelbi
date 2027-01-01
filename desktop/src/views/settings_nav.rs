@@ -47,6 +47,7 @@ impl PageLook for SettingsPage {
             SettingsPage::Appearance => icons::SWATCH,
             SettingsPage::Keybindings => icons::KEYBOARD_KEY,
             SettingsPage::Terminal => icons::COMMAND_LINE,
+            SettingsPage::Phones => icons::DEVICE_PHONE_MOBILE,
             SettingsPage::Workspaces => icons::FOLDER,
             SettingsPage::Workflows => icons::VIEW_COLUMNS,
             SettingsPage::Agents => icons::ROBOT,
@@ -68,6 +69,7 @@ impl PageLook for SettingsPage {
             SettingsPage::Appearance => "settings-nav-appearance",
             SettingsPage::Keybindings => "settings-nav-keybindings",
             SettingsPage::Terminal => "settings-nav-terminal",
+            SettingsPage::Phones => "settings-nav-phones",
             SettingsPage::Workspaces => "settings-nav-workspaces",
             SettingsPage::Workflows => "settings-nav-workflows",
             SettingsPage::Agents => "settings-nav-agents",
@@ -282,11 +284,11 @@ mod tests {
         let distinct: std::collections::HashSet<_> = icons.iter().collect();
         assert_eq!(distinct.len(), all.len() - 1);
         // This client offers every page, numbered ⌃1 to ⌃9 in sidebar order
-        // (the last four have no number).
+        // (the last five have no number).
         assert_eq!(SettingsNav::default().available(), shelbi_app::settings::PageSet::ALL);
         assert_eq!(
             all.iter().map(|p| p.shortcut()).collect::<Vec<_>>(),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9].map(Some).into_iter().chain([None, None, None, None]).collect::<Vec<_>>()
+            [1, 2, 3, 4, 5, 6, 7, 8, 9].map(Some).into_iter().chain([None; 5]).collect::<Vec<_>>()
         );
         assert_eq!(SettingsPage::Appearance.icon(), icons::SWATCH);
         assert_eq!(SettingsPage::Appearance.selector(), "settings-nav-appearance");

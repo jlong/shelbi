@@ -58,7 +58,10 @@ fn rules_state_on(tracker: &str) -> ShellState {
         }
     });
     st.dispatch_effect(Effect::OpenSettings);
+    // Issues has no number: Agents' (9), then one down.
     type_key(&mut st, '9');
+    press(&mut st, KeyCode::Down);
+    press(&mut st, KeyCode::Enter);
     settle_agents(&mut st, "the rules load and are counted", |st| {
         st.settings.issues().board_shown() && st.settings.issues().board().list().total_line().is_some()
     });

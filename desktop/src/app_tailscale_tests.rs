@@ -208,7 +208,7 @@ fn assert_opens_alone(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) {
     let row = |n: u8| crate::keys::test_keys::row_spec(&format!("ctrl-{n}"));
     vcx(cx, h).simulate_keystrokes(&row(3));
     assert_eq!(view.read_with(cx, |v, _| v.page()), SettingsPage::Keybindings);
-    vcx(cx, h).simulate_keystrokes(&row(5));
+    vcx(cx, h).simulate_keystrokes(&row(6));
     assert_eq!(view.read_with(cx, |v, _| v.page()), SettingsPage::Keybindings);
 }
 

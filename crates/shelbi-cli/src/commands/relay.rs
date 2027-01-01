@@ -49,7 +49,9 @@
 //!   by version. `--device` names the paired phone it serves, so the
 //!   per-device rules in `remote.yaml` apply.
 //!
-//! A relay started with `--device` serves a phone, and offers only what a
+//! A relay started with `--device` serves a phone only while that phone is
+//! paired (`shelbi_app::phones`): it won't start for one that isn't, and it
+//! ends within half a second of the phone being removed. It offers only what a
 //! phone needs: `remote`, and `session` for the orchestrator and workspace
 //! agents the remote API names to attach to. Everything else (`query`,
 //! `control`, `changes`, `pane`, `drop`, `simulator`, `session`'s other
@@ -83,6 +85,10 @@ pub struct Args {
 /// Dispatch `shelbi relay`: serve the relay protocol over stdin/stdout until the
 /// channel closes.
 pub fn run(args: Args) -> Result<()> {
+    if let Some(device) = &args.device {
+        // Only while it is paired: removing it ends this relay.
+        super::remote_phones::guard_relay(device)?;
+    }
     let root = shelbi_state::sessions_dir()?;
     remove_old_drops();
     let read: Box<dyn Read + Send> = Box::new(stdin());

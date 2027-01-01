@@ -438,6 +438,7 @@ fn the_remote_window_opens_every_view_over_the_relay(cx: &mut TestAppContext) {
         SettingsPage::General,
         SettingsPage::Keybindings,
         SettingsPage::Terminal,
+        SettingsPage::Phones,
         SettingsPage::Workspaces,
         SettingsPage::Workflows,
         SettingsPage::Agents,

@@ -162,6 +162,7 @@ pub mod settings;
 pub mod sim_setup;
 pub mod ssh_dialog;
 pub mod settings_nav;
+pub mod settings_phones;
 pub mod settings_ui;
 pub mod shell_tab;
 pub mod terminal_preview;

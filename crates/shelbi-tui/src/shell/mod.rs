@@ -203,7 +203,15 @@ enum SettingsMsg {
     Changelog(String, Box<shelbi_app::changelog_storage::StorageDone>),
     /// A piece of the Changelog page's set-up work, for a project.
     ChangelogSetup(String, Box<shelbi_app::changelog_storage::StorageDone>),
+    /// A piece of Settings ▸ Phones' work.
+    Phones(Box<shelbi_app::settings::phones::PhonesDone>),
 }
+
+/// Where Settings ▸ Phones works: this computer's phones and
+/// `authorized_keys` in production, a refusal in tests (which must never
+/// touch the user's `~/.ssh`).
+pub(crate) type PhonesEnvFor =
+    Arc<dyn Fn() -> Result<shelbi_app::settings::phones::PhonesEnv, String> + Send + Sync>;
 
 /// How the Changelog's storage asks a project's hub: this machine's in
 /// production, a refusal (or a test's fake) in tests.
@@ -987,6 +995,9 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
             state.dirty = true;
         }
         if state.tick_docs_setup() {
+            state.dirty = true;
+        }
+        if state.tick_phones() {
             state.dirty = true;
         }
         if state.poll_retry_notices(Instant::now()) {
@@ -1857,6 +1868,8 @@ struct ShellState {
     /// Where the Changelog is stored: Settings ▸ Changelog's and the
     /// Changelog page's set-up screen's hub.
     changelog_ask: ChangelogAskFor,
+    /// Where Settings ▸ Phones works.
+    phones_env: PhonesEnvFor,
     /// Detects General's installed tools (disk in production; a fixture in
     /// tests).
     tools_reader: ToolsReader,
@@ -2118,6 +2131,12 @@ impl ShellState {
             Arc::new(|_| shelbi_app::changelog_storage::StorageReply::Failed("tests reach no hub".into()))
         });
         #[cfg(not(test))]
+        let phones_env: PhonesEnvFor = Arc::new(|| {
+            shelbi_app::settings::phones::PhonesEnv::live(shelbi_app::phones::this_shelbi())
+        });
+        #[cfg(test)]
+        let phones_env: PhonesEnvFor = Arc::new(|| Err("tests touch no authorized_keys".to_string()));
+        #[cfg(not(test))]
         let orchestrator_restarter: OrchestratorRestarter =
             Arc::new(|project| shelbi_app::settings::orchestrator::restart(project, None));
         #[cfg(test)]
@@ -2272,6 +2291,7 @@ impl ShellState {
             tracker_service,
             docs_ports,
             changelog_ask,
+            phones_env,
             tools_reader,
             tailscale_reader,
             panel_tools,
@@ -4393,9 +4413,11 @@ impl ShellState {
             self.start_agent_work();
         }
         let load = self.settings.begin_page_load(project.as_deref(), force);
-        // The Documentation and Changelog pages read through their own work.
+        // The Documentation, Changelog and Phones pages read through their
+        // own work.
         self.start_docs_work();
         self.start_changelog_work();
+        self.start_phones_work();
         let Some(load) = load else {
             return;
         };
@@ -4939,6 +4961,49 @@ impl ShellState {
         }
     }
 
+    /// Start Settings ▸ Phones' waiting work off the UI thread, in order on
+    /// one thread.
+    fn start_phones_work(&mut self) {
+        let work = self.settings.take_phones_work();
+        if work.is_empty() {
+            return;
+        }
+        let env = (self.phones_env)();
+        let tx = self.settings_tx.clone();
+        let spawned = std::thread::Builder::new().name("shelbi-shell-phones".into()).spawn(move || {
+            use shelbi_app::settings::phones::{PhonesDone, PhonesWork};
+            for item in work {
+                let done = match &env {
+                    Ok(env) => item.run(env),
+                    Err(e) => match item {
+                        PhonesWork::List => PhonesDone::Listed(Err(e.clone())),
+                        PhonesWork::Start => PhonesDone::Started(Err(shelbi_app::phones::reach::ReachError {
+                            message: e.clone(),
+                            link: None,
+                        })),
+                        PhonesWork::Poll(id) => PhonesDone::Polled(id, None),
+                        PhonesWork::Cancel(_) => PhonesDone::Cancelled(Err(e.clone())),
+                        PhonesWork::Remove(_) => PhonesDone::Removed(Err(e.clone())),
+                    },
+                };
+                let _ = tx.send(SettingsMsg::Phones(Box::new(done)));
+            }
+        });
+        if let Err(e) = spawned {
+            self.status = Some(format!("Couldn't start the phones' work: {e}"));
+        }
+    }
+
+    /// Settings ▸ Phones' clock: a shown code is asked about once a second,
+    /// and counts down. `true` to redraw.
+    fn tick_phones(&mut self) -> bool {
+        let (redraw, work) = self.settings.tick_phones(Instant::now());
+        if work {
+            self.start_phones_work();
+        }
+        redraw && self.settings_open()
+    }
+
     /// Workflows' Sync now off the UI thread.
     fn sync_statuses(&mut self, project: String) {
         let service = (self.tracker_service)(&project);
@@ -5154,6 +5219,10 @@ impl ShellState {
                     }
                     self.apply_settings_action(action);
                 }
+                SettingsMsg::Phones(done) => {
+                    let action = self.settings.phones_done(*done);
+                    self.apply_settings_action(action);
+                }
                 SettingsMsg::ChangelogSetup(project, done) => {
                     if self.client.project() == Some(project.as_str()) && self.changelog.storage_done(*done) {
                         self.request_refresh();
@@ -5350,6 +5419,7 @@ impl ShellState {
             SettingsAction::SaveProperties(save) => self.save_properties(*save),
             SettingsAction::DocsWork => self.start_docs_work(),
             SettingsAction::ChangelogWork => self.start_changelog_work(),
+            SettingsAction::PhonesWork => self.start_phones_work(),
         }
         self.dirty = true;
     }
@@ -14575,9 +14645,9 @@ mod tests {
     fn esc_closes_the_innermost_first_and_typing_in_the_switcher_stays_in_it() {
         let mut st = settings_state();
         st.dispatch_effect(Effect::OpenSettings);
-        // Down past Appearance, Keybindings and Terminal to the project
-        // switcher; Enter opens the palette's Projects column.
-        for _ in 0..4 {
+        // Down past Appearance, Keybindings, Terminal and Phones to the
+        // project switcher; Enter opens the palette's Projects column.
+        for _ in 0..5 {
             press(&mut st, KeyCode::Down);
         }
         assert_eq!(st.settings.stop(), settings::Stop::Switcher);
@@ -14686,7 +14756,7 @@ mod tests {
             // The nav sidebar's Orchestrator row is gone; only Settings' own
             // Orchestrator page row (its glyph and number) may show.
             assert!(
-                screen.lines().filter(|l| l.contains("Orchestrator")).all(|l| l.contains("📡") && l.contains('7')),
+                screen.lines().filter(|l| l.contains("Orchestrator")).all(|l| l.contains("📡") && l.contains('8')),
                 "{w}x{h}: the nav sidebar is replaced:\n{screen}"
             );
             // The settings sidebar sits in the sidebar's column, the page in main.
@@ -15206,9 +15276,10 @@ mod tests {
         let mut st = settings_state();
         st.workflows_reader = Arc::new(shelbi_app::settings::workflows::load);
         st.dispatch_effect(Effect::OpenSettings);
-        // Workflows has no number: Issues' (9), then three down
-        // (Documentation, Changelog).
+        // Workflows has no number: Agents' (9), then four down (Issues,
+        // Documentation, Changelog).
         type_key(&mut st, '9');
+        press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Down);
@@ -15765,7 +15836,7 @@ mod tests {
         let mut st = test_state_with(Arc::new(RecordingLifecycle::default()));
         st.dispatch_effect(Effect::OpenSettings);
         // Its number opens it, from the sidebar.
-        type_key(&mut st, '8');
+        type_key(&mut st, '9');
         assert_eq!(st.settings.page(), shelbi_app::settings::SettingsPage::Agents);
         settle_agents(&mut st, "the agents load", |st| st.settings.agents_page().state().config().is_some());
         let mut term = Terminal::new(ratatui::backend::TestBackend::new(160, 48)).unwrap();
@@ -15825,7 +15896,7 @@ mod tests {
         });
         st.dispatch_effect(Effect::OpenSettings);
         // Its number opens it, from the sidebar.
-        type_key(&mut st, '7');
+        type_key(&mut st, '8');
         assert_eq!(st.settings.page(), shelbi_app::settings::SettingsPage::Orchestrator);
         settle_agents(&mut st, "the config loads", |st| st.settings.orchestrator().has_config());
 
@@ -15888,7 +15959,7 @@ mod tests {
         st.sidebar_model = Some(SidebarModel::skeleton("proj"));
         st.dispatch_effect(Effect::OpenSettings);
         // Right under Project, at the top of the project section: walk to it.
-        for _ in 0..6 {
+        for _ in 0..7 {
             press(&mut st, KeyCode::Down);
         }
         press(&mut st, KeyCode::Enter);
@@ -15976,8 +16047,8 @@ mod tests {
         let mut st = test_state_with(Arc::new(RecordingLifecycle::default()));
         st.workflows_reader = Arc::new(shelbi_app::settings::workflows::load);
         st.dispatch_effect(Effect::OpenSettings);
-        // Its number opens it, from the sidebar: 5, the project section's first.
-        type_key(&mut st, '5');
+        // Its number opens it, from the sidebar: 6, the project section's first.
+        type_key(&mut st, '6');
         assert_eq!(st.settings.page(), shelbi_app::settings::SettingsPage::Properties);
         settle_agents(&mut st, "the config loads", |st| st.settings.properties().form().editable());
 
@@ -16081,7 +16152,7 @@ mod tests {
             Some(CodeHost { setting: None, found })
         });
         st.dispatch_effect(Effect::OpenSettings);
-        type_key(&mut st, '5');
+        type_key(&mut st, '6');
         let warned = |st: &ShellState| {
             matches!(
                 st.settings.properties().form().git_host_note(),
@@ -16199,6 +16270,39 @@ mod tests {
     }
 
     #[test]
+    fn the_phones_page_opens_from_its_number_and_a_test_touches_no_authorized_keys() {
+        use shelbi_app::settings::phones::{PhonesDone, PhonesWork};
+        let mut st = settings_state();
+        st.dispatch_effect(Effect::OpenSettings);
+        // 5: the last Global page.
+        type_key(&mut st, '5');
+        assert_eq!(st.settings.page(), shelbi_app::settings::SettingsPage::Phones);
+        // The list is read off the UI thread, and a test's port refuses it.
+        settle_agents(&mut st, "the refusal lands", |st| {
+            matches!(st.settings.phones().list(), shelbi_app::settings::phones::List::Failed(_))
+        });
+        let text = capture_screen(&mut st, "settings-phones-refused");
+        assert!(text.contains("tests touch no authorized_keys"), "{text}");
+
+        // A paired phone's row, with its Remove.
+        let page = st.settings.phones_mut();
+        page.visit();
+        assert_eq!(page.take_work(), vec![PhonesWork::List]);
+        page.done(PhonesDone::Listed(Ok(vec![shelbi_app::phones::Phone {
+            id: "johns-iphone".into(),
+            name: "John's iPhone".into(),
+            key: "ssh-ed25519 AAAA".into(),
+            fingerprint: "SHA256:abc".into(),
+            paired_at: chrono::Utc::now(),
+            authorized_keys: "/nowhere/authorized_keys".into(),
+            line: String::new(),
+            last_used: None,
+        }])));
+        let text = capture_screen(&mut st, "settings-phones-one");
+        assert!(text.contains("John's iPhone") && text.contains("[ Remove ]") && text.contains("[ Add Phone ]"), "{text}");
+    }
+
+    #[test]
     fn the_changelog_settings_page_moves_the_entries_to_a_branch() {
         use crate::shell::changelog_storage::{Item, Press};
         use shelbi_app::changelog_storage::{StorageReply, StorageRequest, StorageStatus};
@@ -16227,8 +16331,9 @@ mod tests {
             })
         });
         st.dispatch_effect(Effect::OpenSettings);
-        // No number: Issues' (9), then two down.
+        // No number: Agents' (9), then three down.
         type_key(&mut st, '9');
+        press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Enter);
@@ -16284,8 +16389,9 @@ mod tests {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         st.docs_ports = fake_docs_ports(status.clone(), asked.clone());
         st.dispatch_effect(Effect::OpenSettings);
-        // No number: Issues' (9), then one down.
+        // No number: Agents' (9), then two down.
         type_key(&mut st, '9');
+        press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Enter);
         assert_eq!(st.settings.page(), shelbi_app::settings::SettingsPage::Docs);
@@ -16435,7 +16541,10 @@ mod tests {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         st.tracker_service = recording_tracker(asked.clone());
         st.dispatch_effect(Effect::OpenSettings);
+        // Issues has no number: Agents' (9), then one down.
         type_key(&mut st, '9');
+        press(&mut st, KeyCode::Down);
+        press(&mut st, KeyCode::Enter);
         settle_agents(&mut st, "the config loads", |st| st.settings.issues().tracker().loaded());
         press(&mut st, KeyCode::Tab);
 
@@ -16530,7 +16639,10 @@ mod tests {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         st.tracker_service = recording_tracker(asked);
         st.dispatch_effect(Effect::OpenSettings);
+        // Issues has no number: Agents' (9), then one down.
         type_key(&mut st, '9');
+        press(&mut st, KeyCode::Down);
+        press(&mut st, KeyCode::Enter);
         settle_agents(&mut st, "the config loads", |st| st.settings.issues().tracker().loaded());
         press(&mut st, KeyCode::Tab);
         // The local board has no rules to show.
@@ -16564,7 +16676,10 @@ mod tests {
             rules: Arc::new(shelbi_app::settings::board_rules::fixture::answer),
         });
         st.dispatch_effect(Effect::OpenSettings);
+        // Issues has no number: Agents' (9), then one down.
         type_key(&mut st, '9');
+        press(&mut st, KeyCode::Down);
+        press(&mut st, KeyCode::Enter);
         settle_agents(&mut st, "the config loads", |st| st.settings.issues().tracker().loaded());
         press(&mut st, KeyCode::Tab);
         cursor_to(&mut st, Item::Choice(Tracker::Linear));
@@ -16606,9 +16721,10 @@ mod tests {
         st.workflows_reader = Arc::new(shelbi_app::settings::workflows::load);
         st.tracker_service = recording_tracker(Arc::new(std::sync::Mutex::new(Vec::new())));
         st.dispatch_effect(Effect::OpenSettings);
-        // Workflows has no number: Issues' (9), then three down
-        // (Documentation, Changelog).
+        // Workflows has no number: Agents' (9), then four down (Issues,
+        // Documentation, Changelog).
         type_key(&mut st, '9');
+        press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Down);
@@ -16661,7 +16777,7 @@ mod tests {
     /// agent (the orchestrator), through the keys.
     fn open_agent_editor(st: &mut ShellState) {
         st.dispatch_effect(Effect::OpenSettings);
-        type_key(st, '8');
+        type_key(st, '9');
         settle_agents(st, "the agents load", |st| st.settings.agents_page().state().config().is_some());
         press(st, KeyCode::Tab);
         press(st, KeyCode::Down);

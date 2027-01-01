@@ -152,6 +152,7 @@ impl SettingsView {
         match self.page {
             SettingsPage::General | SettingsPage::Appearance => self.scroll.clone(),
             SettingsPage::Terminal => self.terminal.scroll().clone(),
+            SettingsPage::Phones => self.phones.read(cx).scroll().clone(),
             SettingsPage::Keybindings => self.keybindings.read(cx).scroll().clone(),
             SettingsPage::Properties => self.properties.read(cx).scroll().clone(),
             SettingsPage::Navigation => self.navigation.read(cx).scroll().clone(),

@@ -1803,6 +1803,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+
+[[package]]
 name = "quote"
 version = "1.0.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2240,6 +2246,7 @@ dependencies = [
  "shelbi-orchestrator",
  "shelbi-palette",
  "shelbi-proto",
+ "shelbi-remote-api",
  "shelbi-session",
  "shelbi-ssh",
  "shelbi-state",
@@ -2269,9 +2276,11 @@ version = "0.18.0"
 dependencies = [
  "chrono",
  "pulldown-cmark",
+ "qrcode",
  "regex",
  "serde",
  "serde_json",
+ "sha2",
  "shelbi-agent",
  "shelbi-client",
  "shelbi-core",

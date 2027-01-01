@@ -250,16 +250,16 @@ fn the_numbered_chords_switch_pages_inside_settings_only(cx: &mut TestAppContext
     );
     s.key(&crate::keys::test_keys::row_spec("ctrl-3"));
     assert_eq!(s.page(), Some(SettingsPage::Keybindings));
-    // ⌃5 to ⌃9 are the project's pages in sidebar order, Navigation right
-    // under Project (the last three, Documentation, Workflows and
-    // Workspaces, have none).
+    // ⌃5 is Phones, the last Global page; ⌃6 to ⌃9 are the project's
+    // pages in sidebar order, Navigation right under Project (Issues and
+    // the pages under it have none).
     for (key, page) in [
         ("ctrl-2", SettingsPage::Appearance),
-        ("ctrl-5", SettingsPage::Properties),
-        ("ctrl-6", SettingsPage::Navigation),
-        ("ctrl-7", SettingsPage::Orchestrator),
-        ("ctrl-8", SettingsPage::Agents),
-        ("ctrl-9", SettingsPage::Issues),
+        ("ctrl-5", SettingsPage::Phones),
+        ("ctrl-6", SettingsPage::Properties),
+        ("ctrl-7", SettingsPage::Navigation),
+        ("ctrl-8", SettingsPage::Orchestrator),
+        ("ctrl-9", SettingsPage::Agents),
     ] {
         s.key(&crate::keys::test_keys::row_spec(key));
         assert_eq!(s.page(), Some(page), "{key}");
@@ -311,6 +311,8 @@ fn up_down_and_enter_walk_the_settings_rows(cx: &mut TestAppContext) {
     assert_eq!(s.selected_row(), Some(SettingsPage::Keybindings));
     s.key("down");
     s.key("down");
+    assert_eq!(s.selected_row(), Some(SettingsPage::Phones), "Phones is the last Global page");
+    s.key("down");
     assert_eq!(
         s.selected_row(),
         Some(SettingsPage::Properties),
@@ -337,7 +339,7 @@ fn up_down_and_enter_walk_the_settings_rows(cx: &mut TestAppContext) {
     );
     s.key("enter");
     assert_eq!(s.page(), Some(SettingsPage::Workspaces));
-    for _ in 0..9 {
+    for _ in 0..10 {
         s.key("up");
     }
     s.key("enter");
@@ -2008,7 +2010,7 @@ impl Settings {
     fn open_orchestrator(cx: &mut TestAppContext) -> Settings {
         let mut s = Settings::open(cx);
         s.open_settings();
-        s.key(&crate::keys::test_keys::row_spec("ctrl-7"));
+        s.key(&crate::keys::test_keys::row_spec("ctrl-8"));
         let page = s.orchestrator();
         s.update(|_, window, cx| page.update(cx, |p, cx| p.load(window, cx)));
         s.saved();
@@ -2419,7 +2421,7 @@ impl Settings {
     fn open_properties(cx: &mut TestAppContext) -> Settings {
         let mut s = Settings::open(cx);
         s.open_settings();
-        s.key(&crate::keys::test_keys::row_spec("ctrl-5"));
+        s.key(&crate::keys::test_keys::row_spec("ctrl-6"));
         let page = s.properties();
         s.update(|_, window, cx| page.update(cx, |p, cx| p.load(window, cx)));
         s.saved();
@@ -2614,7 +2616,7 @@ impl Settings {
     fn open_issues(cx: &mut TestAppContext) -> Settings {
         let mut s = Settings::open(cx);
         s.open_settings();
-        s.key(&crate::keys::test_keys::row_spec("ctrl-9"));
+        s.click("settings-nav-issues");
         let page = s.issues();
         s.update(|_, window, cx| page.update(cx, |p, cx| p.load(window, cx)));
         s.saved();
@@ -4327,7 +4329,7 @@ impl Settings {
     fn open_agents(cx: &mut TestAppContext) -> Settings {
         let mut s = Settings::open(cx);
         s.open_settings();
-        s.key(&crate::keys::test_keys::row_spec("ctrl-8"));
+        s.key(&crate::keys::test_keys::row_spec("ctrl-9"));
         let page = s.agents();
         s.update(|_, window, cx| page.update(cx, |p, cx| p.load(window, cx)));
         s.settle();
@@ -5029,14 +5031,14 @@ fn assignment_rows_open_their_workflow_and_the_link_shows_workflows(cx: &mut Tes
     assert_eq!((s.page(), s.selected_row()), (Some(SettingsPage::Workflows), Some(SettingsPage::Workflows)));
 
     // Manage assignments in Workflows.
-    s.key(&crate::keys::test_keys::row_spec("ctrl-8"));
+    s.key(&crate::keys::test_keys::row_spec("ctrl-9"));
     s.click("agent-edit-developer");
     s.click("agent-workflows-link");
     assert!(!s.drawn("agent-editor") && s.drawn("settings-workflows"));
     assert_eq!((s.page(), s.selected_row()), (Some(SettingsPage::Workflows), Some(SettingsPage::Workflows)));
 
     // With unsaved edits, a row asks first.
-    s.key(&crate::keys::test_keys::row_spec("ctrl-8"));
+    s.key(&crate::keys::test_keys::row_spec("ctrl-9"));
     s.click("agent-edit-developer");
     s.edit_agent(|e, window, cx| e.make(AgentChange::Permissions(Some("plan".into())), window, cx));
     s.click("agent-assignment-row-task-in-progress");
@@ -5204,7 +5206,7 @@ fn workspaces_sits_last_after_workflows_on_its_own_chord(cx: &mut TestAppContext
     assert_eq!((s.page(), s.selected_row()), (Some(SettingsPage::Workspaces), Some(SettingsPage::Workspaces)));
     assert!(s.drawn("settings-page-workspaces") && s.drawn("workspaces-heading"));
     s.key(&crate::keys::test_keys::row_spec("ctrl-9"));
-    assert_eq!(s.page(), Some(SettingsPage::Issues), "⌃9 is Issues'; Documentation, Workflows and Workspaces have no chord");
+    assert_eq!(s.page(), Some(SettingsPage::Agents), "⌃9 is Agents'; Issues and the pages under it have no chord");
     s.key(&crate::keys::test_keys::row_spec("ctrl-4"));
     assert_eq!(s.page(), Some(SettingsPage::Terminal), "⌃4 stays Terminal's");
     s.click("settings-nav-workspaces");
@@ -7429,4 +7431,52 @@ fn the_icon_rows_choose_check_and_remove(cx: &mut TestAppContext) {
     s.saved();
     assert_eq!(saved(), Some(shelbi_core::IconSetting::Removed), "nothing looks for one again");
     assert!(!s.drawn("properties-icon-preview") && !takes_dark(&s));
+}
+
+// ---- Phones ------------------------------------------------------------------
+
+impl Settings {
+    fn phones(&self) -> Entity<crate::views::settings_phones::PhonesSettings> {
+        self.read(|w, cx| match &w.route {
+            Route::Settings(view) => view.read(cx).phones(),
+            _ => panic!("Settings is open"),
+        })
+    }
+}
+
+#[gpui::test]
+fn phones_opens_on_ctrl_5_touches_no_authorized_keys_and_asks_before_a_remove(cx: &mut TestAppContext) {
+    use shelbi_app::settings::phones::PhonesDone;
+    let mut s = Settings::open(cx);
+    s.open_settings();
+    s.key(&crate::keys::test_keys::row_spec("ctrl-5"));
+    assert_eq!(s.page(), Some(SettingsPage::Phones));
+    assert!(s.drawn("settings-page-phones") && s.drawn("settings-nav-phones"));
+    // A test's page refuses its work, and says so.
+    s.settle();
+    assert!(s.drawn("phones-list-error"), "the refusal shows");
+
+    let page = s.phones();
+    s.update(|_, _, cx| {
+        page.update(cx, |p, cx| {
+            p.model().done(PhonesDone::Listed(Ok(vec![shelbi_app::phones::Phone {
+                id: "johns-iphone".into(),
+                name: "John's iPhone".into(),
+                key: "ssh-ed25519 AAAA".into(),
+                fingerprint: "SHA256:abc".into(),
+                paired_at: chrono::Utc::now(),
+                authorized_keys: "/nowhere/authorized_keys".into(),
+                line: String::new(),
+                last_used: None,
+            }])));
+            cx.notify();
+        })
+    });
+    s.settle();
+    assert!(s.drawn("phones-row-johns-iphone") && s.drawn("phones-add-button"));
+    s.click("phones-remove-johns-iphone");
+    assert!(s.drawn("phones-remove"), "Remove asks first");
+    s.key("escape");
+    assert!(!s.drawn("phones-remove"), "Esc keeps it");
+    assert!(s.drawn("phones-row-johns-iphone"));
 }
