@@ -223,6 +223,14 @@ pub fn opens_palette(keymaps: &shelbi_state::keymap::Keymaps, chord: &KeyChord) 
     shelbi_app::overlay::opens_palette(keymaps, chord) || *chord == palette_chord()
 }
 
+/// Whether `chord` is `keys.yaml`'s print key (`global.print`: ⌘P on macOS,
+/// Ctrl+Shift+P elsewhere), in any of the ways the keys can be spelled
+/// ([`tab_step`]'s).
+pub fn is_print(keymaps: &shelbi_state::keymap::Keymaps, chord: &KeyChord) -> bool {
+    use shelbi_state::keymap::GlobalAction;
+    spellings(*chord).into_iter().any(|c| keymaps.global.dispatch(c) == Some(GlobalAction::Print))
+}
+
 /// File ▸ New Window as this platform binds it: ⌘N on macOS, Ctrl+Shift+N
 /// on Linux. The window takes it before a focused terminal can
 /// (`crate::app`), and the menu shows it on the item.

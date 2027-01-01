@@ -167,6 +167,8 @@ pub enum Intent {
     Copy(String),
     /// Open Settings on this page (the header's ⋮ ▸ Settings).
     OpenSettings(shelbi_app::settings::SettingsPage),
+    /// Print issue `id` (More ▸ Print…).
+    Print(String),
 }
 
 /// What the task pane's More menu offers: the task operations the old modal
@@ -184,6 +186,8 @@ pub enum PaneAction {
     OpenWorkspace,
     OpenPr,
     CopyBranch,
+    /// The issue, its details over its body, in the print dialog.
+    Print,
     /// Move the issue between the project's tracker and Shelbi's own board
     /// (Move to Linear / Make local, [`shelbi_app::issue_home`]): on a
     /// tracker project only, named for where it goes
@@ -207,6 +211,7 @@ impl PaneAction {
             PaneAction::OpenWorkspace => "Open workspace",
             PaneAction::OpenPr => "Open pull request",
             PaneAction::CopyBranch => "Copy branch name",
+            PaneAction::Print => "Print\u{2026}",
             PaneAction::MoveHome => "Move to the tracker",
             PaneAction::Delete => "Delete issue…",
         }
@@ -224,6 +229,7 @@ impl PaneAction {
             PaneAction::OpenWorkspace => "workspace",
             PaneAction::OpenPr => "pr",
             PaneAction::CopyBranch => "copy-branch",
+            PaneAction::Print => "print",
             PaneAction::MoveHome => "move-home",
             PaneAction::Delete => "delete",
         }
@@ -947,6 +953,7 @@ impl BoardState {
         if card.branch.is_some() {
             out.push(PaneAction::CopyBranch);
         }
+        out.push(PaneAction::Print);
         if issue_home::target(&self.input, id).is_some() {
             out.push(PaneAction::MoveHome);
         }
@@ -1163,6 +1170,7 @@ impl BoardState {
             PaneAction::OpenPr => self.open_pr(&id),
             PaneAction::Delete => self.begin_delete(&id),
             PaneAction::MoveHome => self.move_home(&id),
+            PaneAction::Print => vec![Intent::Print(id)],
             PaneAction::CopyBranch => match self.model.card(&id).and_then(|c| c.branch.clone()) {
                 Some(branch) => {
                     self.status = Some(format!("copied {branch}"));
@@ -1609,6 +1617,9 @@ impl BoardState {
                     }
                     return None;
                 }
+                if self.is_window_key(chord) {
+                    return None;
+                }
                 Some(self.detail_key(&id, chord))
             }
             Mode::PaneMenu { cursor } => Some(self.action_menu_key(None, cursor, chord)),
@@ -1619,6 +1630,14 @@ impl BoardState {
             Mode::AssignPicker { id, cursor } => Some(self.assign_key(&id, cursor, chord)),
             Mode::ConfirmDelete { .. } => Some(self.confirm_delete_key(chord)),
         }
+    }
+
+    /// Whether `chord` is the window's while the pane has the keys: the
+    /// palette's and Print's, unless `keys.yaml` gives it to the pane. The
+    /// pane keeps every other key from the screen around it.
+    fn is_window_key(&self, chord: KeyChord) -> bool {
+        self.keymaps.popover.dispatch(chord).is_none()
+            && (crate::keys::opens_palette(&self.keymaps, &chord) || crate::keys::is_print(&self.keymaps, &chord))
     }
 
     fn board_key(&mut self, chord: KeyChord) -> Option<Vec<Intent>> {
@@ -3017,19 +3036,19 @@ pub(crate) mod tests {
         use PaneAction::*;
         assert_eq!(
             b.pane_actions(),
-            vec![MoveLeft, MoveRight, Start, Assign, EditDescription, OpenInEditor, Delete],
-            "no workspace to open while unassigned; Delete always last"
+            vec![MoveLeft, MoveRight, Start, Assign, EditDescription, OpenInEditor, Print, Delete],
+            "no workspace to open while unassigned; Print, then Delete always last"
         );
         b.open_detail("A");
         let actions = b.pane_actions();
-        assert_eq!(actions[actions.len() - 2..], [OpenWorkspace, Delete]);
+        assert_eq!(actions[actions.len() - 3..], [OpenWorkspace, Print, Delete]);
 
         b.toggle_pane_menu();
         assert_eq!(b.mode, Mode::PaneMenu { cursor: None }, "opening it highlights nothing");
         assert!(press(&mut b, "enter").is_empty(), "Enter with nothing highlighted runs nothing");
         assert_eq!(b.mode, Mode::PaneMenu { cursor: None });
         press(&mut b, "k");
-        assert_eq!(b.mode, Mode::PaneMenu { cursor: Some(7) }, "up from nothing is the last row");
+        assert_eq!(b.mode, Mode::PaneMenu { cursor: Some(8) }, "up from nothing is the last row");
         press(&mut b, "j");
         assert_eq!(b.mode, Mode::PaneMenu { cursor: Some(0) }, "down wraps to the first");
         press(&mut b, "esc");
@@ -3044,6 +3063,10 @@ pub(crate) mod tests {
         b.toggle_pane_menu();
         b.toggle_pane_menu();
         assert_eq!(b.mode, Mode::Detail { id: "A".into(), editing: false }, "its button closes it again");
+
+        // Print… hands the pane's issue to the window to print.
+        b.toggle_pane_menu();
+        assert_eq!(b.choose_pane_action(7), vec![Intent::Print("A".into())]);
 
         // Edit description opens the in-place editor on the pane's task.
         b.toggle_pane_menu();

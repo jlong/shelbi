@@ -1298,6 +1298,7 @@ pub enum HostCall {
     NewWindow,
     SwitchMachine,
     ListSimulators,
+    Print,
     Pane(shelbi_app::panes::PaneCommand),
     OpenNewTab,
     Detach,
@@ -1408,6 +1409,9 @@ impl CommandHost for Vec<HostCall> {
     }
     fn list_simulators(&mut self) {
         self.push(HostCall::ListSimulators);
+    }
+    fn print(&mut self) {
+        self.push(HostCall::Print);
     }
     fn switch_machine(&mut self) {
         self.push(HostCall::SwitchMachine);
@@ -2067,6 +2071,17 @@ pub struct ShelbiWindow {
     /// context to read the shown review from): the worker session, and
     /// whether the Orchestrator view shows.
     shown_switch: ShownSwitch,
+    /// What Print prints now (`app_print`): kept each frame, for the
+    /// command model, which has no `cx` to read the views with.
+    print_target: Option<shelbi_app::print::PrintTarget>,
+    /// What showed when the open overlay took the keys (`app_print`): what
+    /// prints while it's up, and what its Print prints.
+    print_under: shelbi_app::print::Shown,
+    /// A command picked with an overlay up is running, the overlay just
+    /// closed: a Print prints [`Self::print_under`].
+    ran_from_overlay: bool,
+    /// A print dialog is open (or its page is being built): a second waits.
+    printing: bool,
     /// The Orchestrator view's onboarding (`orch-onboarding`), in place of
     /// the chat while the project's orchestrator isn't set up: wanted once
     /// opening the project finds it isn't ([`Self::open_project`]), built
@@ -3824,6 +3839,10 @@ impl ShelbiWindow {
             orch_switch: None,
             worker_switch: None,
             shown_switch: ShownSwitch::default(),
+            print_target: None,
+            print_under: shelbi_app::print::Shown::Nothing,
+            ran_from_overlay: false,
+            printing: false,
             onboarding: None,
             onboarding_wanted: false,
             needs_onboarding: if cfg!(any(test, feature = "visual-check")) {
@@ -3981,6 +4000,9 @@ impl ShelbiWindow {
         model.switch_session = self.shown_switch.worker.clone();
         // Switch Machine…, while the machine switcher shows (plan 3.4).
         model.switch_machine = self.switcher_shown;
+        // Print…, while something printable has the focus (`app_print`).
+        model.print = self.print_target();
+        model.print_shortcut = self.print_shortcut();
         // The shown tab's panes: what the pane commands are listed by.
         model.panes = self.pane_model();
         // The other tabs: what Close All Other Projects closes.
@@ -4002,6 +4024,7 @@ impl ShelbiWindow {
             // No project: only what needs none (switch, add, a new window,
             // detach, quit Shelbi).
             model.project = None;
+            model.print = None;
             model.views.clear();
             model.workspaces.clear();
             model.reviews.clear();
@@ -5719,6 +5742,15 @@ impl ShelbiWindow {
         cx.notify();
     }
 
+    /// Run `kind`, picked with an overlay up that has just closed. Closing
+    /// it may have moved the keys (off an issue floating over a workspace),
+    /// so what was listed is what a Print prints.
+    fn run_from_overlay(&mut self, kind: CommandKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.ran_from_overlay = true;
+        self.run(kind, window, cx);
+        self.ran_from_overlay = false;
+    }
+
     /// Why `kind` can't run in this window (a remote window's reasons,
     /// `shelbi_app::remote_window::command_unavailable`), or `None`.
     pub(crate) fn unavailable(&self, kind: &CommandKind) -> Option<String> {
@@ -5843,6 +5875,7 @@ impl ShelbiWindow {
                 }
             }
             HostCall::ListSimulators => self.list_simulators(window, cx),
+            HostCall::Print => self.print(app_print::PrintFrom::Focused, window, cx),
             // Window ▸ Panes and the palette's pane rows: the shown tab's
             // panes, as the pane chords run them.
             HostCall::Pane(command) => self.run_pane_command(command, window, cx),
@@ -6356,6 +6389,7 @@ impl ShelbiWindow {
             // width, like the sidebar's.
             IssuesEvent::PaneWidth(width) => this.pane_width_chosen(*width, cx),
             IssuesEvent::OpenSettings(page) => this.open_settings(Some(*page), window, cx),
+            IssuesEvent::Print(id) => this.print(app_print::PrintFrom::Issue(id.clone()), window, cx),
         });
         self._view_subscriptions.push(sub);
         let sub = cx.observe_in(&issues, window, |this, _, window, cx| this.sync_detail_over(window, cx));
@@ -7475,6 +7509,10 @@ impl ShelbiWindow {
             ChangelogEvent::OpenIssue(id) => this.open_task(id, window, cx),
             ChangelogEvent::OpenImage(image) => this.open_lightbox(image.clone(), window, cx),
             ChangelogEvent::ImageMenu { source, at } => this.show_image_menu(source.clone(), *at, cx),
+            ChangelogEvent::PrintFile { name, source } => {
+                let from = app_print::PrintFrom::File { name: name.clone(), source: source.clone() };
+                this.print(from, window, cx)
+            }
         });
         self._view_subscriptions.push(sub);
         self.changelog = Some(changelog.clone());
@@ -7507,6 +7545,7 @@ impl ShelbiWindow {
                 this.docs_column_over = None;
                 cx.notify();
             }
+            DocsEvent::Print => this.print(app_print::PrintFrom::Docs, window, cx),
         });
         self._view_subscriptions.push(sub);
         self.docs = Some(docs.clone());
@@ -9204,7 +9243,7 @@ impl ShelbiWindow {
                     return;
                 }
                 match CommandKind::from_id(&entry.id) {
-                    Some(kind) => self.run(kind, window, cx),
+                    Some(kind) => self.run_from_overlay(kind, window, cx),
                     None => self.banner = Some(format!("Unknown command: {}", entry.id).into()),
                 }
             }
@@ -10121,10 +10160,12 @@ impl ShelbiWindow {
             MenuAction::Command(id) => {
                 // The palette closes before running its entry; so does a menu
                 // pick made with an overlay up.
-                if self.overlay.is_some() {
+                let over = self.overlay.is_some();
+                if over {
                     self.close_overlay(window, cx);
                 }
                 match CommandKind::from_id(id) {
+                    Some(kind) if over => self.run_from_overlay(kind, window, cx),
                     Some(kind) => self.run(kind, window, cx),
                     None => self.banner = Some(format!("Unknown command: {id}").into()),
                 }
@@ -10267,6 +10308,13 @@ impl ShelbiWindow {
             cx.stop_propagation();
             return;
         }
+        // File ▸ Print… (⌘P by default), while something printable has the
+        // focus; otherwise the key goes on (a terminal never has it: it
+        // prints nothing, so its keys stay its own).
+        if self.print_key(&chord, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if self.tab_menu.is_open() && self.tab_menu_key(chord.code, window, cx) {
             cx.stop_propagation();
             cx.notify();
@@ -10354,6 +10402,9 @@ impl ShelbiWindow {
                 GlobalAction::Quit | GlobalAction::OpenPalette | GlobalAction::NextTab | GlobalAction::PreviousTab,
             )
             | None => {}
+            // Taken above while something printable has the focus
+            // (`print_key`); elsewhere the key goes on.
+            Some(GlobalAction::Print) => {}
         }
         if matches!(self.route, Route::Settings(_)) {
             // The settings sidebar's keys, or the page's while it or a
@@ -11398,6 +11449,8 @@ impl ShelbiWindow {
             .when(!editing_workflow, |d| d.pt(px(card::TOP)).pr(px(card::EDGE)).pb(px(card::EDGE)));
         // Pane layouts whose save is due are written.
         self.poll_pane_saves(cx);
+        // What prints, on every screen: a New tab prints nothing.
+        self.sync_print(window, cx);
         // What the window shows, after the column if that is drawn beside it.
         let (leading, main) = if self.settings_alone() {
             // Settings with no project, in place of what it was opened over.
@@ -12165,6 +12218,9 @@ mod panes_restore;
 
 #[path = "app_pane_pages.rs"]
 mod panes_pages;
+
+#[path = "app_print.rs"]
+pub(crate) mod app_print;
 
 #[cfg(test)]
 #[path = "app_pane_tests.rs"]

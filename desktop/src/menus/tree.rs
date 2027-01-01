@@ -573,6 +573,8 @@ pub fn place(kind: &CommandKind) -> Placement {
         CommandKind::SwitchMachine => Placement::View,
         // View ▸ Simulators…, beside the machine's other things.
         CommandKind::ListSimulators => Placement::View,
+        // File ▸ Print…, where every app has it.
+        CommandKind::Print => Placement::File,
         // Window ▸ Panes, where iTerm's and Ghostty's split commands are.
         CommandKind::Pane(_) => Placement::Window,
         CommandKind::OpenEditor { .. } => Placement::File,
@@ -640,7 +642,7 @@ pub fn build(model: &CommandModel, keymaps: &Keymaps, facts: WindowFacts) -> Men
     MenuTree {
         menus: vec![
             app_menu(&slot),
-            file_menu(model, &by_place, &slot),
+            file_menu(model, keymaps, &by_place, &slot),
             edit_menu(),
             view_menu(model, keymaps, facts, &slot),
             go_menu(model, &by_place),
@@ -696,6 +698,7 @@ fn app_menu(slot: &impl Fn(&str, &str, Option<Shortcut>) -> MenuEntry) -> MenuSp
 
 fn file_menu<'a, I: Iterator<Item = &'a Command>>(
     model: &CommandModel,
+    keymaps: &Keymaps,
     by_place: &impl Fn(Placement) -> I,
     slot: &impl Fn(&str, &str, Option<Shortcut>) -> MenuEntry,
 ) -> MenuSpec {
@@ -724,6 +727,9 @@ fn file_menu<'a, I: Iterator<Item = &'a Command>>(
     // (`crate::keys::new_window_chord`); here it labels the item. A new
     // window opens on a New tab.
     let new_window = shortcut(&crate::keys::new_window_chord());
+    // ⌘P (keys.yaml's `global.print`): the window takes the key itself
+    // (`crate::keys::is_print`); here it labels the item.
+    let print = global_shortcut(keymaps, GlobalAction::Print);
     let mut items = vec![
         // ⌘T: a New tab in this window, as the tab bar's `+` opens.
         app("New Tab", AppCommand::NewTab),
@@ -750,6 +756,10 @@ fn file_menu<'a, I: Iterator<Item = &'a Command>>(
                 slot("action:connect-tracker", "Connect to Issue Tracker…", None),
                 MenuEntry::Separator,
                 submenu("Edit Configuration", editors, "Nothing to Edit"),
+                MenuEntry::Separator,
+                // The focused document, issue, result or entry; gray while
+                // nothing printable has the focus (`print-documents`).
+                slot(shelbi_app::command::PRINT, "Print\u{2026}", print),
                 MenuEntry::Separator,
                 // The shown project's tab closes as its `×` does: the registry's
                 // Quit Project, confirmed (it stops the project's agents).
@@ -1159,6 +1169,8 @@ mod tests {
             in_nav: true,
         };
         CommandModel {
+            print: None,
+            print_shortcut: None,
             project: Some("web".into()),
             zen_on: false,
             zen_shortcut: None,

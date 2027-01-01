@@ -60,7 +60,8 @@ pub fn direction(action: GlobalAction) -> Option<Direction> {
         | GlobalAction::OpenPalette
         | GlobalAction::SwitchProvider
         | GlobalAction::NextTab
-        | GlobalAction::PreviousTab => None,
+        | GlobalAction::PreviousTab
+        | GlobalAction::Print => None,
     }
 }
 

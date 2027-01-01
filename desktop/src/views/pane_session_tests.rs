@@ -229,7 +229,7 @@ impl Pane {
             .iter()
             .filter_map(|e| match e {
                 IssuesEvent::Command(k) => Some(k.clone()),
-                IssuesEvent::Focused | IssuesEvent::PaneWidth(_) | IssuesEvent::OpenSettings(_) => None,
+                IssuesEvent::Focused | IssuesEvent::PaneWidth(_) | IssuesEvent::OpenSettings(_) | IssuesEvent::Print(_) => None,
             })
             .collect()
     }

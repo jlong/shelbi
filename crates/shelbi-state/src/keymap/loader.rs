@@ -1692,6 +1692,33 @@ mod tests {
         assert_eq!(km.global.dispatch(chord("shift-f7")), Some(GlobalAction::PreviousTab));
     }
 
+    /// Print: ⌘P on macOS, Ctrl+Shift+P elsewhere (Ctrl+P is the palette's
+    /// and a terminal's). It joined the global keys after people had a
+    /// `keys.yaml`, so a user's own binding of the chord keeps it.
+    #[test]
+    fn print_is_each_platforms_key_and_gives_way_to_a_users_own() {
+        let (km, diags) = validate_keymaps_yaml("", None);
+        assert!(diags.is_empty(), "{diags:?}");
+        let print = Action::Global(GlobalAction::Print);
+        assert_eq!(print.default_chords_for(true), ["super-p"]);
+        assert_eq!(print.default_chords_for(false), ["ctrl-shift-p"]);
+        let own = print.default_chords()[0];
+        assert_eq!(km.global.dispatch(chord(own)), Some(GlobalAction::Print));
+        assert_eq!(km.global.dispatch(chord("ctrl-p")), Some(GlobalAction::OpenPalette));
+
+        let yaml = format!("defaults:\n  global:\n    zen_toggle: '{own}'\n");
+        let (km, diags) = validate_keymaps_yaml(&yaml, None);
+        assert!(diags.is_empty(), "no collision: {diags:?}");
+        assert_eq!(km.global.dispatch(chord(own)), Some(GlobalAction::ZenToggle));
+        assert!(km.chords(print).is_empty());
+
+        // Rebound, like any other key.
+        let (km, diags) = validate_keymaps_yaml("defaults:\n  global:\n    print: f12\n", None);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(km.global.dispatch(chord("f12")), Some(GlobalAction::Print));
+        assert_eq!(km.global.dispatch(chord(own)), None);
+    }
+
     #[test]
     fn the_pane_defaults_are_the_plans_alt_chords() {
         let (km, _) = validate_keymaps_yaml("", None);

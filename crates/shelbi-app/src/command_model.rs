@@ -171,6 +171,9 @@ pub fn command_model_from(
         panes: None,
         // The desktop turns this on while its machine switcher shows.
         switch_machine: false,
+        // A client that prints names what its focused pane would print.
+        print: None,
+        print_shortcut: None,
     }
 }
 

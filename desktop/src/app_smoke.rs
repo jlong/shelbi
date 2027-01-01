@@ -320,6 +320,8 @@ fn every_registry_command_runs_from_the_palette(cx: &mut TestAppContext) {
     // selected, so not the workspace's), Documentation, off the nav but in
     // the palette, Switch Machine… (a remote is held), Simulators…, and the
     // 19 pane commands (a split tab, a shell pane focused).
+    // Print… isn't among them: the focused shell pane prints nothing
+    // (`app_print_tests` runs it from the palette, File ▸ Print… and ⌘P).
     assert_eq!(commands.len(), 61, "the fixture offers every kind of command");
     assert_eq!(commands.iter().filter(|c| c.id().starts_with("pane:")).count(), 19);
     for command in &commands {

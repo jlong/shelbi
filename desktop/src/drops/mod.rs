@@ -42,6 +42,8 @@
 pub mod files;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(all(target_os = "macos", not(test)))]
+pub(crate) use macos::ns_window_of;
 #[cfg(target_os = "macos")]
 pub(crate) mod pasteboard;
 

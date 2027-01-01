@@ -133,6 +133,8 @@ pub enum IssuesEvent {
     PaneWidth(f32),
     /// Open Settings on this page (the header's ⋮ ▸ Settings).
     OpenSettings(shelbi_app::settings::SettingsPage),
+    /// Print issue `id` (More ▸ Print…, or a card menu's).
+    Print(String),
 }
 
 /// The value a card drag carries.
@@ -651,6 +653,12 @@ impl IssuesView {
         self.floating
     }
 
+    /// Whether the keys are in the view (its pane or an editor in it), not
+    /// in the screen around it (a terminal under a floating pane).
+    pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx)
+    }
+
     /// Whether the detail, or a picker over the board, is up.
     pub fn overlay_open(&self) -> bool {
         self.state.mode != Mode::Board
@@ -750,6 +758,27 @@ impl IssuesView {
                 }
             }),
         )
+    }
+
+    /// The issue the task pane shows, by id, with its title as the board
+    /// last read it (empty when the board doesn't have it yet): what Print
+    /// names. Cheap enough for every frame.
+    pub fn shown_issue(&self) -> Option<(String, String)> {
+        let id = self.state.detail_id()?;
+        let title = self.state.input().open.iter().find(|f| f.task.id == id).map(|f| f.task.title.clone());
+        Some((id.to_string(), title.unwrap_or_default()))
+    }
+
+    /// Issue `id` as a page to print: its details as the board read them,
+    /// its title and body as the task pane holds them when it shows the
+    /// issue (an edit in place, unsaved, too).
+    pub fn print_doc(&self, id: &str, cx: &App) -> Option<shelbi_app::print::PrintDoc> {
+        let detail = TaskDetailModel::build(self.state.input(), id)?;
+        let (title, body) = match self.pane_editors.as_ref().filter(|e| e.id == detail.id) {
+            Some(e) => (e.title.read(cx).text().to_string(), e.body.read(cx).text().to_string()),
+            None => (detail.title.clone(), detail.body.clone()),
+        };
+        Some(shelbi_app::print::issue_doc(&detail, &title, &body))
     }
 
     /// The open detail's task, title and body, as the board last read them.
@@ -1110,6 +1139,7 @@ impl IssuesView {
                 }
                 Intent::Copy(text) => cx.write_to_clipboard(gpui::ClipboardItem::new_string(text)),
                 Intent::OpenSettings(page) => cx.emit(IssuesEvent::OpenSettings(page)),
+                Intent::Print(id) => cx.emit(IssuesEvent::Print(id)),
                 Intent::ClearSearchField => {
                     if let Some(input) = &self.search_input {
                         input.update(cx, |s, cx| s.set_value("", window, cx));

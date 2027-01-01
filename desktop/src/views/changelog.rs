@@ -203,6 +203,12 @@ pub enum ChangelogEvent {
         source: shelbi_app::changelog::ImageSource,
         at: gpui::Point<Pixels>,
     },
+    /// Print this HTML attachment, rendered (its Print… button): the file
+    /// here, or on the project's machine to be copied first.
+    PrintFile {
+        name: String,
+        source: shelbi_app::changelog::ImageSource,
+    },
 }
 
 /// A key the page takes.
@@ -534,6 +540,28 @@ impl ChangelogView {
             cx.notify();
         }
         self.refresher.request();
+    }
+
+    /// The entry the page is at (the one at the top of the list): what
+    /// Print prints here. `None` with no entries shown.
+    pub fn current_entry(&self) -> Option<ChangelogEntryView> {
+        let rows = self.model.rows();
+        let k = changelog::entry_slot(&rows, self.top_row())?;
+        match rows.get(k)? {
+            StripSlot::Entry { entry, .. } => Some((*entry).clone()),
+            StripSlot::Release(_) => None,
+        }
+    }
+
+    /// The title of [`Self::current_entry`], without cloning the entry
+    /// (every frame).
+    pub fn current_title(&self) -> Option<String> {
+        let rows = self.model.rows();
+        let k = changelog::entry_slot(&rows, self.top_row())?;
+        match rows.get(k)? {
+            StripSlot::Entry { entry, .. } => Some(entry.title.clone()),
+            StripSlot::Release(_) => None,
+        }
     }
 
     /// Every entry of the last read, newest first, or `None` before the
@@ -1908,12 +1936,34 @@ impl ChangelogView {
         };
         let note = note.unwrap_or_else(|| file.size_label());
         let said = note.clone();
+        // An HTML file prints rendered (`print-documents`): from here, or
+        // copied from the project's machine first.
+        let print = shelbi_app::print::is_html_name(&file.name).then(|| {
+            let source = match &entry.dir {
+                Some(_) => entry.image_source(&file.path),
+                None => shelbi_app::changelog::ImageSource::Far(entry.far_attachment(&self.project, file)),
+            };
+            let name = file.name.clone();
+            style::content_button(
+                format!("changelog-file-print-{ix}-{fi}"),
+                ButtonContent::label("Print\u{2026}"),
+                ButtonKind::Ghost,
+                ButtonSize::Small,
+                false,
+                theme,
+            )
+            .tooltip(style::tooltip(format!("Print {name} as it shows in a browser")))
+            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                cx.emit(ChangelogEvent::PrintFile { name: name.clone(), source: source.clone() });
+            }))
+        });
         div()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(8.0))
             .child(button)
+            .children(print)
             .child(
                 div()
                     .debug_selector(move || format!("changelog-file-note: {said}"))
@@ -2567,7 +2617,7 @@ pub(crate) mod tests {
             cx.subscribe(&view, move |_, ev: &ChangelogEvent, _| match ev {
                 ChangelogEvent::OpenImage(image) => seen.borrow_mut().push(image.clone()),
                 ChangelogEvent::ImageMenu { source, at } => asked.borrow_mut().push((source.clone(), *at)),
-                ChangelogEvent::OpenIssue(_) => {}
+                ChangelogEvent::OpenIssue(_) | ChangelogEvent::PrintFile { .. } => {}
             })
             .detach();
         });

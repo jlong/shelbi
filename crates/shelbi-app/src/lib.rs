@@ -125,6 +125,7 @@ pub mod opencode_models;
 pub mod overlay;
 pub mod panes;
 pub mod prereqs;
+pub mod print;
 pub mod project_icon;
 pub mod reachability;
 pub mod refresh;
