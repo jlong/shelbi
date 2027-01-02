@@ -1,0 +1,8 @@
+# Pinned so local builds compile with the same rustc. russh needs 1.89 or
+# later, above the root workspace's 1.88 floor, which is one reason this is a
+# workspace of its own. The iOS targets are what `ios/build-core.sh` builds.
+[toolchain]
+channel = "1.99.0"
+components = ["clippy", "rustfmt"]
+targets = ["aarch64-apple-darwin", "aarch64-apple-ios", "aarch64-apple-ios-sim"]
+profile = "minimal"

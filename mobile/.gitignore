@@ -1,0 +1,6 @@
+/target
+# Made by ios/build-core.sh and xcodegen.
+/ios/build
+/ios/Generated
+/ios/ShelbiRemote.xcodeproj
+/ios/Info.plist

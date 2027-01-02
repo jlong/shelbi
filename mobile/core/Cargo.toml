@@ -1,0 +1,45 @@
+[package]
+name = "shelbi-mobile-core"
+# The app's own version, which the hub sees in its hello (to show, never to
+# decide what works). Not the CLI's version: the app ships on its own.
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+description = "Shelbi Remote's shared core: machines, pairing, SSH and the connection to each machine's Shelbi"
+
+[lib]
+# staticlib: linked into the iOS app. lib: the tests and uniffi-bindgen.
+crate-type = ["staticlib", "lib"]
+name = "shelbi_mobile_core"
+
+[dependencies]
+# The phone's half of Shelbi, made for this: the relay channel and the remote
+# API client (blocking, no runtime), and the remote API's types with pairing.
+shelbi-client-core = { path = "../../crates/shelbi-client-core" }
+shelbi-remote-api = { path = "../../crates/shelbi-remote-api" }
+# SSH: an outside signer (the Secure Enclave), no-key sign-in (Tailscale SSH),
+# our own host key check and the server's banner. Its default crypto backend,
+# aws-lc-rs, builds with Xcode's clang for iOS.
+russh = "0.67.1"
+# russh's async runtime stays inside the core; Swift sees blocking calls and
+# callbacks.
+tokio = { version = "1.55", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+# `SyncIoBridge`: the blocking relay channel over the async SSH channel.
+tokio-util = { version = "0.7.20", features = ["io-util"] }
+# The bindings to Swift (and later Kotlin).
+uniffi = "=0.33.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+# Host key fingerprints as the pairing code writes them (base64url).
+data-encoding = "2.6"
+
+[dev-dependencies]
+# A software P-256 key standing in for the Secure Enclave in tests.
+p256 = { version = "0.14", features = ["ecdsa"] }
+tempfile = "3"
+# The Tailscale SSH stand-in runs the command it is sent.
+tokio = { version = "1.55", features = ["process"] }
