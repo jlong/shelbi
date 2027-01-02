@@ -31,7 +31,10 @@ default-members = ["crates/shelbi-cli"]
 #
 # `sim` is `shelbi-sim`, the process that runs one simulator: its own workspace
 # for the same reason (gRPC and an async runtime). See sim/README.md.
-exclude = ["vendor", "desktop", "sim"]
+#
+# `mobile` is Shelbi Remote's phone core (russh, tokio, UniFFI), its own
+# workspace too: russh needs Rust 1.89. See mobile/README.md.
+exclude = ["vendor", "desktop", "sim", "mobile"]
 
 [workspace.package]
 version = "0.18.0"

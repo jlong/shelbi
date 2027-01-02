@@ -1,0 +1,124 @@
+# Shelbi Remote for iPhone. `xcodegen` makes ShelbiRemote.xcodeproj from this
+# file (the project itself isn't kept in git): see ../README.md.
+name: ShelbiRemote
+options:
+  bundleIdPrefix: dev.shelbi
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: ""
+    # Simulator builds sign to run locally. A device build needs your own
+    # team set here (never committed).
+    CODE_SIGN_STYLE: Automatic
+    CODE_SIGN_IDENTITY: "-"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    # The core is built for Apple silicon Simulators and devices only.
+    "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+targets:
+  ShelbiRemote:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+      - path: Generated
+        optional: true
+      - path: ../../desktop/assets/fonts/geist/Geist-Regular.ttf
+        buildPhase: resources
+        group: Fonts
+      - path: ../../desktop/assets/fonts/geist/Geist-Medium.ttf
+        buildPhase: resources
+        group: Fonts
+      - path: ../../desktop/assets/fonts/geist/Geist-SemiBold.ttf
+        buildPhase: resources
+        group: Fonts
+      - path: ../../desktop/assets/fonts/geist/Geist-Bold.ttf
+        buildPhase: resources
+        group: Fonts
+      - path: ../../desktop/assets/fonts/geist/LICENSE.txt
+        buildPhase: resources
+        group: Fonts
+      - path: ../../desktop/assets/fonts/geist-mono/GeistMono-Regular.ttf
+        buildPhase: resources
+        group: Fonts
+      - path: ../../desktop/assets/fonts/geist-mono/GeistMono-Bold.ttf
+        buildPhase: resources
+        group: Fonts
+      - path: ../../desktop/assets/icon/command-grille-512.png
+        buildPhase: resources
+        group: Icon
+      - path: ../../desktop/assets/icon/Shelbi.icon
+        buildPhase: resources
+        group: Icon
+    dependencies:
+      - framework: build/ShelbiCore.xcframework
+        embed: false
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+    preBuildScripts:
+      - name: Build the Rust core
+        script: |
+          "$PROJECT_DIR/build-core.sh"
+        basedOnDependencyAnalysis: false
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Shelbi Remote
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen:
+          UIColorName: ""
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSCameraUsageDescription: Shelbi Remote uses the camera to scan the pairing code a machine shows.
+        NSFaceIDUsageDescription: Shelbi Remote locks when you leave it, because a paired phone can type into your shells.
+        NSLocalNetworkUsageDescription: Shelbi Remote connects to your machines over SSH, some of them on this network.
+        UIAppFonts:
+          - Geist-Regular.ttf
+          - Geist-Medium.ttf
+          - Geist-SemiBold.ttf
+          - Geist-Bold.ttf
+          - GeistMono-Regular.ttf
+          - GeistMono-Bold.ttf
+        CFBundleURLTypes:
+          - CFBundleURLName: dev.shelbi.remote.pair
+            CFBundleURLSchemes:
+              - shelbi-remote
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.shelbi.remote
+        ASSETCATALOG_COMPILER_APPICON_NAME: Shelbi
+        TARGETED_DEVICE_FAMILY: "1,2"
+        OTHER_LDFLAGS: ["-ObjC"]
+  # Drives the app through its screens for the hand-off screenshots, against a
+  # test sshd (see ../README.md). Not part of the app.
+  ShelbiRemoteUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: UITests
+    dependencies:
+      - target: ShelbiRemote
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.shelbi.remote.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: ShelbiRemote
+schemes:
+  ShelbiRemote:
+    build:
+      targets:
+        ShelbiRemote: all
+        ShelbiRemoteUITests: [test]
+    test:
+      targets:
+        - ShelbiRemoteUITests
