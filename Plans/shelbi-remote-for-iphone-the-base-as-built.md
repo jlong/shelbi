@@ -33,3 +33,23 @@ Where a screen differs from the design: the too-old screen shows the Homebrew an
 ![tailscale states: design next to build](images/13-tailscale-states.png)
 
 ![machine you: design next to build](images/14-machine-you.png)
+
+## Round 2: the lock covers everything
+
+After the first review the lock and the app switcher's cover moved to a window of their own above the app's, so they cover sheets, full-screen covers and dialogs too. Each picture is dark then light, from `UITests/LockTests.swift`, which starts locked (no `-ShelbiNoLock`) with the Simulator's Face ID enrolled and answers the prompt itself. The grey square on the lock is the Simulator's own Face ID prompt.
+
+A pairing link opened while locked: the lock stays and nothing opens behind it; Add Machine opens once unlocked. (The link is an expired test code, so Add Machine says so.)
+
+![A link opened while locked: the lock holds, then Add Machine after unlocking (dark, light)](images/15-link-while-locked.png)
+
+The app switcher with Enter Details open and a link typed in: it shows the cover, opaque, not the sheet. (The cover was a blur before; in light mode a blur let the sheet's shapes show through, so it now has the app's canvas under it.)
+
+![The app switcher shows the cover, not the sheet (dark, light)](images/16-app-switcher.png)
+
+Back from the home screen with that sheet open: the lock is over it, and VoiceOver and a keyboard reach only the lock. Once unlocked the sheet is still there, but the pasted link is gone.
+
+![The lock over the Enter Details sheet, then the sheet after unlocking with its link box empty (dark, light)](images/17-lock-over-sheet.png)
+
+When the lock can't check: with no passcode on the phone the app opens and You says why (and the app locks again the next time it comes back once there is one); for any other reason it stays locked and says why. A Simulator always has a passcode and can't fail this check, so these two come from Debug-only flags (`-ShelbiNoPasscodeUnlessEnrolled`, `-ShelbiLockCantCheck`).
+
+![No passcode: You says to set one. Can't check: the lock stays and says why (dark, light)](images/18-lock-checks.png)
